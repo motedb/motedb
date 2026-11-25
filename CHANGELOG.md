@@ -69,6 +69,29 @@
 - 多个聚合组合且谓词含 `BETWEEN` 时（折叠为多谓词后落入融合聚合），
   `MIN(ts)` / `MAX(ts)` 返回 `Integer` 而非 `Timestamp`
 
+### 依赖与供应链审计闸门
+
+- **`parquet` / `arrow-*` 59.3.1 → 59.3.3**。RUSTSEC-2026-0595（11-23 发布，
+  CVE-2026-125651）: 写加密 Parquet 时布隆过滤器以明文落盘。MoteDB 的
+  Parquet 导出既不写加密文件、也不配置布隆过滤器，实际不受影响; 但
+  `parquet` 是直接依赖，公告发布后 CI 的依赖审计（cargo-deny）随即转红。
+  声明版本一并抬到 59.3.3，下游不会再解析到受影响的版本
+- **审计闸门曾在无人决定的情况下变松**: cargo-deny 0.19.0 把 `unsound`、
+  0.22.0（11-19 发布）把 `unmaintained` 的默认作用域改成 `workspace` ——
+  只检查**直接**依赖; 而 CI 始终安装最新版。`deny.toml` 现显式钉为
+  `all`，恢复"任何新公告都拦"的约定（`vulnerability` 类本就不受作用域
+  限制，未受影响）
+- 钉回全图后出现 11 条默认作用域下 CI 不会报告的 unsound 公告，都在
+  传递依赖上，全部由锁文件内的补丁升级解决: `rustix` 1.1.4 → 1.1.6
+  （RUSTSEC-2026-0486）、`zstd-safe` 7.3.0 → 7.4.1（RUSTSEC-2026-0395 ～
+  0406 中的 10 条）
+- `zstd` 0.13.3 → 0.13.5（RUSTSEC-2026-0391，vulnerability 类）。`deny.toml`
+  里 10 月为此加的 4 条 zstd 豁免随之全部删除 —— 受影响的只有 jieba 词典
+  编译期内嵌（include-flate）用到的那条旧线
+- 新增 1 条留痕豁免: chrono 停止维护（RUSTSEC-2026-0543，非漏洞，无修复
+  版本）。MoteDB 自身代码不使用 chrono; 它只经可选的 `parquet` 特性被
+  arrow-array / parquet 带入，关闭默认特性后不在依赖图中
+
 ### 测试
 
 - `test_multiseg_versions_matrix`: 多段 × 跨段版本（UPDATE / DELETE /

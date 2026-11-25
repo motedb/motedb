@@ -107,9 +107,9 @@ jieba-rs = { version = "0.7", optional = true }
 # 📦 Parquet interop (feature `parquet`, on by default; `default-edge` excludes).
 # Minimal arrow surface — arrow-array/schema only, no umbrella `arrow` crate.
 # MSRV 1.85 (≤ our 1.87). Compression codecs: snap (pyarrow default) + zstd.
-arrow-array = { version = "59.3.1", optional = true }
-arrow-schema = { version = "59.3.1", optional = true }
-parquet = { version = "59.3.1", default-features = false, features = ["arrow", "snap", "zstd"], optional = true }
+arrow-array = { version = "59.3.3", optional = true }
+arrow-schema = { version = "59.3.3", optional = true }
+parquet = { version = "59.3.3", default-features = false, features = ["arrow", "snap", "zstd"], optional = true }
 
 # 🔍/🧠 jemalloc (memory profiling + OS-purge allocator) — 🔑 TARGET-GATED:
 # tikv-jemalloc-sys (C) cannot build on windows-msvc, so the crates only

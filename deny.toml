@@ -10,9 +10,19 @@
 # Cargo-deny fails on ANY un-ignored advisory in the RustSec DB. To treat a
 # known issue as non-blocking (e.g. unmaintained dep with no fix yet), add its
 # RUSTSEC-YYYY-NNNN id to `ignore` with a reason. The default (empty ignore) is
-# strict: every NEW vulnerability/unsoundness blocks the check — only the four
+# strict: every NEW vulnerability/unsoundness blocks the check — only the
 # known-and-accepted items below are ignored, each with a tracked reason.
 db-urls = ["https://github.com/rustsec/advisory-db"]
+
+# Scope of the two informational classes — pinned explicitly, because the
+# upstream defaults narrowed twice with no change on our side: `unsound` to
+# "workspace" in cargo-deny 0.19.0, `unmaintained` in 0.22.0 (2026-11-19).
+# "workspace" flags only DIRECT dependencies, and CI installs the newest
+# cargo-deny — so on defaults the gate silently stopped covering every
+# transitive crate (chrono's unmaintained notice went unreported that way).
+# "all" is the contract stated above. (`vulnerability` is never scoped.)
+unmaintained = "all"
+unsound = "all"
 ignore = [
     # bincode 1.x — our direct dependency for index/row serialization. Marked
     # unmaintained (RUSTSEC-2025-0141): the official crate halted 1.x and 2.0 is
@@ -35,19 +45,21 @@ ignore = [
     # artifact. Removed when the tokenizer-jieba feature is off.
     { id = "RUSTSEC-2026-0173", reason = "proc-macro-error2 via optional jieba-rs; build-time only" },
 
-    # zstd-safe/zstd-sys 7.x — RUSTSEC-2026-0391/0398/0403/0410 (patched in
-    # zstd-safe 8.2.0). Our DIRECT zstd dependency is bumped to the 0.14 line
-    # (zstd-safe 8.2.0) — all runtime data compression (columnar segments,
-    # parquet) uses the fixed version. The residual 7.3.0 in the graph is
-    # pulled ONLY by jieba-rs -> include-flate (compile-time embedding of the
-    # tokenizer dictionary; upstream pins zstd 0.13). include-flate uses the
-    # simple buffer API — none of the vulnerable code paths (stream contexts,
-    # Seekable::decompress, WASM shim) are reachable from it. Unblocks when
-    # include-flate/jieba-rs moves to zstd 0.14.
-    { id = "RUSTSEC-2026-0391", reason = "zstd-safe 7.3.0 via jieba-rs/include-flate only (dictionary embed, buffer API; direct dep on 8.2.0)" },
-    { id = "RUSTSEC-2026-0398", reason = "zstd-safe 7.3.0 via jieba-rs/include-flate only; Seekable API not used by include-flate" },
-    { id = "RUSTSEC-2026-0403", reason = "zstd-safe 7.3.0 via jieba-rs/include-flate only; streaming legacy frames not used" },
-    { id = "RUSTSEC-2026-0410", reason = "zstd-sys 2.0.16 via jieba-rs/include-flate only; WASM shim not applicable (native builds)" },
+    # zstd / zstd-safe / zstd-sys — nothing ignored. RUSTSEC-2026-0391…0410
+    # used to carry four ignore entries for the old line pulled in by
+    # jieba-rs -> include-flate (zstd 0.13.3 / zstd-safe 7.3.0); they are
+    # resolved by Cargo.lock instead (zstd 0.13.5, zstd-safe 7.4.1, zstd-sys
+    # 2.1.2). If one of these reappears, bump the lock — don't re-add ignores.
+
+    # chrono — MoteDB's own code never uses it (time handling is std::time; the
+    # "chrono" substring a grep finds in our sources is `Synchronous`, the
+    # durability knob). It enters the graph ONLY through the optional `parquet`
+    # feature: arrow-array and parquet depend on it — verified with
+    # `cargo tree -i chrono`, and it is absent under --no-default-features.
+    # RUSTSEC-2026-0543 is an unmaintained notice, not a vulnerability or
+    # soundness issue, and names no fixed version. Unblocks when arrow-rs
+    # drops chrono.
+    { id = "RUSTSEC-2026-0543", reason = "chrono via optional parquet feature only (arrow-array/parquet); unmaintained notice, unused by MoteDB code" },
 ]
 
 [licenses]

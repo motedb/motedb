@@ -57,10 +57,13 @@ jobs:
           done
 
   # ── Supply-chain: vulnerability + license gate (cargo-deny) ──────────────
-  # Fails on any NEW RustSec advisory (vulnerability/unsound). Four known
+  # Fails on any NEW RustSec advisory, on direct AND transitive crates: the
+  # unsound/unmaintained scopes are pinned to "all" in deny.toml, because
+  # cargo-deny's own defaults (changed in 0.19.0 and 0.22.0) only cover direct
+  # dependencies, and this job installs the newest release. Known
   # unmaintained-dep advisories are explicitly ignored in deny.toml with
-  # tracked reasons (bincode 1.x, and three via the optional jieba-rs). A new
-  # advisory with no ignore entry blocks the build until reviewed.
+  # tracked reasons. A new advisory with no ignore entry blocks the build
+  # until reviewed.
   supply-chain:
     name: cargo-deny (advisories + licenses)
     runs-on: ubuntu-latest
