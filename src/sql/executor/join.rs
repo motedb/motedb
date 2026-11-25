@@ -1521,6 +1521,7 @@ impl QueryExecutor {
                 /// 参与 SUM（与默认模式下单表聚合一致）; TEXT 等非数值计为
                 /// 0，但计入非空值个数。新变体必须在此归类（无通配臂）。
                 fn add(&mut self, v: &Value) {
+                    use crate::sql::semantics::{compare, Cmp3, OrdOp};
                     match v {
                         Value::Null => return,
                         Value::Integer(x) => self.add_int(*x),
@@ -1539,17 +1540,18 @@ impl QueryExecutor {
                         | Value::TextDoc(_) => {}
                     }
                     self.nn += 1;
+                    // MIN / MAX 走语义层比较（sql::semantics，比较棘轮门禁）。
                     if self
                         .min
                         .as_ref()
-                        .is_none_or(|m| v.partial_cmp(m) == Some(std::cmp::Ordering::Less))
+                        .is_none_or(|m| compare(v, m, OrdOp::Lt) == Cmp3::True)
                     {
                         self.min = Some(v.clone());
                     }
                     if self
                         .max
                         .as_ref()
-                        .is_none_or(|m| v.partial_cmp(m) == Some(std::cmp::Ordering::Greater))
+                        .is_none_or(|m| compare(v, m, OrdOp::Gt) == Cmp3::True)
                     {
                         self.max = Some(v.clone());
                     }
