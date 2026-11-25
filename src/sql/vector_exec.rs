@@ -2853,15 +2853,23 @@ pub fn try_vec_projection(
             })
             .collect()
     };
-    // 谓词对单行求值（AND 链逐叶短路；混合形状用整段的 selection）。
-    let row_passes = |p: &VecPred,
-                      batch: &ColumnBatch,
+    // AND 链按谓词展平**一次**: 逐行热循环里只做叶比较。放进 row_passes
+    // 里就成了每行一次 Vec 分配（30 万行全扫描 6.9ms → 19ms）。
+    let mut and_chain: Vec<&VecPredLeaf> = Vec::new();
+    let is_chain = pred
+        .as_ref()
+        .map(|p| p.as_and_chain(&mut and_chain))
+        .unwrap_or(false);
+    // 谓词对单行求值（AND 链逐叶短路; 混合形状用整段的 selection）。
+    let row_passes = |batch: &ColumnBatch,
                       sel_set: &mut Option<std::collections::HashSet<u32>>,
                       i: usize|
      -> bool {
-        let mut chain: Vec<&VecPredLeaf> = Vec::new();
-        if p.as_and_chain(&mut chain) {
-            chain
+        let Some(p) = &pred else {
+            return true;
+        };
+        if is_chain {
+            and_chain
                 .iter()
                 .all(|l| leaf_tv_leaf(&batch.cols, l, i) == TV::True)
         } else {
@@ -2870,11 +2878,12 @@ pub fn try_vec_projection(
         }
     };
 
+    // 混合形状谓词（OR / NOT）的整段 selection，按段只算一次。
+    let mut sel_sets: Vec<Option<std::collections::HashSet<u32>>> = vec![None; segments.len()];
     if segments.len() > 1 && !store.key_ranges_disjoint(&segments) {
         // 📐 key 区间交错的段（或行被更新过）: 跨段按 key 归并，行直接在
         // 回调里构造 —— 没有位置表、没有槽位缓冲。批次按段惰性装载。
         let mut batches: Vec<Option<ColumnBatch>> = vec![None; segments.len()];
-        let mut sel_sets: Vec<Option<std::collections::HashSet<u32>>> = vec![None; segments.len()];
         let mut load_failed = false;
         store.for_each_key_order_row(&segments, budget, &mut |s, i| {
             if batches[s].is_none() {
@@ -2892,10 +2901,8 @@ pub fn try_vec_projection(
                 batches[s] = Some(ColumnBatch::new_shared(cols));
             }
             let batch = batches[s].as_ref().unwrap();
-            if let Some(p) = &pred {
-                if !row_passes(p, batch, &mut sel_sets[s], i) {
-                    return false;
-                }
+            if !row_passes(batch, &mut sel_sets[s], i) {
+                return false;
             }
             rows_out.push(build_row(batch, i));
             true
@@ -2906,7 +2913,7 @@ pub fn try_vec_projection(
     } else {
         // 🚀 直通: 单段，或各段 key 区间不重叠（纯追加表的常态）——
         // 段内已按 key 排序，段顺序拼接即 key 序; 取满 budget 即停。
-        'outer: for seg in segments.iter() {
+        'outer: for (seg_idx, seg) in segments.iter().enumerate() {
             let n = seg.row_count;
             if n == 0 {
                 continue;
@@ -2920,29 +2927,16 @@ pub fn try_vec_projection(
             }
             let batch = ColumnBatch::new_shared(cols);
 
-            // 谓词过滤（AND 链单遍短路；混合形状 selection）。
-            let rows: Vec<u32> = match &pred {
-                None => (0..n as u32).collect(),
-                Some(p) => {
-                    let mut chain: Vec<&VecPredLeaf> = Vec::new();
-                    if p.as_and_chain(&mut chain) {
-                        (0..n as u32)
-                            .filter(|&r| {
-                                chain
-                                    .iter()
-                                    .all(|l| leaf_tv_leaf(&batch.cols, l, r as usize) == TV::True)
-                            })
-                            .collect()
-                    } else {
-                        let set: std::collections::HashSet<u32> =
-                            p.eval_sel(&batch).iter().collect();
-                        (0..n as u32).filter(|r| set.contains(r)).collect()
-                    }
-                }
-            };
-            for r in rows {
+            // 🚀 取满即停: 谓词逐行求值，凑够 budget 行就不再看后面的行。
+            // 此前先把整段的谓词求完、收成命中表，然后才截断 —— `LIMIT 10`
+            // 要付全段求值的代价。每行成本与命中表版相同（见 and_chain），
+            // 无 LIMIT 的全扫描不因此变慢。
+            for r in 0..n as u32 {
                 if rows_out.len() >= budget {
                     break 'outer;
+                }
+                if !row_passes(&batch, &mut sel_sets[seg_idx], r as usize) {
+                    continue;
                 }
                 rows_out.push(build_row(&batch, r as usize));
             }
