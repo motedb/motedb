@@ -171,10 +171,10 @@ const ORDER_SHAPES: &[(&str, OrderKeys)] = &[
     ("ORDER BY d", |r| vec![(OrdV::I(r.dday as i64), true)]),
     ("ORDER BY d DESC", |r| vec![(OrdV::I(r.dday as i64), false)]),
     ("ORDER BY fval", |r| {
-        vec![(r.fval.map_or(OrdV::Null, |f| fkey(f)), true)]
+        vec![(r.fval.map_or(OrdV::Null, fkey), true)]
     }),
     ("ORDER BY fval DESC", |r| {
-        vec![(r.fval.map_or(OrdV::Null, |f| fkey(f)), false)]
+        vec![(r.fval.map_or(OrdV::Null, fkey), false)]
     }),
     // tie-prone keys: explicit id tiebreak in SQL, mirrored in oracle
     ("ORDER BY sval, id", |r| {
@@ -382,14 +382,8 @@ fn path_matrix_single_segment() {
     let db = Database::create(dir.path()).unwrap();
     setup_table(&db);
 
-    // Probe the DATE comparison literal form: prefer explicit DATE '...'
-    // (typed); fall back to bare '...' if the parser wants the short form.
-    let probe_typed = format!("SELECT id FROM t WHERE d = '{}'", iso_date(date0() + 7));
-    let date_lit = if db.query(&probe_typed).is_ok() {
-        "'{}'"
-    } else {
-        "'{}'"
-    };
+    // DATE 比较字面量: 裸文本 'YYYY-MM-DD'（引擎按列类型归一）。
+    let date_lit = "'{}'";
 
     let mut fails = Failures {
         mismatches: vec![],
@@ -632,7 +626,7 @@ fn path_matrix_multi_segment() {
         })
         .collect();
 
-    let shapes: Vec<(&str, fn(&Row) -> bool)> = vec![
+    let shapes: Vec<(&str, Pred)> = vec![
         ("WHERE ival >= 10", |r| r.ival.is_some_and(|v| v >= 10)),
         ("WHERE sval = 'beta'", |r| r.sval == Some("beta")),
         ("WHERE fval >= 0.25", |r| r.fval.is_some_and(|v| v >= 0.25)),
@@ -640,20 +634,13 @@ fn path_matrix_multi_segment() {
         ("WHERE ts >= 1794300000000000", |r| r.ts >= TS_BASE),
         ("WHERE d >= {D10}", |r| r.dday >= date0() + 10),
     ];
-    let date_lit = {
-        let probe = format!("SELECT id FROM m WHERE d = '{}'", iso_date(date0() + 7));
-        if db.query(&probe).is_ok() {
-            "'{}'"
-        } else {
-            "'{}'"
-        }
-    };
+    let date_lit = "'{}'";
 
     let mut fails = Failures {
         mismatches: vec![],
         errors: vec![],
     };
-    let projs: &[(&str, fn(&Row) -> Vec<String>)] = &[
+    let projs: &[(&str, Project)] = &[
         ("SELECT fval", |r: &Row| {
             vec![r.fval.map(|f| format!("F:{f:?}")).unwrap_or("∅".into())]
         }),

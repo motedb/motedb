@@ -310,7 +310,7 @@ fn update_expressions_and_complex_where() {
     db.execute("UPDATE o SET amount = 0 WHERE cust = 9 OR NOT (amount > 20)")
         .unwrap();
     for o in mirror.iter_mut() {
-        let cond = o.cust == Some(9) || !(o.amount > 20);
+        let cond = o.cust == Some(9) || (o.amount <= 20);
         if cond {
             o.amount = 0;
         }
@@ -353,13 +353,7 @@ fn window_functions_vs_oracle() {
     db.execute("CREATE TABLE w (id INT PRIMARY KEY, g TEXT, v INT)")
         .unwrap();
     let data: Vec<(i64, &str, i64)> = (0..20)
-        .map(|i| {
-            (
-                i,
-                ["a", "b", "c"][i as usize % 3],
-                ((i * 11) % 17) as i64 - 8,
-            )
-        })
+        .map(|i| (i, ["a", "b", "c"][i as usize % 3], ((i * 11) % 17) - 8))
         .collect();
     for (id, g, v) in &data {
         db.execute(&format!("INSERT INTO w VALUES ({id}, '{g}', {v})"))

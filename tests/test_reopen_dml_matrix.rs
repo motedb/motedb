@@ -228,7 +228,7 @@ fn mirror_expected(rows: &[MRow], keep: &dyn Fn(&MRow) -> bool) -> Vec<String> {
     kept.sort_by_key(|r| r.id);
     kept.iter()
         .map(|r| {
-            vec![
+            [
                 format!("I:{}", r.id),
                 r.ival
                     .map(|v| format!("I:{v}"))

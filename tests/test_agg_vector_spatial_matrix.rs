@@ -48,7 +48,7 @@ fn agg_fixture() -> Vec<ARow> {
             ival: if i % 9 == 4 {
                 None
             } else {
-                Some(((i * 13) % 21) as i64 - 10)
+                Some(((i * 13) % 21) - 10)
             },
             fval: if i % 12 == 7 {
                 None
@@ -57,7 +57,7 @@ fn agg_fixture() -> Vec<ARow> {
             },
             sval: ["aa", "bb", "cc"][(i % 3) as usize],
             flag: i % 2 == 0,
-            ts: 1_794_300_000_000_000 + i as i64 * 97_000_000,
+            ts: 1_794_300_000_000_000 + i * 97_000_000,
         })
         .collect()
 }
@@ -140,7 +140,7 @@ fn aggregate_sum_avg_matrix() {
         for (agg, want, int_col) in cases {
             let sql = format!("SELECT {agg} FROM a {wsql}");
             let got = &db.query(&sql).unwrap()[0][0];
-            let w = want.clone();
+            let w = want;
             match (got, w, int_col) {
                 (Value::Null, None, _) => {}
                 (Value::Integer(g), Some(wv), true) => {
@@ -230,7 +230,6 @@ fn group_by_having_matrix() {
 // B. 向量 KNN 暴力 oracle（含过滤 KNN）
 // ===========================================================================
 
-const VD: usize = 4;
 const VN: usize = 40;
 
 fn vec_of(i: usize) -> Vec<f64> {
