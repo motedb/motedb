@@ -1,6 +1,7 @@
 use super::manifest::Manifest;
 use super::merge::MergeCursor;
 use super::segment::Segment;
+use crate::sql::ast::BinaryOperator;
 use crate::storage::lsm::columnar::{
     ColumnTypeTag, ColumnarSSTableBuilder, FixedSegment, TextSegment,
 };
@@ -109,6 +110,150 @@ fn cmp_str(v: Option<&str>, target: Option<&str>, op: &crate::sql::ast::BinaryOp
         BinaryOperator::Le => v <= t,
         BinaryOperator::Ge => v >= t,
         _ => false,
+    }
+}
+
+/// A filter literal split into the typed views the segment-side aggregate
+/// scans compare against (`count_filtered`, `aggregate_filtered`,
+/// `aggregate_multi_filtered`). Built once per predicate; the `cell_*_matches`
+/// functions below are the single place deciding how a cell of each column
+/// kind relates to it. The three scans used to carry a hand-written copy each,
+/// and every copy had its own gaps: BOOLEAN columns against numeric literals,
+/// BLOB columns, incomparable types under `<>`.
+#[derive(Clone, Copy)]
+struct FilterTarget<'a> {
+    /// The literal itself is NULL: it never matches, whatever the operator.
+    null: bool,
+    b: Option<bool>,
+    /// Plain integers, plus the storage form of DATE (days) and TIMESTAMP
+    /// (microseconds).
+    i: Option<i64>,
+    /// Float literals, and integer literals as seen by a FLOAT column.
+    f: Option<f64>,
+    s: Option<&'a str>,
+    bytes: Option<&'a [u8]>,
+}
+
+impl<'a> FilterTarget<'a> {
+    fn new(target: &'a Value) -> Self {
+        Self {
+            null: matches!(target, Value::Null),
+            b: if let Value::Bool(b) = target {
+                Some(*b)
+            } else {
+                None
+            },
+            i: ColSegmentStore::target_as_i64(target),
+            f: match target {
+                Value::Float(v) => Some(*v),
+                Value::Integer(v) => Some(*v as f64),
+                _ => None,
+            },
+            s: if let Value::Text(t) = target {
+                Some(t.as_str())
+            } else {
+                None
+            },
+            bytes: if let Value::Blob(b) = target {
+                Some(b.as_slice())
+            } else {
+                None
+            },
+        }
+    }
+
+    /// A cell whose type cannot be compared with the literal's (a TEXT column
+    /// against a number, an INT column against text, …). Engine-wide rule
+    /// (`vector_exec::incomparable_tv`): `<>` holds for every non-NULL cell
+    /// and nothing else does.
+    fn incomparable(&self, non_null: bool, op: &BinaryOperator) -> bool {
+        non_null && !self.null && matches!(op, BinaryOperator::Ne)
+    }
+}
+
+/// Integer / Timestamp / Date storage (raw i64). A Boolean literal compares
+/// numerically, as it does on the row paths (`id = TRUE`).
+#[inline]
+fn cell_i64_matches(v: Option<i64>, op: &BinaryOperator, ft: &FilterTarget) -> bool {
+    if let Some(ti) = ft.i {
+        return cmp_opt(v, Some(ti), op);
+    }
+    if let Some(tf) = ft.f {
+        return cmp_opt_f64(v.map(|x| x as f64), Some(tf), op);
+    }
+    if let Some(tb) = ft.b {
+        return cmp_opt(v, Some(tb as i64), op);
+    }
+    ft.incomparable(v.is_some(), op)
+}
+
+#[inline]
+fn cell_f64_matches(v: Option<f64>, op: &BinaryOperator, ft: &FilterTarget) -> bool {
+    if let Some(tf) = ft.f {
+        return cmp_opt_f64(v, Some(tf), op);
+    }
+    if let Some(tb) = ft.b {
+        return cmp_opt_f64(v, Some(tb as i64 as f64), op);
+    }
+    ft.incomparable(v.is_some(), op)
+}
+
+/// A Boolean literal compares directly; a numeric one with TRUE = 1 /
+/// FALSE = 0, so `flag = 1` matches the TRUE rows and `flag <> 2` every
+/// non-NULL row.
+#[inline]
+fn cell_bool_matches(v: Option<bool>, op: &BinaryOperator, ft: &FilterTarget) -> bool {
+    if let Some(tb) = ft.b {
+        return cmp_opt(v, Some(tb), op);
+    }
+    if let Some(ti) = ft.i {
+        return cmp_opt(v.map(|b| b as i64), Some(ti), op);
+    }
+    if let Some(tf) = ft.f {
+        return cmp_opt_f64(v.map(|b| b as i64 as f64), Some(tf), op);
+    }
+    ft.incomparable(v.is_some(), op)
+}
+
+#[inline]
+fn cell_text_matches(t: &TextSegment, i: usize, op: &BinaryOperator, ft: &FilterTarget) -> bool {
+    if let Some(ts) = ft.s {
+        return if matches!(op, BinaryOperator::Eq) {
+            t.eq_bytes(i, ts.as_bytes())
+        } else {
+            cmp_str(t.get_str(i), Some(ts), op)
+        };
+    }
+    ft.incomparable(!t.is_null(i), op)
+}
+
+/// A BLOB cell comes from a Text-layout column and must not go through its
+/// `&str` accessors — the bytes are not UTF-8. Compared bytewise, in the same
+/// order as `Value`.
+fn cell_blob_matches(t: &TextSegment, i: usize, op: &BinaryOperator, ft: &FilterTarget) -> bool {
+    let v = t.get_bytes(i);
+    let Some(v) = v else {
+        return false;
+    };
+    let Some(target) = ft.bytes else {
+        return ft.incomparable(true, op);
+    };
+    use std::cmp::Ordering;
+    match v.cmp(target) {
+        Ordering::Less => matches!(
+            op,
+            BinaryOperator::Lt | BinaryOperator::Le | BinaryOperator::Ne
+        ),
+        Ordering::Greater => {
+            matches!(
+                op,
+                BinaryOperator::Gt | BinaryOperator::Ge | BinaryOperator::Ne
+            )
+        }
+        Ordering::Equal => matches!(
+            op,
+            BinaryOperator::Eq | BinaryOperator::Le | BinaryOperator::Ge
+        ),
     }
 }
 
@@ -3330,7 +3475,20 @@ impl ColSegmentStore {
                 B::Ge => a.as_str() >= b.as_str(),
                 _ => false,
             },
-            _ => false,
+            // BLOB: bytewise, same order as Value (buffered twin of
+            // blob_cell_matches).
+            (Value::Blob(a), Value::Blob(b)) => {
+                use std::cmp::Ordering;
+                match a.as_slice().cmp(b.as_slice()) {
+                    Ordering::Less => matches!(op, B::Lt | B::Le | B::Ne),
+                    Ordering::Greater => matches!(op, B::Gt | B::Ge | B::Ne),
+                    Ordering::Equal => matches!(op, B::Eq | B::Le | B::Ge),
+                }
+            }
+            // Any other pairing of non-NULL values is incomparable (TEXT vs
+            // a number, …): `<>` holds, nothing else does — the segment side's
+            // rule (FilterTarget::incomparable).
+            _ => matches!(op, B::Ne),
         }
     }
 
@@ -3452,32 +3610,8 @@ impl ColSegmentStore {
         let col_types = self.col_types.load();
         let target_norm = Self::normalize_filter_target(col_types.get(filter_col), target);
         let target = &target_norm;
-        // Pre-extract target comparison value (avoids re-matching per row).
-        let target_i = Self::target_as_i64(target);
-        let mut target_f = if let Value::Float(v) = target {
-            Some(*v)
-        } else {
-            None
-        };
-        // 🔑 Cross-type: if the literal was parsed as Integer but the column is
-        // Float, convert it so the comparison works (WHERE score > 50 parses
-        // as Integer(50), but score is a FLOAT column).
-        if target_f.is_none() {
-            if let Some(i) = target_i {
-                target_f = Some(i as f64);
-            }
-        }
-        let target_s: Option<&str> = if let Value::Text(t) = target {
-            Some(t.as_str())
-        } else {
-            None
-        };
-        let target_b = if let Value::Bool(v) = target {
-            Some(*v)
-        } else {
-            None
-        };
-        let is_eq_filter = matches!(op, crate::sql::ast::BinaryOperator::Eq);
+        let ft = FilterTarget::new(target);
+        let is_eq_filter = matches!(op, BinaryOperator::Eq);
 
         let mut count = 0usize;
         // 🔒 Round-10: fold buffered rows FIRST (newest per key). Their keys
@@ -3511,7 +3645,9 @@ impl ColSegmentStore {
             } else {
                 None
             };
-            let fcol_text = if matches!(tag, ColumnTypeTag::Text) {
+            // 🔑 BLOB columns share the Text layout (bytes verbatim); they are
+            // read through it and compared as bytes only.
+            let fcol_text = if matches!(tag, ColumnTypeTag::Text | ColumnTypeTag::Blob) {
                 seg.read_text_cached(filter_col)
             } else {
                 None
@@ -3522,11 +3658,14 @@ impl ColSegmentStore {
             // 🚀 Segment-level fast path: text equality with no dedup/deletions.
             // Uses eq_count_matches (batch raw-byte scan) instead of per-row
             // eq_bytes closure dispatch.
-            if is_eq_filter && !need_dedup && !has_deletions {
-                if let (Some(fcol), Some(target_bytes)) =
-                    (fcol_text.as_ref(), target_s.map(|s| s.as_bytes()))
+            // BLOB columns are excluded: a text literal is incomparable with
+            // a BLOB cell (see FilterTarget::incomparable), not equal to the
+            // cell that happens to hold the same bytes.
+            if is_eq_filter && tag != ColumnTypeTag::Blob && !need_dedup && !has_deletions {
+                if let (Some(fcol), Some(text_bytes)) =
+                    (fcol_text.as_ref(), ft.s.map(|s| s.as_bytes()))
                 {
-                    count += fcol.eq_count_matches(target_bytes);
+                    count += fcol.eq_count_matches(text_bytes);
                     continue;
                 }
             }
@@ -3540,38 +3679,17 @@ impl ColSegmentStore {
                 let matches = if let Some(ref f) = fcol_fixed {
                     match tag {
                         ColumnTypeTag::Integer | ColumnTypeTag::Timestamp | ColumnTypeTag::Date => {
-                            let v = f.get_i64(i);
-                            // Prefer integer target; if the target is a Float
-                            // (e.g. AVG() subquery resolved to Float), compare
-                            // the column value promoted to f64 against target_f.
-                            if target_i.is_some() {
-                                cmp_opt(v, target_i, op)
-                            } else if target_f.is_some() {
-                                cmp_opt_f64(v.map(|x| x as f64), target_f, op)
-                            } else {
-                                false
-                            }
+                            cell_i64_matches(f.get_i64(i), op, &ft)
                         }
-                        ColumnTypeTag::Float => {
-                            let v = f.get_f64(i);
-                            cmp_opt_f64(v, target_f, op)
-                        }
-                        ColumnTypeTag::Bool => {
-                            let v = f.get_bool(i);
-                            cmp_opt(v, target_b, op)
-                        }
+                        ColumnTypeTag::Float => cell_f64_matches(f.get_f64(i), op, &ft),
+                        ColumnTypeTag::Bool => cell_bool_matches(f.get_bool(i), op, &ft),
                         _ => false,
                     }
                 } else if let Some(ref t) = fcol_text {
-                    // 🚀 Fast path: for equality on text, use eq_bytes (direct
-                    // raw byte comparison, no &str construction or UTF-8 step).
-                    if let (true, Some(ts)) = (is_eq_filter, target_s) {
-                        t.eq_bytes(i, ts.as_bytes())
+                    if tag == ColumnTypeTag::Blob {
+                        cell_blob_matches(t, i, op, &ft)
                     } else {
-                        match t.get_str(i) {
-                            Some(s) => cmp_str(Some(s), target_s, op),
-                            None => false,
-                        }
+                        cell_text_matches(t, i, op, &ft)
                     }
                 } else {
                     false
@@ -3634,35 +3752,9 @@ impl ColSegmentStore {
         let target_norm =
             Self::normalize_filter_target(col_types.get(filter_col.unwrap_or(0)), target);
         let target = &target_norm;
-        let target_i = Self::target_as_i64(target);
-        let target_f = if let Value::Float(v) = target {
-            Some(*v)
-        } else if let Value::Integer(v) = target {
-            // 🔑 Float column compared with integer literal (e.g.
-            // WHERE v >= 15 on a FLOAT column): coerce the integer
-            // to f64 so the float comparison path matches correctly.
-            // Without this, target_f is None and all float rows fail
-            // the filter → SUM returns NULL (wrong).
-            Some(*v as f64)
-        } else {
-            None
-        };
-        let target_s: Option<&str> = if let Value::Text(t) = target {
-            Some(t.as_str())
-        } else {
-            None
-        };
-        // 🔴 BOOLEAN 字面量目标（`WHERE flag = TRUE`）: Bool 不是 Integer，
-        // 此前 target_i/_f/_s 全 None → Bool 过滤臂拿到 None → 所有行被
-        // 静默过滤（MIN/COUNT 恒空）。单独提取布尔目标。
-        let target_b: Option<bool> = match target {
-            Value::Bool(b) => Some(*b),
-            Value::Integer(i) => Some(*i != 0),
-            _ => None,
-        };
+        let ft = FilterTarget::new(target);
         let no_filter = filter_col.is_none();
         let fc = filter_col.unwrap_or(0);
-        let is_eq_filter = matches!(op, crate::sql::ast::BinaryOperator::Eq);
 
         let mut result = AggregateResult::default();
         // 🔒 Round-10: buffered rows fold FIRST; their keys (incl. tombstones)
@@ -3696,10 +3788,13 @@ impl ColSegmentStore {
             } else {
                 None
             };
+            // 🔑 BLOB filter columns share the Text layout (bytes verbatim).
             let fcol_text = if !no_filter
                 && fc < seg.sst.column_tags.len()
-                && matches!(seg.sst.column_tags[fc], ColumnTypeTag::Text)
-            {
+                && matches!(
+                    seg.sst.column_tags[fc],
+                    ColumnTypeTag::Text | ColumnTypeTag::Blob
+                ) {
                 seg.read_text_cached(fc)
             } else {
                 None
@@ -3727,30 +3822,17 @@ impl ColSegmentStore {
                 } else if let Some(ref f) = fcol_fixed {
                     match seg.sst.column_tags[fc] {
                         ColumnTypeTag::Integer | ColumnTypeTag::Timestamp | ColumnTypeTag::Date => {
-                            // Prefer integer target; if the target is a Float
-                            // (e.g. AVG() subquery resolved to Float), compare
-                            // the column value promoted to f64 against target_f.
-                            if target_i.is_some() {
-                                cmp_opt(f.get_i64(i), target_i, op)
-                            } else if target_f.is_some() {
-                                cmp_opt_f64(f.get_i64(i).map(|x| x as f64), target_f, op)
-                            } else {
-                                false
-                            }
+                            cell_i64_matches(f.get_i64(i), op, &ft)
                         }
-                        ColumnTypeTag::Float => cmp_opt_f64(f.get_f64(i), target_f, op),
-                        ColumnTypeTag::Bool => {
-                            let tb = target_b.or(target_i.map(|i| i != 0));
-                            cmp_opt(f.get_bool(i), tb, op)
-                        }
+                        ColumnTypeTag::Float => cell_f64_matches(f.get_f64(i), op, &ft),
+                        ColumnTypeTag::Bool => cell_bool_matches(f.get_bool(i), op, &ft),
                         _ => false,
                     }
                 } else if let Some(ref t) = fcol_text {
-                    // 🚀 Fast path: direct byte comparison for equality filter.
-                    if let (true, Some(ts)) = (is_eq_filter, target_s) {
-                        t.eq_bytes(i, ts.as_bytes())
+                    if seg.sst.column_tags[fc] == ColumnTypeTag::Blob {
+                        cell_blob_matches(t, i, op, &ft)
                     } else {
-                        cmp_str(t.get_str(i), target_s, op)
+                        cell_text_matches(t, i, op, &ft)
                     }
                 } else {
                     false
@@ -3966,43 +4048,16 @@ impl ColSegmentStore {
             std::collections::HashSet::new()
         };
 
-        // Pre-resolve each predicate's target into the typed forms the row
-        // loop needs (mirrors aggregate_filtered's coercion rules: an integer
-        // literal also serves as an f64 target for FLOAT columns).
-        struct PredTarget {
-            target_i: Option<i64>,
-            target_f: Option<f64>,
-            target_s: Option<String>,
-        }
+        // Each predicate's literal, in its filter column's own representation
+        // (see normalize_filter_target), split into typed views. The buffered
+        // rows below compare against the same normalized literal as the
+        // segments.
         let col_types = self.col_types.load();
-        let pred_targets: Vec<PredTarget> = comparisons
+        let pred_norm: Vec<Value> = comparisons
             .iter()
-            .map(|(c, _, t)| {
-                let t = &Self::normalize_filter_target(col_types.get(*c), t);
-                PredTarget {
-                    // 🔑 Boolean literals coerce to 0/1 (SQL `flag = TRUE`): the
-                    // Bool-column branch maps target_i back through `!= 0`. A Bool
-                    // literal previously left target_i None and matched NOTHING
-                    // (`flag = TRUE AND id < 10` counted 0 rows).
-                    target_i: match t {
-                        Value::Integer(v) => Some(*v),
-                        Value::Bool(b) => Some(*b as i64),
-                        // DATE (days) / TIMESTAMP (microseconds) storage form.
-                        _ => Self::target_as_i64(t),
-                    },
-                    target_f: match t {
-                        Value::Float(v) => Some(*v),
-                        Value::Integer(v) => Some(*v as f64),
-                        _ => None,
-                    },
-                    target_s: if let Value::Text(s) = t {
-                        Some(s.as_str().to_string())
-                    } else {
-                        None
-                    },
-                }
-            })
+            .map(|(c, _, t)| Self::normalize_filter_target(col_types.get(*c), t))
             .collect();
+        let pred_targets: Vec<FilterTarget<'_>> = pred_norm.iter().map(FilterTarget::new).collect();
 
         let mut result = MultiAggResult {
             rows: 0,
@@ -4023,7 +4078,7 @@ impl ColSegmentStore {
             let passes = comparisons
                 .iter()
                 .enumerate()
-                .all(|(ci, (_, op, target))| Self::buf_value_matches(vals.get(ci), op, target));
+                .all(|(ci, (_, op, _))| Self::buf_value_matches(vals.get(ci), op, &pred_norm[ci]));
             if !passes {
                 continue;
             }
@@ -4050,7 +4105,11 @@ impl ColSegmentStore {
                 if *col < seg.sst.column_tags.len() {
                     if seg.sst.column_tags[*col].is_fixed() {
                         preds.push((*col, op.clone(), seg.read_fixed_cached(*col), None));
-                    } else if matches!(seg.sst.column_tags[*col], ColumnTypeTag::Text) {
+                    } else if matches!(
+                        seg.sst.column_tags[*col],
+                        ColumnTypeTag::Text | ColumnTypeTag::Blob
+                    ) {
+                        // 🔑 BLOB columns share the Text layout (bytes verbatim).
                         preds.push((*col, op.clone(), None, seg.read_text_cached(*col)));
                     } else {
                         preds.push((*col, op.clone(), None, None));
@@ -4091,30 +4150,16 @@ impl ColSegmentStore {
                         match seg.sst.column_tags[*col] {
                             ColumnTypeTag::Integer
                             | ColumnTypeTag::Timestamp
-                            | ColumnTypeTag::Date => {
-                                if pt.target_i.is_some() {
-                                    cmp_opt(f.get_i64(i), pt.target_i, op)
-                                } else if pt.target_f.is_some() {
-                                    cmp_opt_f64(f.get_i64(i).map(|x| x as f64), pt.target_f, op)
-                                } else {
-                                    false
-                                }
-                            }
-                            ColumnTypeTag::Float => cmp_opt_f64(f.get_f64(i), pt.target_f, op),
-                            ColumnTypeTag::Bool => {
-                                let tb = pt.target_i.map(|v| v != 0);
-                                cmp_opt(f.get_bool(i), tb, op)
-                            }
+                            | ColumnTypeTag::Date => cell_i64_matches(f.get_i64(i), op, pt),
+                            ColumnTypeTag::Float => cell_f64_matches(f.get_f64(i), op, pt),
+                            ColumnTypeTag::Bool => cell_bool_matches(f.get_bool(i), op, pt),
                             _ => false,
                         }
                     } else if let Some(ref t) = text {
-                        if matches!(op, BinaryOperator::Eq) {
-                            pt.target_s
-                                .as_deref()
-                                .map(|ts| t.eq_bytes(i, ts.as_bytes()))
-                                .unwrap_or(false)
+                        if seg.sst.column_tags[*col] == ColumnTypeTag::Blob {
+                            cell_blob_matches(t, i, op, pt)
                         } else {
-                            cmp_str(t.get_str(i), pt.target_s.as_deref(), op)
+                            cell_text_matches(t, i, op, pt)
                         }
                     } else {
                         false

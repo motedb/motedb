@@ -9491,6 +9491,16 @@ impl QueryExecutor {
                     SelectColumn::Column(name) => name.clone(),
                     SelectColumn::ColumnWithAlias(_, alias) => alias.clone(),
                     SelectColumn::Expr(_, Some(alias)) => alias.clone(),
+                    // 🔴 顶层聚合调用按 SQL 文本命名（`COUNT(*)`、`SUM(id)`）
+                    // —— 与向量化路径、JOIN 路径、分组路径的命名一致。此前
+                    // 一律 `expr_N`: 关闭向量化执行器时，同一条
+                    // `SELECT COUNT(*) FROM t` 的列名从 "COUNT(*)" 变成
+                    // "expr_0"。嵌在算术式里的聚合（`SUM(x) + 1`）保持原约定。
+                    SelectColumn::Expr(e, None)
+                        if matches!(e, Expr::FunctionCall { .. }) && Self::is_aggregate_expr(e) =>
+                    {
+                        Self::expr_to_column_name(e)
+                    }
                     SelectColumn::Expr(_, None) => format!("expr_{}", idx),
                     SelectColumn::Star => "*".to_string(),
                 })
