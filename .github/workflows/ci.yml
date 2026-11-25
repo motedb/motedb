@@ -255,6 +255,36 @@ jobs:
             exit 101
           fi
           echo "attempt 1 outcome=${{ steps.ci1.outcome }}, attempt 2 outcome=${{ steps.ci2.outcome }} — suite OK"
+      # 🔴 回归矩阵在向量化执行器**关闭**时再跑一遍（MOTE_VEC=off）。0.18.6
+      # 的自查挖出好几类只在关闭模式下出现的 bug（DISTINCT、聚合类型、行序
+      # 分页、过滤聚合快路径），而此前 CI 只跑开启模式。二进制已由上面的步骤
+      # 编好，这一步只是换个环境变量重跑这些套件（本机约 2 分钟，其中差分
+      # 测试 80 轮占大头）。
+      - name: regression matrix with the vectorized executor off (MOTE_VEC=off)
+        if: matrix.os == 'ubuntu-latest'
+        env:
+          CI: "1"
+          MOTE_VEC: "off"
+        run: |
+          cargo test --workspace --all-features --no-fail-fast \
+            --test test_path_matrix_correctness \
+            --test test_regression_path_matrix_bugs \
+            --test test_reopen_dml_matrix \
+            --test test_agg_vector_spatial_matrix \
+            --test test_join_subquery_window_matrix \
+            --test test_fts_dml_rrf_matrix \
+            --test test_cview_txn_index_matrix \
+            --test test_knn_literal_forms \
+            --test test_multiseg_versions_matrix \
+            --test test_layout_order_consistency \
+            --test test_distinct_semantics \
+            --test test_join_aggregate_semantics \
+            --test test_executor_off_aggregates \
+            --test test_blob_type \
+            --test test_bug_hunt_v106 \
+            --test test_cmp_differential \
+            --test test_file_layout \
+            -- --test-threads=1
       - name: diagnostics (per-binary pass → step summary + annotations)
         if: failure()
         run: |
