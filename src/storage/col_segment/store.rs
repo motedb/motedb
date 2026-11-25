@@ -3476,7 +3476,7 @@ impl ColSegmentStore {
                 _ => false,
             },
             // BLOB: bytewise, same order as Value (buffered twin of
-            // blob_cell_matches).
+            // cell_blob_matches).
             (Value::Blob(a), Value::Blob(b)) => {
                 use std::cmp::Ordering;
                 match a.as_slice().cmp(b.as_slice()) {
