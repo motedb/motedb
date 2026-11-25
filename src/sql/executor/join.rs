@@ -1456,23 +1456,116 @@ impl QueryExecutor {
             if aggs.is_empty() {
                 return Ok(None);
             }
+            // 🔴 聚合累加器 —— 与其余聚合路径（向量化累加器 / 单表逐行路径）
+            // 同一套类型规则:
+            //   SUM: 整数输入按 i64 精确累加 → Integer（溢出才落到 f64）;
+            //        出现过 Float 输入 → Float; 没有非空值 → NULL
+            //   AVG: Float(和 / 非空值个数)
+            //   MIN / MAX: 按引擎级 Value 偏序比较，保留列的值类型
+            //        （TEXT / DATE / TIMESTAMP / BOOLEAN）
+            //   COUNT(col): 非空值个数
+            // 此前只有 f64 一种状态: SUM(int) 返回 Float（和超过 2^53 丢
+            // 精度），MIN/MAX 对 TEXT / DATE / TIMESTAMP 恒为 NULL。
             #[derive(Clone)]
-            struct Acc {
+            struct AccAgg {
+                nn: u64,      // 非空值个数（COUNT(col)、AVG 的分母）
+                int_sum: i64, // 整数输入的精确和
+                sum: f64,     // 浮点输入（及整数溢出后）的和
+                has_float: bool,
+                min: Option<Value>,
+                max: Option<Value>,
+            }
+            impl AccAgg {
+                fn new() -> Self {
+                    Self {
+                        nn: 0,
+                        int_sum: 0,
+                        sum: 0.0,
+                        has_float: false,
+                        min: None,
+                        max: None,
+                    }
+                }
+
+                /// 整数累加; 溢出时把已有整数和转入 f64（同向量化累加器）。
+                fn add_int(&mut self, x: i64) {
+                    if let Some(s) = self.int_sum.checked_add(x) {
+                        self.int_sum = s;
+                    } else {
+                        self.has_float = true;
+                        self.sum += self.int_sum as f64;
+                        self.sum += x as f64;
+                        self.int_sum = 0;
+                    }
+                }
+
+                fn sum_value(&self) -> Value {
+                    if self.nn == 0 {
+                        Value::Null
+                    } else if self.has_float {
+                        Value::Float(self.sum + self.int_sum as f64)
+                    } else {
+                        Value::Integer(self.int_sum)
+                    }
+                }
+
+                fn avg_value(&self) -> Value {
+                    if self.nn == 0 {
+                        Value::Null
+                    } else {
+                        Value::Float((self.sum + self.int_sum as f64) / self.nn as f64)
+                    }
+                }
+
+                /// 折叠一个非缺失值。DATE / TIMESTAMP / BOOLEAN 按其底层数值
+                /// 参与 SUM（与默认模式下单表聚合一致）; TEXT 等非数值计为
+                /// 0，但计入非空值个数。新变体必须在此归类（无通配臂）。
+                fn add(&mut self, v: &Value) {
+                    match v {
+                        Value::Null => return,
+                        Value::Integer(x) => self.add_int(*x),
+                        Value::Bool(b) => self.add_int(*b as i64),
+                        Value::Date(d) => self.add_int(d.days() as i64),
+                        Value::Timestamp(t) => self.add_int(t.as_micros()),
+                        Value::Float(x) => {
+                            self.sum += *x;
+                            self.has_float = true;
+                        }
+                        Value::Text(_)
+                        | Value::Blob(_)
+                        | Value::Vector(_)
+                        | Value::Tensor(_)
+                        | Value::Spatial(_)
+                        | Value::TextDoc(_) => {}
+                    }
+                    self.nn += 1;
+                    if self
+                        .min
+                        .as_ref()
+                        .is_none_or(|m| v.partial_cmp(m) == Some(std::cmp::Ordering::Less))
+                    {
+                        self.min = Some(v.clone());
+                    }
+                    if self
+                        .max
+                        .as_ref()
+                        .is_none_or(|m| v.partial_cmp(m) == Some(std::cmp::Ordering::Greater))
+                    {
+                        self.max = Some(v.clone());
+                    }
+                }
+            }
+            #[derive(Clone)]
+            struct GroupAcc {
                 count: u64,
-                nn: Vec<u64>,
-                sum: Vec<f64>,
-                minv: Vec<Option<f64>>,
-                maxv: Vec<Option<f64>>,
+                aggs: Vec<AccAgg>,
             }
             let k = aggs.len();
-            let new_acc = |k: usize| Acc {
+            let new_acc = |k: usize| GroupAcc {
                 count: 0,
-                nn: vec![0; k],
-                sum: vec![0.0; k],
-                minv: vec![None; k],
-                maxv: vec![None; k],
+                aggs: vec![AccAgg::new(); k],
             };
-            let mut groups: HashMap<Vec<Value>, Acc> = HashMap::with_capacity(256);
+            let mut groups: HashMap<Vec<Value>, GroupAcc> = HashMap::with_capacity(256);
             let mut order_keys: Vec<Vec<Value>> = Vec::with_capacity(256);
             for row in &filtered {
                 let key: Vec<Value> = group_pos
@@ -1486,56 +1579,26 @@ impl QueryExecutor {
                 let acc = groups.get_mut(&key).expect("group just ensured");
                 acc.count += 1;
                 for (i, a) in aggs.iter().enumerate() {
-                    let Some(p) = a.pos else { continue };
-                    match row.get(p) {
-                        Some(Value::Integer(x)) => {
-                            acc.nn[i] += 1;
-                            acc.sum[i] += *x as f64;
-                            acc.minv[i] =
-                                Some(acc.minv[i].map_or(*x as f64, |m: f64| m.min(*x as f64)));
-                            acc.maxv[i] =
-                                Some(acc.maxv[i].map_or(*x as f64, |m: f64| m.max(*x as f64)));
-                        }
-                        Some(Value::Float(x)) => {
-                            acc.nn[i] += 1;
-                            acc.sum[i] += *x;
-                            acc.minv[i] = Some(acc.minv[i].map_or(*x, |m: f64| m.min(*x)));
-                            acc.maxv[i] = Some(acc.maxv[i].map_or(*x, |m: f64| m.max(*x)));
-                        }
-                        // COUNT(col) counts every NON-NULL value — including
-                        // TEXT/TIMESTAMP/BOOL, which carry no numeric fold.
-                        Some(Value::Null) | None => {}
-                        Some(_) => {
-                            acc.nn[i] += 1;
+                    if let Some(p) = a.pos {
+                        if let Some(v) = row.get(p) {
+                            acc.aggs[i].add(v);
                         }
                     }
                 }
             }
-            let finish = |acc: &Acc| -> Vec<Value> {
+            let finish = |g: &GroupAcc| -> Vec<Value> {
                 aggs.iter()
                     .enumerate()
                     .map(|(i, a)| match a.func.as_str() {
                         "COUNT" => Value::Integer(if a.pos.is_none() {
-                            acc.count as i64
+                            g.count as i64
                         } else {
-                            acc.nn[i] as i64
+                            g.aggs[i].nn as i64
                         }),
-                        "SUM" => {
-                            if acc.nn[i] > 0 {
-                                Value::Float(acc.sum[i])
-                            } else {
-                                Value::Null
-                            }
-                        }
-                        "AVG" => {
-                            if acc.nn[i] > 0 {
-                                Value::Float(acc.sum[i] / acc.nn[i] as f64)
-                            } else {
-                                Value::Null
-                            }
-                        }
-                        "MIN" => acc.minv[i].map(Value::Float).unwrap_or(Value::Null),
-                        _ => acc.maxv[i].map(Value::Float).unwrap_or(Value::Null),
+                        "SUM" => g.aggs[i].sum_value(),
+                        "AVG" => g.aggs[i].avg_value(),
+                        "MIN" => g.aggs[i].min.clone().unwrap_or(Value::Null),
+                        _ => g.aggs[i].max.clone().unwrap_or(Value::Null),
                     })
                     .collect()
             };

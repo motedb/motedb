@@ -69,6 +69,24 @@
 - 多个聚合组合且谓词含 `BETWEEN` 时（折叠为多谓词后落入融合聚合），
   `MIN(ts)` / `MAX(ts)` 返回 `Integer` 而非 `Timestamp`
 
+### JOIN 上的聚合: 文本 / 日期的 MIN / MAX 恒为 NULL，整数和丢精度
+
+`JOIN + GROUP BY` / `JOIN + 聚合` 落到逐行累加器时（聚合在被连接的小表
+一侧、WHERE 同时涉及两张表，或 `MOTE_VEC=off`），累加器只维护 f64 一种
+状态。**默认配置下即可复现**，不是关闭向量化才有的问题:
+
+- `MIN` / `MAX` 对 TEXT、DATE、TIMESTAMP 列恒返回 `NULL` —— 值是错的，
+  不只是类型（`SELECT i.tier, MIN(i.label), MAX(i.made_on) … GROUP BY
+  i.tier`）
+- `SUM(int_col)` 返回 `Float` 而非 `Integer`; 和超过 2^53 时丢精度
+  （3 × (2^52 + 1) 得 13510798882111492，精确值是 …491）
+- `SUM(bool_col)` 返回 `Float(0.0)`，而非 true 的个数
+
+修复: 累加器按类型折叠 —— 整数（含 BOOLEAN / DATE / TIMESTAMP 的底层数值）
+按 i64 精确累加，出现过浮点输入才转 `Float`; `MIN` / `MAX` 按引擎级值偏序
+比较并保留值类型; TEXT 等非数值在 `SUM` / `AVG` 中计为 0（与默认模式下的
+单表聚合一致）。空集仍返回一行、`COUNT` 为 0。
+
 ### 依赖与供应链审计闸门
 
 - **`parquet` / `arrow-*` 59.3.1 → 59.3.3**。RUSTSEC-2026-0595（11-23 发布，
@@ -102,6 +120,8 @@
   与 CHECKPOINT 之后，22 种查询形状逐行相同
 - `test_distinct_semantics`: DISTINCT 的 WHERE、多列、成簇数据、25000
   个不同值、NULL
+- `test_join_aggregate_semantics`: JOIN 上的聚合对 TEXT / DATE /
+  TIMESTAMP 的 MIN / MAX、整数和的精度、布尔求和、空集
 - 上述测试在向量化执行器开 / 关两种模式下均通过（CI 默认只跑开启模式）
 
 ### 文档
