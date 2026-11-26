@@ -262,3 +262,127 @@ fn aggregate_result_columns_are_named_after_the_call() {
         vec!["expr_0"]
     );
 }
+
+/// 聚合列是非数值类型（TEXT / DATE / BOOLEAN）时走的是"先物化再聚合"的
+/// 逐行路径。它的主谓词曾直接拿 `Value` 做 `==` / `partial_cmp`（绕过语义
+/// 层）: `WHERE flag = 1` 一行都匹配不上，整条查询返回 NULL; 它的 SUM /
+/// AVG / MIN / MAX 又另有一套类型规则（文本被排除在 SUM 外、布尔折成
+/// 整数、`i64::MIN` 被当哨兵丢掉），与向量化路径不一致。现在两条逐行路径
+/// （单表物化聚合、JOIN 聚合）共用 `ValueAgg`，谓词走 `semantics::eval_cmp`。
+///
+/// 期望值 = 默认模式（向量化路径）的结果; 两种模式都必须给出同样的值。
+#[test]
+fn non_numeric_aggregate_columns_share_the_vectorized_rules() {
+    let dir = TempDir::new().unwrap();
+    let db = Database::create(dir.path()).unwrap();
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY, k INT, s TEXT, b BOOL, d DATE, f REAL)")
+        .unwrap();
+    db.execute(
+        "INSERT INTO t VALUES
+            (1, 1, 'beta',  TRUE,  '2026-01-05', 0.5),
+            (2, 1, 'alpha', FALSE, '2026-01-03', 1.5),
+            (3, 2, NULL,    NULL,  NULL,         2.5),
+            (4, 2, 'gamma', TRUE,  '2026-01-09', 3.5)",
+    )
+    .unwrap();
+    let d = |days: i32| format!("Date(Date {{ days: {days} }})");
+    let days = |y: i32, m: u32, dd: u32| -> i32 {
+        // 1970-01-01 起的天数（与 Date 的存储一致: 探针里 2026-01-05 = 20458）
+        let y = if m <= 2 { y - 1 } else { y };
+        let era = y.div_euclid(400);
+        let yoe = y - era * 400;
+        let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) as i32 + 2) / 5 + dd as i32 - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        era * 146097 + doe - 719468
+    };
+    let (d03, d05, d09) = (days(2026, 1, 3), days(2026, 1, 5), days(2026, 1, 9));
+
+    // 每行 → 各列的 Debug 字符串（带类型标签）。
+    let show = |sql: &str| -> Vec<Vec<String>> {
+        db.query(sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+            .iter()
+            .map(|r| r.iter().map(|v| format!("{v:?}")).collect::<Vec<_>>())
+            .collect()
+    };
+    let text = |s: &str| format!("Text(ArcString(\"{s}\"))");
+
+    // 布尔列对数值字面量: 行必须被选中（此前关闭模式下恒为 NULL）。
+    for pred in ["b = 1", "b = TRUE", "b = 1.0"] {
+        assert_eq!(
+            show(&format!(
+                "SELECT MIN(s), MAX(s), MIN(b), MAX(b), MIN(d), MAX(d), SUM(b) \
+                 FROM t WHERE {pred}"
+            )),
+            vec![vec![
+                text("beta"),
+                text("gamma"),
+                "Bool(true)".to_string(),
+                "Bool(true)".to_string(),
+                d(d05),
+                d(d09),
+                "Integer(2)".to_string(),
+            ]],
+            "aggregates over TEXT / BOOLEAN / DATE with `{pred}`"
+        );
+    }
+    // 无 WHERE: 类型规则与向量化路径一致。
+    assert_eq!(
+        show("SELECT SUM(b), AVG(b), MIN(b), MAX(b), MIN(s), MAX(s) FROM t"),
+        vec![vec![
+            "Integer(2)".to_string(),
+            format!("Float({})", 2.0 / 3.0),
+            "Bool(false)".to_string(),
+            "Bool(true)".to_string(),
+            text("alpha"),
+            text("gamma"),
+        ]]
+    );
+    // 文本在 SUM / AVG 里计为 0（非空值仍计入分母）; 日期按天数求和。
+    assert_eq!(
+        show("SELECT SUM(s), AVG(s), SUM(d), AVG(d) FROM t"),
+        vec![vec![
+            "Integer(0)".to_string(),
+            "Float(0.0)".to_string(),
+            format!("Integer({})", d03 + d05 + d09),
+            format!("Float({})", (d03 + d05 + d09) as f64 / 3.0),
+        ]]
+    );
+    assert_eq!(
+        show("SELECT SUM(s), AVG(s) FROM t WHERE b = 1"),
+        vec![vec!["Integer(0)".to_string(), "Float(0.0)".to_string()]]
+    );
+    // 空集。
+    assert_eq!(
+        show("SELECT SUM(b), AVG(b), MIN(s), MAX(d) FROM t WHERE b = 0 AND id < 0"),
+        vec![vec!["Null".to_string(); 4]]
+    );
+
+    // 整数列与文本列一起聚合时也走逐行路径: 整数和必须精确。
+    db.execute("CREATE TABLE m (id INT PRIMARY KEY, v INT, s TEXT, b BOOL)")
+        .unwrap();
+    db.execute(
+        "INSERT INTO m VALUES
+            (1, -9223372036854775807, 'a', TRUE),
+            (2, 5, 'b', TRUE),
+            (3, 1, NULL, FALSE)",
+    )
+    .unwrap();
+    assert_eq!(
+        show("SELECT SUM(v), MIN(s), MAX(s) FROM m WHERE b = 1"),
+        vec![vec![
+            "Integer(-9223372036854775802)".to_string(),
+            text("a"),
+            text("b"),
+        ]]
+    );
+    assert_eq!(
+        show("SELECT SUM(v), MIN(s) FROM m"),
+        vec![vec!["Integer(-9223372036854775801)".to_string(), text("a")]]
+    );
+    // 不可比类型的主谓词同样走语义层规则。
+    assert_eq!(
+        show("SELECT MIN(s), MAX(d) FROM t WHERE s <> 3"),
+        vec![vec![text("alpha"), d(d09)]]
+    );
+}

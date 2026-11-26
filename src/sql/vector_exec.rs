@@ -1870,6 +1870,15 @@ pub fn try_vec_group_by(
     for (k, accs) in groups_1 {
         merged.push((vec![k], accs));
     }
+    // 🔴 DATE / TIMESTAMP 键在组表里是裸整数（天数 / 微秒）—— 输出前按键列
+    // 的类型还原（见 restore_calendar_key）。
+    let key_col_types: Vec<Option<ColumnType>> = key_exprs
+        .iter()
+        .map(|ke| match ke {
+            KeyExpr::Col(pos) => cts.get(*pos).cloned(),
+            _ => None,
+        })
+        .collect();
     let rows_from = merged;
     let mut rows: Vec<Vec<Value>> = rows_from
         .into_iter()
@@ -1877,7 +1886,7 @@ pub fn try_vec_group_by(
             out_cols
                 .iter()
                 .map(|c| match c {
-                    Out::Key(i) => keys[*i].clone(),
+                    Out::Key(i) => restore_calendar_key(key_col_types[*i].as_ref(), &keys[*i]),
                     Out::Agg(i) => {
                         accs[*i].finalize(agg_specs[*i].func, agg_specs[*i].ts, agg_specs[*i].date)
                     }
@@ -1945,6 +1954,22 @@ pub fn try_vec_group_by(
 }
 
 // ───────────────────────── M3: 批 hash equi-JOIN ─────────────────────────
+
+/// 分组键在组表里按存储形式存放 —— DATE 的天数、TIMESTAMP 的微秒都是裸
+/// `Value::Integer`。输出时按键列的类型还原成各自的变体; 此前
+/// `GROUP BY <date_col>` 的第一列是 `Integer(20454)` 而不是 `Date`（关闭
+/// 向量化执行器时走的通用路径是对的，两种模式的结果因此不一致）。
+fn restore_calendar_key(ct: Option<&ColumnType>, v: &Value) -> Value {
+    match (ct, v) {
+        (Some(ColumnType::Timestamp), Value::Integer(raw)) => {
+            Value::Timestamp(crate::types::Timestamp::from_micros(*raw))
+        }
+        (Some(ColumnType::Date), Value::Integer(raw)) => {
+            Value::Date(crate::types::Date::from_days(*raw as i32))
+        }
+        _ => v.clone(),
+    }
+}
 
 /// 类型化 join 键 (与既有 hash_join_inner 的 JoinKey 同归一规则:
 /// 小整数与浮点共享 Num 位形跨类型匹配, 大整数保全 64 位)。
@@ -2556,6 +2581,17 @@ pub fn try_vec_equi_join_gb(
     }
 
     // ── 输出 (与 M2 相同: 双表合并 + ORDER BY + LIMIT) ──
+    // 🔴 DATE / TIMESTAMP 键在组表里是裸整数 —— 输出前按键列的类型还原
+    // （探测侧键按探测 schema，build 侧组键按 build schema）。
+    let probe_key_types: Vec<Option<ColumnType>> = key_exprs
+        .iter()
+        .map(|ke| match ke {
+            KeyExpr::Col(pos) => pschema.col_types().get(*pos).cloned(),
+            _ => None,
+        })
+        .collect();
+    let build_key_type: Option<ColumnType> =
+        bgroup_col.and_then(|p| bschema.col_types().get(p).cloned());
     let mut merged: Vec<(Vec<Value>, Vec<VecAcc>)> = groups_v.into_iter().collect();
     for (k, accs) in groups_1 {
         merged.push((vec![k], accs));
@@ -2571,9 +2607,9 @@ pub fn try_vec_equi_join_gb(
             out_cols
                 .iter()
                 .map(|c| match c {
-                    Out::Key(i) => keys[*i].clone(),
+                    Out::Key(i) => restore_calendar_key(probe_key_types[*i].as_ref(), &keys[*i]),
                     // build 侧组键: 单键 — 组键即 merged key 本身
-                    Out::BKey => keys[0].clone(),
+                    Out::BKey => restore_calendar_key(build_key_type.as_ref(), &keys[0]),
                     Out::Agg(i) => {
                         accs[*i].finalize(agg_specs[*i].func, agg_specs[*i].ts, agg_specs[*i].date)
                     }

@@ -1,6 +1,111 @@
 //! 聚合簇：col-segment 聚合/多聚合/GROUP BY 下推 + WHERE 解析辅助。
 use super::*;
 
+/// 值级聚合累加器 —— 逐行执行路径（单表物化聚合、JOIN 聚合）共用的
+/// 类型规则，与向量化累加器 `VecAcc` 在批数据上的规则一致:
+///   SUM: 整数输入按 i64 精确累加 → Integer（溢出才落到 f64）; 出现过
+///        Float 输入 → Float; 没有非空值 → NULL
+///   AVG: Float(和 / 非空值个数)
+///   MIN / MAX: 按语义层比较（`semantics::compare`），保留列的值类型
+///        （TEXT / DATE / TIMESTAMP / BOOLEAN）
+/// DATE / TIMESTAMP / BOOLEAN 按其底层数值参与 SUM; TEXT 等非数值计为
+/// 0，但计入非空值个数。新增 `Value` 变体必须在此归类（无通配臂）。
+///
+/// 此前两条路径各写一份: 单表物化路径把 TEXT / DATE 排除在 SUM 之外
+/// （`SUM(text)` = Float(-0.0)、`AVG(text)` = NULL）、MIN/MAX 把 BOOLEAN
+/// 折成 Integer，还把 i64::MIN 当哨兵从 SUM 里丢掉。
+#[derive(Clone)]
+pub(super) struct ValueAgg {
+    /// 非空值个数（AVG 的分母）
+    pub(super) nn: u64,
+    int_sum: i64,
+    /// 浮点输入（及整数溢出后）的和（补偿求和，同 VecAcc）
+    sum: crate::types::CompSum,
+    has_float: bool,
+    pub(super) min: Option<Value>,
+    pub(super) max: Option<Value>,
+}
+
+impl ValueAgg {
+    pub(super) fn new() -> Self {
+        Self {
+            nn: 0,
+            int_sum: 0,
+            sum: crate::types::CompSum::default(),
+            has_float: false,
+            min: None,
+            max: None,
+        }
+    }
+
+    /// 整数累加; 溢出时把已有整数和转入 f64（同 VecAcc::add_int）。
+    fn add_int(&mut self, x: i64) {
+        if let Some(s) = self.int_sum.checked_add(x) {
+            self.int_sum = s;
+        } else {
+            self.has_float = true;
+            self.sum.add(self.int_sum as f64);
+            self.sum.add(x as f64);
+            self.int_sum = 0;
+        }
+    }
+
+    pub(super) fn sum_value(&self) -> Value {
+        if self.nn == 0 {
+            Value::Null
+        } else if self.has_float {
+            Value::Float(self.sum.total() + self.int_sum as f64)
+        } else {
+            Value::Integer(self.int_sum)
+        }
+    }
+
+    pub(super) fn avg_value(&self) -> Value {
+        if self.nn == 0 {
+            Value::Null
+        } else {
+            Value::Float((self.sum.total() + self.int_sum as f64) / self.nn as f64)
+        }
+    }
+
+    /// 折叠一个非缺失值。
+    pub(super) fn add(&mut self, v: &Value) {
+        use crate::sql::semantics::{compare, Cmp3, OrdOp};
+        match v {
+            Value::Null => return,
+            Value::Integer(x) => self.add_int(*x),
+            Value::Bool(b) => self.add_int(*b as i64),
+            Value::Date(d) => self.add_int(d.days() as i64),
+            Value::Timestamp(t) => self.add_int(t.as_micros()),
+            Value::Float(x) => {
+                self.sum.add(*x);
+                self.has_float = true;
+            }
+            Value::Text(_)
+            | Value::Blob(_)
+            | Value::Vector(_)
+            | Value::Tensor(_)
+            | Value::Spatial(_)
+            | Value::TextDoc(_) => {}
+        }
+        self.nn += 1;
+        if self
+            .min
+            .as_ref()
+            .is_none_or(|m| compare(v, m, OrdOp::Lt) == Cmp3::True)
+        {
+            self.min = Some(v.clone());
+        }
+        if self
+            .max
+            .as_ref()
+            .is_none_or(|m| compare(v, m, OrdOp::Gt) == Cmp3::True)
+        {
+            self.max = Some(v.clone());
+        }
+    }
+}
+
 impl QueryExecutor {
     /// Materialize a SELECT via `execute_select_internal` and wrap as streaming.
     /// ColSegmentStore multi-segment aggregate: COUNT/SUM/MIN/MAX/GROUP BY
@@ -708,56 +813,31 @@ impl QueryExecutor {
     /// Build a row predicate closure from a comparison operator + target value.
     /// The closure receives `Option<&Value>` (the filter column's value, None =
     /// NULL) and applies the operator, treating NULLs as non-matching.
+    ///
+    /// 走语义层 `semantics::eval_cmp` —— 与同一聚合路径里的后置过滤
+    /// （`apply_op_value`）、向量化叶谓词同一套裁决。此前这里直接用
+    /// `Value` 的 `==` / `partial_cmp`: 布尔列对数值字面量
+    /// （`WHERE flag = 1`）一行都匹配不上，聚合列是 TEXT / DATE / BOOLEAN
+    /// 时整条查询返回 NULL。
     pub(super) fn build_comparison_predicate(
         op: crate::sql::ast::BinaryOperator,
         target: Value,
     ) -> Box<dyn Fn(Option<&Value>) -> bool> {
-        use crate::sql::ast::BinaryOperator;
         // 🔑 SQL 三值逻辑: 与 NULL 的任何比较 (= <> < > <= >=) 都是
-        // UNKNOWN → 不匹配。Value::partial_cmp 的 NULL-最小全序是
-        // ORDER BY 语义，直接用于过滤会让 `grp > NULL` 匹配全部行、
-        // `v < 100` 匹配 NULL 值行 (differential fuzz: MIN(cat) WHERE
-        // grp > NULL 返回 '' 而非 NULL)。
+        // UNKNOWN → 不匹配。
         if matches!(target, Value::Null) {
             return Box::new(|_| false);
         }
-        fn non_null(fv: Option<&Value>) -> Option<&Value> {
-            fv.filter(|v| !matches!(v, Value::Null))
-        }
-        match op {
-            BinaryOperator::Eq => Box::new(move |fv: Option<&Value>| non_null(fv) == Some(&target)),
-            BinaryOperator::Ne => {
-                // NULL != target is NULL (not true), so NULLs don't match.
-                Box::new(move |fv: Option<&Value>| match non_null(fv) {
-                    Some(v) => v != &target,
-                    None => false,
-                })
-            }
-            BinaryOperator::Lt => Box::new(move |fv: Option<&Value>| match non_null(fv) {
-                Some(v) => v.partial_cmp(&target) == Some(std::cmp::Ordering::Less),
-                None => false,
-            }),
-            BinaryOperator::Gt => Box::new(move |fv: Option<&Value>| match non_null(fv) {
-                Some(v) => v.partial_cmp(&target) == Some(std::cmp::Ordering::Greater),
-                None => false,
-            }),
-            BinaryOperator::Le => Box::new(move |fv: Option<&Value>| match non_null(fv) {
-                Some(v) => matches!(
-                    v.partial_cmp(&target),
-                    Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
-                ),
-                None => false,
-            }),
-            BinaryOperator::Ge => Box::new(move |fv: Option<&Value>| match non_null(fv) {
-                Some(v) => matches!(
-                    v.partial_cmp(&target),
-                    Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
-                ),
-                None => false,
-            }),
+        let Some(ord) = crate::sql::semantics::OrdOp::from_binary(&op) else {
             // Any other operator: never match (defensive — shouldn't happen).
-            _ => Box::new(|_| false),
-        }
+            return Box::new(|_| false);
+        };
+        Box::new(move |fv: Option<&Value>| {
+            let Some(v) = fv.filter(|v| !matches!(v, Value::Null)) else {
+                return false;
+            };
+            crate::sql::semantics::eval_cmp(v, &target, ord).is_true()
+        })
     }
 
     /// Multi-aggregate (COUNT/SUM/MIN/MAX) without GROUP BY, via multi-segment scan.
@@ -1519,8 +1599,29 @@ impl QueryExecutor {
         let columns: Vec<String> = self
             .build_select_columns(&stmt.columns, schema)
             .unwrap_or_default();
+        // SUM / AVG / MIN / MAX 走共享的值级累加器（见 ValueAgg）——
+        // 这条路径只在聚合列是 TEXT / DATE / BOOLEAN 等类型时到达，此前的
+        // 类型规则与向量化累加器不一致。COUNT 沿用下面的计数分支。
+        let value_aggs: Vec<Option<ValueAgg>> = aggs
+            .iter()
+            .map(|a| {
+                if !matches!(a.func.as_str(), "SUM" | "AVG" | "MIN" | "MAX") {
+                    return None;
+                }
+                let col_idx = a.col.and_then(|c| scan_cols.iter().position(|&s| s == c));
+                let mut acc = ValueAgg::new();
+                if let Some(ci) = col_idx {
+                    for (_, row) in &scanned {
+                        if let Some(v) = row.get(ci) {
+                            acc.add(v);
+                        }
+                    }
+                }
+                Some(acc)
+            })
+            .collect();
         let mut result_row: Vec<Value> = Vec::with_capacity(aggs.len());
-        for a in &aggs {
+        for (ai, a) in aggs.iter().enumerate() {
             let col_idx_in_scan = a.col.and_then(|c| scan_cols.iter().position(|&s| s == c));
             match a.func.as_str() {
                 "COUNT" => {
@@ -1540,236 +1641,20 @@ impl QueryExecutor {
                     result_row.push(Value::Integer(n as i64));
                 }
                 "SUM" => {
-                    // SUM ignores NULLs; SUM over zero non-NULL values is NULL.
-                    let non_null: Vec<&Value> = scanned
-                        .iter()
-                        .filter_map(|(_, row)| col_idx_in_scan.and_then(|ci| row.get(ci)))
-                        .filter(|v| !matches!(v, Value::Null))
-                        .collect();
-                    if non_null.is_empty() {
-                        result_row.push(Value::Null);
-                    } else {
-                        // Return Integer for all-integer columns (consistency), else Float.
-                        // 🔑 Treat BOOLEAN as numeric (TRUE=1, FALSE=0) so
-                        // SUM over a BOOLEAN column sums 1s/0s instead of
-                        // silently dropping every Bool value (which yielded
-                        // Float(-0.0) / wrong NULL for AVG/MIN/MAX).
-                        let all_int = non_null
-                            .iter()
-                            .all(|v| matches!(v, Value::Integer(_) | Value::Bool(_)));
-                        if all_int {
-                            let s: i64 = non_null
-                                .iter()
-                                .filter_map(|v| {
-                                    if let Value::Integer(i) = v {
-                                        Some(*i)
-                                    } else if let Value::Bool(b) = v {
-                                        Some(if *b { 1 } else { 0 })
-                                    } else {
-                                        None
-                                    }
-                                })
-                                .filter(|&v| v != i64::MIN)
-                                .sum();
-                            result_row.push(Value::Integer(s));
-                        } else {
-                            let s: f64 = non_null
-                                .iter()
-                                .filter_map(|v| {
-                                    if let Value::Float(f) = v {
-                                        Some(*f)
-                                    } else if let Value::Integer(i) = v {
-                                        Some(*i as f64)
-                                    } else if let Value::Bool(b) = v {
-                                        Some(if *b { 1.0 } else { 0.0 })
-                                    } else {
-                                        None
-                                    }
-                                })
-                                .sum();
-                            result_row.push(Value::Float(s));
-                        }
-                    }
-                }
-                "MIN" => {
-                    // 🔑 Handle Integer columns too (was Float-only, so Integer
-                    // MIN returned the INFINITY fold seed). Decode by value type.
-                    // 🔑 BOOLEAN values are folded into the integer collection
-                    // (TRUE=1, FALSE=0) so MIN/MAX over a BOOLEAN column works.
-                    let ints: Vec<i64> = scanned
-                        .iter()
-                        .filter_map(|(_, row)| {
-                            col_idx_in_scan
-                                .and_then(|ci| row.get(ci))
-                                .and_then(|v| {
-                                    if let Value::Integer(i) = v {
-                                        Some(*i)
-                                    } else if let Value::Bool(b) = v {
-                                        Some(if *b { 1 } else { 0 })
-                                    } else {
-                                        None
-                                    }
-                                })
-                                .filter(|&v| v != i64::MIN) // MIN = NULL sentinel
-                        })
-                        .collect();
-                    let floats: Vec<f64> = scanned
-                        .iter()
-                        .filter_map(|(_, row)| {
-                            col_idx_in_scan.and_then(|ci| row.get(ci)).and_then(|v| {
-                                if let Value::Float(f) = v {
-                                    Some(*f)
-                                } else {
-                                    None
-                                }
-                            })
-                        })
-                        .filter(|v| !v.is_nan())
-                        .collect();
-                    // 🚨 Text MIN: was missing → returned NULL for TEXT columns.
-                    let texts: Vec<String> = scanned
-                        .iter()
-                        .filter_map(|(_, row)| {
-                            col_idx_in_scan.and_then(|ci| row.get(ci)).and_then(|v| {
-                                if let Value::Text(t) = v {
-                                    Some(t.as_str().to_string())
-                                } else {
-                                    None
-                                }
-                            })
-                        })
-                        .collect();
-                    // 🔴 Calendar MIN (Date/Timestamp): these carry no int/float
-                    // representation here — compare as Values so MIN(d)/MIN(ts)
-                    // return their own variant instead of NULL (vec-off path).
-                    let cals: Vec<&Value> = scanned
-                        .iter()
-                        .filter_map(|(_, row)| {
-                            col_idx_in_scan.and_then(|ci| row.get(ci)).and_then(|v| {
-                                matches!(v, Value::Date(_) | Value::Timestamp(_)).then_some(v)
-                            })
-                        })
-                        .collect();
-                    if !ints.is_empty() {
-                        result_row.push(Value::Integer(*ints.iter().min().unwrap()));
-                    } else if !floats.is_empty() {
-                        result_row.push(Value::Float(
-                            floats.iter().cloned().fold(f64::INFINITY, f64::min),
-                        ));
-                    } else if !cals.is_empty() {
-                        let m = cals
-                            .iter()
-                            .copied()
-                            .min_by(|a, b| order_by_cmp(a, b))
-                            .unwrap();
-                        result_row.push(m.clone());
-                    } else if !texts.is_empty() {
-                        // Alphabetical min (SQL standard for TEXT).
-                        let min_text = texts.iter().min().cloned().unwrap();
-                        result_row.push(Value::text(min_text));
-                    } else {
-                        result_row.push(Value::Null);
-                    }
-                }
-                "MAX" => {
-                    let ints: Vec<i64> = scanned
-                        .iter()
-                        .filter_map(|(_, row)| {
-                            col_idx_in_scan
-                                .and_then(|ci| row.get(ci))
-                                .and_then(|v| {
-                                    if let Value::Integer(i) = v {
-                                        Some(*i)
-                                    } else if let Value::Bool(b) = v {
-                                        Some(if *b { 1 } else { 0 })
-                                    } else {
-                                        None
-                                    }
-                                })
-                                .filter(|&v| v != i64::MIN)
-                        })
-                        .collect();
-                    let floats: Vec<f64> = scanned
-                        .iter()
-                        .filter_map(|(_, row)| {
-                            col_idx_in_scan.and_then(|ci| row.get(ci)).and_then(|v| {
-                                if let Value::Float(f) = v {
-                                    Some(*f)
-                                } else {
-                                    None
-                                }
-                            })
-                        })
-                        .filter(|v| !v.is_nan())
-                        .collect();
-                    // 🚨 Text MAX: was missing → returned NULL for TEXT columns.
-                    let texts: Vec<String> = scanned
-                        .iter()
-                        .filter_map(|(_, row)| {
-                            col_idx_in_scan.and_then(|ci| row.get(ci)).and_then(|v| {
-                                if let Value::Text(t) = v {
-                                    Some(t.as_str().to_string())
-                                } else {
-                                    None
-                                }
-                            })
-                        })
-                        .collect();
-                    // 🔴 Calendar MAX (Date/Timestamp) — see MIN above.
-                    let cals: Vec<&Value> = scanned
-                        .iter()
-                        .filter_map(|(_, row)| {
-                            col_idx_in_scan.and_then(|ci| row.get(ci)).and_then(|v| {
-                                matches!(v, Value::Date(_) | Value::Timestamp(_)).then_some(v)
-                            })
-                        })
-                        .collect();
-                    if !ints.is_empty() {
-                        result_row.push(Value::Integer(*ints.iter().max().unwrap()));
-                    } else if !floats.is_empty() {
-                        result_row.push(Value::Float(
-                            floats.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
-                        ));
-                    } else if !cals.is_empty() {
-                        let m = cals
-                            .iter()
-                            .copied()
-                            .max_by(|a, b| order_by_cmp(a, b))
-                            .unwrap();
-                        result_row.push(m.clone());
-                    } else if !texts.is_empty() {
-                        // Alphabetical max (SQL standard for TEXT).
-                        let max_text = texts.iter().max().cloned().unwrap();
-                        result_row.push(Value::text(max_text));
-                    } else {
-                        result_row.push(Value::Null);
-                    }
+                    let va = value_aggs[ai].as_ref().expect("folded for SUM");
+                    result_row.push(va.sum_value());
                 }
                 "AVG" => {
-                    // AVG ignores NULLs; AVG over zero non-NULL values is NULL.
-                    // 🔑 Treat BOOLEAN as numeric (TRUE=1, FALSE=0).
-                    let nums: Vec<f64> = scanned
-                        .iter()
-                        .filter_map(|(_, row)| {
-                            col_idx_in_scan.and_then(|ci| row.get(ci)).and_then(|v| {
-                                if let Value::Float(f) = v {
-                                    Some(*f)
-                                } else if let Value::Integer(i) = v {
-                                    Some(*i as f64)
-                                } else if let Value::Bool(b) = v {
-                                    Some(if *b { 1.0 } else { 0.0 })
-                                } else {
-                                    None
-                                }
-                            })
-                        })
-                        .collect();
-                    if nums.is_empty() {
-                        result_row.push(Value::Null);
-                    } else {
-                        let sum: f64 = nums.iter().sum();
-                        result_row.push(Value::Float(sum / nums.len() as f64));
-                    }
+                    let va = value_aggs[ai].as_ref().expect("folded for AVG");
+                    result_row.push(va.avg_value());
+                }
+                "MIN" => {
+                    let va = value_aggs[ai].as_ref().expect("folded for MIN");
+                    result_row.push(va.min.clone().unwrap_or(Value::Null));
+                }
+                "MAX" => {
+                    let va = value_aggs[ai].as_ref().expect("folded for MAX");
+                    result_row.push(va.max.clone().unwrap_or(Value::Null));
                 }
                 _ => return Ok(None), // unsupported function
             }

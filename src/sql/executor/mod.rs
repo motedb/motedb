@@ -17537,7 +17537,7 @@ impl QueryExecutor {
         let row_iter = self.db.scan_table_rows_streaming(table_name)?;
 
         // Check if we can use single-pass aggregation (no HAVING, or simple HAVING)
-        // 🔑 STDDEV/VARIANCE are excluded: the single-pass AggAccumulator only
+        // 🔑 STDDEV/VARIANCE are excluded: the single-pass GroupAgg accumulator only
         // tracks count/sum/min/max (not sum-of-squares), so it returns NULL for
         // them. Fall through to the two-pass materialized path which calls
         // compute_aggregate_positional (handles STDDEV/VARIANCE correctly).
@@ -17549,7 +17549,7 @@ impl QueryExecutor {
             && !select_col_info.iter().any(|(_, _, agg)| {
                 agg.as_ref().is_some_and(|a| {
                     // 🔑 STDDEV/VARIANCE/GROUP_CONCAT need the materialized path
-                    // (single_pass_group_by's AggAccumulator doesn't support them).
+                    // (single_pass_group_by's GroupAgg accumulator doesn't support them).
                     matches!(a.func.as_str(), "STDDEV" | "VARIANCE" | "GROUP_CONCAT")
                 })
             })
@@ -17924,108 +17924,32 @@ impl QueryExecutor {
         let fixed_count = crate::storage::row_format::compute_fixed_count(col_types);
 
         // Pre-compute which select columns are aggregates and their positions
-        struct AggAccumulator {
-            count: u64,
-            int_sum: i64,
-            float_sum: CompSum,
-            has_float: bool,
-            has_value: bool,
-            min_val: Option<Value>,
-            max_val: Option<Value>,
-        }
-        impl AggAccumulator {
+        /// 单组累加器: 共享的值级累加器（`agg::ValueAgg`）加函数分派。此前
+        /// 这里有一份只认 Integer / Float 的本地实现 —— 分组 SUM / AVG 对
+        /// BOOLEAN / DATE / TIMESTAMP 列恒为 0，而同一条查询走向量化路径
+        /// 或 JOIN 路径时是对的。
+        struct GroupAgg(agg::ValueAgg);
+        impl GroupAgg {
             fn new() -> Self {
-                Self {
-                    count: 0,
-                    int_sum: 0,
-                    float_sum: CompSum::default(),
-                    has_float: false,
-                    has_value: false,
-                    min_val: None,
-                    max_val: None,
-                }
+                Self(agg::ValueAgg::new())
             }
-            fn update(&mut self, val: &Value, func: &str) {
-                if matches!(val, Value::Null) {
-                    return;
-                }
-                match func {
-                    "COUNT" => {
-                        self.count += 1;
-                    }
-                    "SUM" | "AVG" => {
-                        self.has_value = true;
-                        self.count += 1;
-                        match val {
-                            Value::Integer(i) => {
-                                if self.has_float {
-                                    self.float_sum.add(*i as f64);
-                                } else if let Some(s) = self.int_sum.checked_add(*i) {
-                                    self.int_sum = s;
-                                } else {
-                                    self.has_float = true;
-                                    self.float_sum.add(self.int_sum as f64);
-                                    self.float_sum.add(*i as f64);
-                                }
-                            }
-                            Value::Float(f) => {
-                                if !self.has_float {
-                                    self.has_float = true;
-                                    self.float_sum.add(self.int_sum as f64);
-                                }
-                                self.float_sum.add(*f);
-                            }
-                            _ => {}
-                        }
-                    }
-                    "MIN" => {
-                        self.has_value = true;
-                        if self.min_val.is_none() || val < self.min_val.as_ref().unwrap() {
-                            self.min_val = Some(val.clone());
-                        }
-                    }
-                    "MAX" => {
-                        self.has_value = true;
-                        if self.max_val.is_none() || val > self.max_val.as_ref().unwrap() {
-                            self.max_val = Some(val.clone());
-                        }
-                    }
-                    _ => {}
-                }
+            fn update(&mut self, val: &Value, _func: &str) {
+                self.0.add(val);
             }
             fn finalize(&self, func: &str) -> Value {
                 match func {
-                    "COUNT" => Value::Integer(self.count as i64),
-                    "SUM" => {
-                        if !self.has_value {
-                            return Value::Null;
-                        }
-                        if self.has_float {
-                            Value::Float(self.float_sum.total())
-                        } else {
-                            Value::Integer(self.int_sum)
-                        }
-                    }
-                    "AVG" => {
-                        if self.count == 0 {
-                            return Value::Null;
-                        }
-                        let sum = if self.has_float {
-                            self.float_sum.total()
-                        } else {
-                            self.int_sum as f64
-                        };
-                        Value::Float(sum / self.count as f64)
-                    }
-                    "MIN" => self.min_val.clone().unwrap_or(Value::Null),
-                    "MAX" => self.max_val.clone().unwrap_or(Value::Null),
+                    "COUNT" => Value::Integer(self.0.nn as i64),
+                    "SUM" => self.0.sum_value(),
+                    "AVG" => self.0.avg_value(),
+                    "MIN" => self.0.min.clone().unwrap_or(Value::Null),
+                    "MAX" => self.0.max.clone().unwrap_or(Value::Null),
                     _ => Value::Null,
                 }
             }
         }
 
-        // For each group, store: (group_key_values, Vec<AggAccumulator>)
-        // AggAccumulator per aggregate column in select_col_info
+        // For each group, store: (group_key_values, Vec<GroupAgg>)
+        // one GroupAgg per aggregate column in select_col_info
         let num_aggs = select_col_info
             .iter()
             .filter(|(_, _, a)| a.is_some())
@@ -18041,7 +17965,7 @@ impl QueryExecutor {
 
         // Build key -> (first_row_group_col_values, accumulators)
         // Use inline key for single column
-        let mut groups: HashMap<Vec<Value>, (Vec<Value>, Vec<AggAccumulator>)> =
+        let mut groups: HashMap<Vec<Value>, (Vec<Value>, Vec<GroupAgg>)> =
             HashMap::with_capacity(64);
 
         let where_clause = &stmt.where_clause;
@@ -18192,7 +18116,7 @@ impl QueryExecutor {
 
             // Find or create group
             let entry = groups.entry(group_key.clone()).or_insert_with(|| {
-                let accums = (0..num_aggs).map(|_| AggAccumulator::new()).collect();
+                let accums = (0..num_aggs).map(|_| GroupAgg::new()).collect();
                 (group_key, accums)
             });
 
@@ -18203,8 +18127,8 @@ impl QueryExecutor {
                         let val = read_val(pos);
                         entry.1[agg_idx].update(&val, &agg.func);
                     } else {
-                        // COUNT(*) or COUNT(1)
-                        entry.1[agg_idx].count += 1;
+                        // COUNT(*) or COUNT(1): counts rows, not values
+                        entry.1[agg_idx].0.nn += 1;
                     }
                 }
             }
@@ -18212,8 +18136,7 @@ impl QueryExecutor {
 
         // Handle implicit aggregation (no GROUP BY, no rows)
         if groups.is_empty() && group_col_positions.is_empty() {
-            let accums: Vec<AggAccumulator> =
-                (0..num_aggs).map(|_| AggAccumulator::new()).collect();
+            let accums: Vec<GroupAgg> = (0..num_aggs).map(|_| GroupAgg::new()).collect();
             groups.insert(vec![], (vec![], accums));
         }
 

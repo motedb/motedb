@@ -1400,6 +1400,10 @@ impl QueryExecutor {
             }
             let mut aggs: Vec<Agg> = Vec::new();
             let mut out_names: Vec<String> = Vec::new();
+            // SELECT 列表里**书写**的名字（带表前缀），与 out_names 位置对齐 ——
+            // 输出列名不带前缀，而 `ORDER BY i.tier` 要按书写名精确指回
+            // `SELECT i.tier`（见下方 ORDER BY 解析）。
+            let mut written_names: Vec<String> = Vec::new();
             let mut key_out_pos: Vec<(usize, usize)> = Vec::new(); // (group idx, out idx)
             for sc in &stmt.columns {
                 match sc {
@@ -1439,6 +1443,7 @@ impl QueryExecutor {
                                 .clone()
                                 .unwrap_or_else(|| Self::expr_to_column_name(e)),
                         );
+                        written_names.push(out_names.last().cloned().unwrap_or_default());
                     }
                     SelectColumn::Column(c) => {
                         let Some(p) = acc_resolve_in(&acc_cols, c) else {
@@ -1448,7 +1453,11 @@ impl QueryExecutor {
                             return Ok(None); // bare column must be a group key
                         };
                         key_out_pos.push((gi, out_names.len()));
-                        out_names.push(c.clone());
+                        // 结果列名不带表前缀 —— 与普通 JOIN 投影、向量化 JOIN
+                        // 分组路径一致（此前这里是 `g.label`，而开启模式下
+                        // 同一条查询的列名是 `label`）。
+                        out_names.push(c.rsplit('.').next().unwrap_or(c).to_string());
+                        written_names.push(c.clone());
                     }
                     _ => return Ok(None),
                 }
@@ -1456,116 +1465,21 @@ impl QueryExecutor {
             if aggs.is_empty() {
                 return Ok(None);
             }
-            // 🔴 聚合累加器 —— 与其余聚合路径（向量化累加器 / 单表逐行路径）
-            // 同一套类型规则:
-            //   SUM: 整数输入按 i64 精确累加 → Integer（溢出才落到 f64）;
-            //        出现过 Float 输入 → Float; 没有非空值 → NULL
-            //   AVG: Float(和 / 非空值个数)
-            //   MIN / MAX: 按引擎级 Value 偏序比较，保留列的值类型
-            //        （TEXT / DATE / TIMESTAMP / BOOLEAN）
-            //   COUNT(col): 非空值个数
-            // 此前只有 f64 一种状态: SUM(int) 返回 Float（和超过 2^53 丢
-            // 精度），MIN/MAX 对 TEXT / DATE / TIMESTAMP 恒为 NULL。
-            #[derive(Clone)]
-            struct AccAgg {
-                nn: u64,      // 非空值个数（COUNT(col)、AVG 的分母）
-                int_sum: i64, // 整数输入的精确和
-                sum: f64,     // 浮点输入（及整数溢出后）的和
-                has_float: bool,
-                min: Option<Value>,
-                max: Option<Value>,
-            }
-            impl AccAgg {
-                fn new() -> Self {
-                    Self {
-                        nn: 0,
-                        int_sum: 0,
-                        sum: 0.0,
-                        has_float: false,
-                        min: None,
-                        max: None,
-                    }
-                }
+            // 🔴 聚合累加器: 共享的值级累加器（agg::ValueAgg）—— 与单表物化
+            // 聚合、向量化累加器同一套类型规则。此前这里只有 f64 一种状态:
+            // SUM(int) 返回 Float（和超过 2^53 丢精度），MIN/MAX 对 TEXT /
+            // DATE / TIMESTAMP 恒为 NULL。
+            use super::agg::ValueAgg;
 
-                /// 整数累加; 溢出时把已有整数和转入 f64（同向量化累加器）。
-                fn add_int(&mut self, x: i64) {
-                    if let Some(s) = self.int_sum.checked_add(x) {
-                        self.int_sum = s;
-                    } else {
-                        self.has_float = true;
-                        self.sum += self.int_sum as f64;
-                        self.sum += x as f64;
-                        self.int_sum = 0;
-                    }
-                }
-
-                fn sum_value(&self) -> Value {
-                    if self.nn == 0 {
-                        Value::Null
-                    } else if self.has_float {
-                        Value::Float(self.sum + self.int_sum as f64)
-                    } else {
-                        Value::Integer(self.int_sum)
-                    }
-                }
-
-                fn avg_value(&self) -> Value {
-                    if self.nn == 0 {
-                        Value::Null
-                    } else {
-                        Value::Float((self.sum + self.int_sum as f64) / self.nn as f64)
-                    }
-                }
-
-                /// 折叠一个非缺失值。DATE / TIMESTAMP / BOOLEAN 按其底层数值
-                /// 参与 SUM（与默认模式下单表聚合一致）; TEXT 等非数值计为
-                /// 0，但计入非空值个数。新变体必须在此归类（无通配臂）。
-                fn add(&mut self, v: &Value) {
-                    use crate::sql::semantics::{compare, Cmp3, OrdOp};
-                    match v {
-                        Value::Null => return,
-                        Value::Integer(x) => self.add_int(*x),
-                        Value::Bool(b) => self.add_int(*b as i64),
-                        Value::Date(d) => self.add_int(d.days() as i64),
-                        Value::Timestamp(t) => self.add_int(t.as_micros()),
-                        Value::Float(x) => {
-                            self.sum += *x;
-                            self.has_float = true;
-                        }
-                        Value::Text(_)
-                        | Value::Blob(_)
-                        | Value::Vector(_)
-                        | Value::Tensor(_)
-                        | Value::Spatial(_)
-                        | Value::TextDoc(_) => {}
-                    }
-                    self.nn += 1;
-                    // MIN / MAX 走语义层比较（sql::semantics，比较棘轮门禁）。
-                    if self
-                        .min
-                        .as_ref()
-                        .is_none_or(|m| compare(v, m, OrdOp::Lt) == Cmp3::True)
-                    {
-                        self.min = Some(v.clone());
-                    }
-                    if self
-                        .max
-                        .as_ref()
-                        .is_none_or(|m| compare(v, m, OrdOp::Gt) == Cmp3::True)
-                    {
-                        self.max = Some(v.clone());
-                    }
-                }
-            }
             #[derive(Clone)]
             struct GroupAcc {
                 count: u64,
-                aggs: Vec<AccAgg>,
+                aggs: Vec<ValueAgg>,
             }
             let k = aggs.len();
             let new_acc = |k: usize| GroupAcc {
                 count: 0,
-                aggs: vec![AccAgg::new(); k],
+                aggs: vec![ValueAgg::new(); k],
             };
             let mut groups: HashMap<Vec<Value>, GroupAcc> = HashMap::with_capacity(256);
             let mut order_keys: Vec<Vec<Value>> = Vec::with_capacity(256);
@@ -1653,8 +1567,14 @@ impl QueryExecutor {
                     // 🔑 限定名必须精确匹配; 裸名只允许唯一命中 (否则排序键
                     // 有歧义 → 回落通用路径)。bare-name 回退曾让
                     // `ORDER BY t.grp` 误匹配输出列 `i.grp` (differential fuzz)。
+                    // 限定名先按 SELECT 列表里书写的名字匹配（输出列名不带
+                    // 表前缀: `ORDER BY i.tier` 指回 `SELECT i.tier`），再按
+                    // 输出名（别名）匹配。
                     let out_match = if name.contains('.') {
-                        out_names.iter().position(|n| n == &name)
+                        let by_name = |names: &[String]| {
+                            names.iter().position(|n| n == &name) // cmp-gate-allow: 列名字符串匹配，非值语义
+                        };
+                        by_name(&written_names).or_else(|| by_name(&out_names))
                     } else {
                         let hits: Vec<usize> = out_names
                             .iter()

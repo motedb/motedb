@@ -279,6 +279,7 @@ jobs:
             --test test_layout_order_consistency \
             --test test_distinct_semantics \
             --test test_join_aggregate_semantics \
+            --test test_group_by_semantics \
             --test test_executor_off_aggregates \
             --test test_blob_type \
             --test test_bug_hunt_v106 \
