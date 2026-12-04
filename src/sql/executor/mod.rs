@@ -8190,12 +8190,47 @@ impl QueryExecutor {
         }))
     }
 
+    /// 🔴 The storage-level aggregate fast paths right below
+    /// (`try_aggregate_columnar_fast` / `try_aggregate_via_column_index` /
+    /// `try_aggregate_partial_scan`) fold exactly one plain `FUNC(col)` per
+    /// select column. A select item of any other shape — a compound
+    /// expression (`SUM(a) + 1`, `SUM(a) IS NULL`), a scalar function
+    /// wrapping an aggregate (`COALESCE(SUM(a), 0)`), a bare column, `*` —
+    /// fell through their per-column `match` arms and contributed NO value,
+    /// so the single aggregate row came back narrower than the column list:
+    /// `SELECT SUM(a) + 1 FROM t WHERE k = 1` returned `[[]]` in both
+    /// executor modes. Every such path defers unless the whole select list
+    /// is plain.
+    fn select_list_is_plain_aggregates(stmt: &SelectStmt) -> bool {
+        !stmt.columns.is_empty()
+            && stmt.columns.iter().all(|c| {
+                matches!(
+                    c,
+                    SelectColumn::Expr(
+                        Expr::FunctionCall {
+                            name,
+                            args,
+                            distinct: false,
+                            ..
+                        },
+                        _
+                    ) if matches!(
+                        name.to_ascii_uppercase().as_str(),
+                        "COUNT" | "SUM" | "AVG" | "MIN" | "MAX"
+                    ) && matches!(args.as_slice(), [Expr::Column(_)])
+                )
+            })
+    }
+
     /// For WHERE region='US': read region segment → find matches → compute
     /// SUM/MIN/MAX from amount segment. O(N) scan but no per-row allocation.
     fn try_aggregate_columnar_fast(
         &self,
         stmt: &SelectStmt,
     ) -> Result<Option<StreamingQueryResult>> {
+        if !Self::select_list_is_plain_aggregates(stmt) {
+            return Ok(None);
+        }
         // 🚨 Subqueries in WHERE (incl. correlated EXISTS) need per-row
         // execution by the general path — this fast path cannot evaluate
         // them and would silently return wrong counts.
@@ -8235,6 +8270,13 @@ impl QueryExecutor {
         if !self.db.columnar_sstables.contains_key(table) {
             return Ok(None);
         }
+        // 🔴 A table served by a ColSegmentStore: the S9 block in
+        // execute_select_streaming_ref (and behind it the general path) is
+        // authoritative — this path reads the legacy columnar SSTable, which
+        // holds one synced segment rather than the table. Defer.
+        if self.db.has_col_segment_store(table) {
+            return Ok(None);
+        }
         let schema = self.db.get_table_schema(table)?;
         let _col_types = schema.col_types();
 
@@ -8265,149 +8307,148 @@ impl QueryExecutor {
         let col_sst = self.db.columnar_sstables.get(table).unwrap();
         let num_rows = col_sst.num_rows;
 
-        // Find matching rows from filter column segment
+        // Find matching rows from filter column segment.
+        // 🔑 Decode the filter column by its TYPE, like the aggregate column
+        // below: an integer literal compared against f64 bits (or a float
+        // literal against i64 bits) is never equal, and the old epsilon
+        // compare matched every value within 2.2e-16 of the literal
+        // (`f = 0` against 1e-300). `=` is exact in the general evaluator.
         let mut match_indices: Vec<usize> = Vec::new();
-        if col_sst.column_tags[filter_pos].is_fixed() {
-            let seg = col_sst.read_fixed_i64(filter_pos)?;
-            for i in 0..num_rows {
-                if col_sst.row_map.is_deleted(i) {
-                    continue;
-                }
-                let matches = match &filter_value {
-                    Value::Integer(iv) => seg.get_i64(i) == Some(*iv),
-                    Value::Float(fv) => {
-                        (seg.get_f64(i).unwrap_or(f64::NAN) - fv).abs() < f64::EPSILON
-                    }
-                    _ => false,
-                };
-                if matches {
-                    match_indices.push(i);
-                }
-            }
-        } else {
-            let seg = col_sst.read_text(filter_pos)?;
-            for i in 0..num_rows {
-                if col_sst.row_map.is_deleted(i) {
-                    continue;
-                }
-                if let Value::Text(tv) = &filter_value {
-                    if seg.get_str(i) == Some(tv.as_str()) {
+        let filter_type = schema.col_types().get(filter_pos);
+        match (&filter_value, col_sst.column_tags[filter_pos].is_fixed()) {
+            (Value::Integer(iv), true)
+                if matches!(filter_type, Some(crate::types::ColumnType::Integer)) =>
+            {
+                let seg = col_sst.read_fixed_i64(filter_pos)?;
+                for i in 0..num_rows {
+                    if !col_sst.row_map.is_deleted(i) && seg.get_i64(i) == Some(*iv) {
                         match_indices.push(i);
                     }
                 }
             }
+            (Value::Float(fv), true)
+                if matches!(filter_type, Some(crate::types::ColumnType::Float)) =>
+            {
+                let seg = col_sst.read_fixed_i64(filter_pos)?;
+                for i in 0..num_rows {
+                    if !col_sst.row_map.is_deleted(i) && seg.get_f64(i) == Some(*fv) {
+                        match_indices.push(i);
+                    }
+                }
+            }
+            (Value::Text(tv), false)
+                if matches!(filter_type, Some(crate::types::ColumnType::Text)) =>
+            {
+                let seg = col_sst.read_text(filter_pos)?;
+                for i in 0..num_rows {
+                    if !col_sst.row_map.is_deleted(i) && seg.get_str(i) == Some(tv.as_str()) {
+                        match_indices.push(i);
+                    }
+                }
+            }
+            _ => return Ok(None),
         }
 
-        let count = match_indices.len() as i64;
+        // 🔴 No matching row: the SUM below would come back as 0 where SQL
+        // says NULL. Leave the empty set to the general path.
+        if match_indices.is_empty() {
+            return Ok(None);
+        }
         let mut result = Vec::new();
 
         for col_expr in &stmt.columns {
-            match col_expr {
-                SelectColumn::Star => {} // COUNT(*)
-                SelectColumn::Expr(expr, _) => {
-                    if let Expr::FunctionCall { name, args, .. } = expr {
-                        match name.to_uppercase().as_str() {
-                            "COUNT" => {} // already have count
-                            _ => {
-                                let agg_col = match args.first() {
-                                    Some(Expr::Column(c)) => c.as_str(),
-                                    _ => return Ok(None),
-                                };
-                                let agg_pos = match schema.get_column_position(agg_col) {
-                                    Some(p) => p,
-                                    None => return Ok(None),
-                                };
-                                let is_fixed = col_sst.column_tags[agg_pos].is_fixed();
-                                if is_fixed {
-                                    let seg = col_sst.read_fixed_i64(agg_pos)?;
-                                    // 🔑 Decode by column type, NOT always f64. Integer
-                                    // columns store i64; reading them as f64 reinterprets
-                                    // the bits (Integer(5) → f64::from_bits(5) ≈ 0),
-                                    // corrupting SUM/MIN/MAX (the v0.5.0 MIN=inf bug).
-                                    let is_int = matches!(
-                                        schema.col_types().get(agg_pos),
-                                        Some(crate::types::ColumnType::Integer)
-                                            | Some(crate::types::ColumnType::Boolean)
-                                    );
-                                    if is_int {
-                                        let vals: Vec<i64> = match_indices
-                                            .iter()
-                                            .filter_map(|&i| seg.get_i64(i))
-                                            .filter(|&v| v != i64::MIN) // MIN is the NULL sentinel
-                                            .collect();
-                                        match name.to_uppercase().as_str() {
-                                            "SUM" => result.push(Value::Integer(vals.iter().sum())),
-                                            "MIN" => result.push(
-                                                vals.iter()
-                                                    .min()
-                                                    .copied()
-                                                    .map(Value::Integer)
-                                                    .unwrap_or(Value::Null),
-                                            ),
-                                            "MAX" => result.push(
-                                                vals.iter()
-                                                    .max()
-                                                    .copied()
-                                                    .map(Value::Integer)
-                                                    .unwrap_or(Value::Null),
-                                            ),
-                                            _ => return Ok(None),
-                                        }
-                                    } else {
-                                        let vals: Vec<f64> = match_indices
-                                            .iter()
-                                            .filter_map(|&i| seg.get_f64(i))
-                                            .filter(|v| !v.is_nan()) // NaN = NULL
-                                            .collect();
-                                        let pick = |cmp: std::cmp::Ordering| cmp;
-                                        let _ = pick;
-                                        match name.to_uppercase().as_str() {
-                                            "SUM" => result.push(Value::Float(vals.iter().sum())),
-                                            "MIN" => result.push(
-                                                vals.iter()
-                                                    .min_by(|a, b| {
-                                                        a.partial_cmp(b)
-                                                            .unwrap_or(std::cmp::Ordering::Equal)
-                                                    })
-                                                    .copied()
-                                                    .map(Value::Float)
-                                                    .unwrap_or(Value::Null),
-                                            ),
-                                            "MAX" => result.push(
-                                                vals.iter()
-                                                    .max_by(|a, b| {
-                                                        a.partial_cmp(b)
-                                                            .unwrap_or(std::cmp::Ordering::Equal)
-                                                    })
-                                                    .copied()
-                                                    .map(Value::Float)
-                                                    .unwrap_or(Value::Null),
-                                            ),
-                                            _ => return Ok(None),
-                                        }
-                                    }
-                                } else {
-                                    return Ok(None);
-                                }
-                            }
-                        }
-                    }
-                }
+            let (name, args) = match col_expr {
+                // (the select list was validated by select_list_is_plain_aggregates)
+                SelectColumn::Expr(Expr::FunctionCall { name, args, .. }, _) => (name, args),
                 _ => return Ok(None),
+            };
+            // COUNT(col) skips NULLs — not folded here.
+            if name.eq_ignore_ascii_case("COUNT") {
+                return Ok(None);
+            }
+            let agg_col = match args.first() {
+                Some(Expr::Column(c)) => c.as_str(),
+                _ => return Ok(None),
+            };
+            let agg_pos = match schema.get_column_position(agg_col) {
+                Some(p) => p,
+                None => return Ok(None),
+            };
+            let is_fixed = col_sst.column_tags[agg_pos].is_fixed();
+            if is_fixed {
+                let seg = col_sst.read_fixed_i64(agg_pos)?;
+                // 🔑 Decode by column type, NOT always f64. Integer
+                // columns store i64; reading them as f64 reinterprets
+                // the bits (Integer(5) → f64::from_bits(5) ≈ 0),
+                // corrupting SUM/MIN/MAX (the v0.5.0 MIN=inf bug).
+                // 🔴 Only INTEGER and FLOAT are decodable here: BOOL is
+                // 1 byte per row, DATE/TIMESTAMP are integer bits that
+                // f64::from_bits would reinterpret — defer those.
+                let agg_type = schema.col_types().get(agg_pos);
+                if matches!(agg_type, Some(crate::types::ColumnType::Integer)) {
+                    let vals: Vec<i64> = match_indices
+                        .iter()
+                        .filter_map(|&i| seg.get_i64(i))
+                        .filter(|&v| v != i64::MIN) // MIN is the NULL sentinel
+                        .collect();
+                    match name.to_uppercase().as_str() {
+                        "SUM" => result.push(Value::Integer(vals.iter().sum())),
+                        "MIN" => result.push(
+                            vals.iter()
+                                .min()
+                                .copied()
+                                .map(Value::Integer)
+                                .unwrap_or(Value::Null),
+                        ),
+                        "MAX" => result.push(
+                            vals.iter()
+                                .max()
+                                .copied()
+                                .map(Value::Integer)
+                                .unwrap_or(Value::Null),
+                        ),
+                        _ => return Ok(None),
+                    }
+                } else if matches!(agg_type, Some(crate::types::ColumnType::Float)) {
+                    let vals: Vec<f64> = match_indices
+                        .iter()
+                        .filter_map(|&i| seg.get_f64(i))
+                        .filter(|v| !v.is_nan()) // NaN = NULL
+                        .collect();
+                    match name.to_uppercase().as_str() {
+                        "SUM" => result.push(Value::Float(vals.iter().sum())),
+                        "MIN" => result.push(
+                            vals.iter()
+                                .min_by(|a, b| {
+                                    a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
+                                })
+                                .copied()
+                                .map(Value::Float)
+                                .unwrap_or(Value::Null),
+                        ),
+                        "MAX" => result.push(
+                            vals.iter()
+                                .max_by(|a, b| {
+                                    a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
+                                })
+                                .copied()
+                                .map(Value::Float)
+                                .unwrap_or(Value::Null),
+                        ),
+                        _ => return Ok(None),
+                    }
+                } else {
+                    return Ok(None);
+                }
+            } else {
+                return Ok(None);
             }
         }
 
-        let has_star = stmt.columns.iter().any(|c| matches!(c, SelectColumn::Star));
-        let mut final_row = Vec::new();
-        if has_star {
-            final_row.push(Value::Integer(count));
-        }
-        final_row.extend(result);
         let cols: Vec<String> = stmt
             .columns
             .iter()
             .map(|c| match c {
-                SelectColumn::Star => "COUNT(*)".to_string(),
                 SelectColumn::Expr(Expr::FunctionCall { name, args, .. }, alias) => {
                     alias.clone().unwrap_or_else(|| {
                         format!(
@@ -8425,7 +8466,7 @@ impl QueryExecutor {
             .collect();
         Ok(Some(StreamingQueryResult::SelectReady {
             columns: cols,
-            rows: vec![final_row],
+            rows: vec![result],
         }))
     }
 
@@ -8437,6 +8478,9 @@ impl QueryExecutor {
         &self,
         stmt: &SelectStmt,
     ) -> Result<Option<StreamingQueryResult>> {
+        if !Self::select_list_is_plain_aggregates(stmt) {
+            return Ok(None);
+        }
         // 🚨 Subqueries in WHERE (incl. correlated EXISTS) need per-row
         // execution by the general path — this fast path cannot evaluate
         // them and would silently return wrong counts.
@@ -8480,6 +8524,12 @@ impl QueryExecutor {
             Some(TableRef::Table { name, .. }) => name.as_str(),
             _ => return Ok(None),
         };
+        // 🔴 A table served by a ColSegmentStore is aggregated by the S9 block
+        // in execute_select_streaming_ref (and behind it by the general path) —
+        // defer, like try_aggregate_columnar_fast does.
+        if self.db.has_col_segment_store(table) {
+            return Ok(None);
+        }
         let schema = self.db.get_table_schema(table)?;
 
         // 🔑 DISTINCT aggregates (COUNT(DISTINCT col)) require dedup logic this
@@ -8545,91 +8595,50 @@ impl QueryExecutor {
             .filter_map(|(_, opt)| opt.as_ref().map(|a| a.as_ref()))
             .collect();
 
+        // 🔴 Nothing left after the verification above (stale index entries):
+        // the old code answered a row of zeros — `MAX(a)` came back 0 where
+        // SQL says NULL. Leave the empty set to the general path.
         if rows.is_empty() {
-            let cols: Vec<String> = stmt
-                .columns
-                .iter()
-                .map(|c| match c {
-                    SelectColumn::Expr(_, alias) => {
-                        alias.clone().unwrap_or_else(|| "?".to_string())
-                    }
-                    SelectColumn::Column(name) => name.clone(),
-                    _ => "?".to_string(),
-                })
-                .collect();
-            let row: Vec<Value> = cols.iter().map(|_| Value::Integer(0)).collect();
-            return Ok(Some(StreamingQueryResult::SelectReady {
-                columns: cols,
-                rows: vec![row],
-            }));
+            return Ok(None);
         }
 
-        // Compute aggregates from fetched rows
-        let count = rows.len() as i64;
-        let mut result_row = Vec::new();
+        // Compute aggregates from fetched rows — one shared accumulator per
+        // select column, so COUNT skips NULLs, SUM of integers stays
+        // Integer and MIN/MAX compare through semantics::compare, like every
+        // other aggregate path.
+        let mut result_row = Vec::with_capacity(stmt.columns.len());
         for col_expr in &stmt.columns {
-            match col_expr {
-                SelectColumn::Star => {}
-                SelectColumn::Expr(expr, _alias) => {
-                    if let Expr::FunctionCall { name, args, .. } = expr {
-                        let agg_col = match args.first() {
-                            Some(Expr::Column(c)) => c.as_str(),
-                            _ => return Ok(None),
-                        };
-                        let agg_pos = match schema.get_column_position(agg_col) {
-                            Some(p) => p,
-                            None => return Ok(None),
-                        };
-                        match name.to_uppercase().as_str() {
-                            "COUNT" => {}
-                            "SUM" => {
-                                let sum: f64 = rows
-                                    .iter()
-                                    .filter_map(|r| r.get(agg_pos))
-                                    .filter_map(|v| match v {
-                                        Value::Integer(i) => Some(*i as f64),
-                                        Value::Float(f) => Some(*f),
-                                        _ => None,
-                                    })
-                                    .sum();
-                                result_row.push(Value::Float(sum));
-                            }
-                            "MIN" => {
-                                let min_val = rows
-                                    .iter()
-                                    .filter_map(|r| r.get(agg_pos))
-                                    .min_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal))
-                                    .cloned()
-                                    .unwrap_or(Value::Null);
-                                result_row.push(min_val);
-                            }
-                            "MAX" => {
-                                let max_val = rows
-                                    .iter()
-                                    .filter_map(|r| r.get(agg_pos))
-                                    .max_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal))
-                                    .cloned()
-                                    .unwrap_or(Value::Null);
-                                result_row.push(max_val);
-                            }
-                            _ => return Ok(None),
-                        }
-                    }
+            let (name, args) = match col_expr {
+                // (the select list was validated by select_list_is_plain_aggregates)
+                SelectColumn::Expr(Expr::FunctionCall { name, args, .. }, _) => (name, args),
+                _ => return Ok(None),
+            };
+            let agg_col = match args.first() {
+                Some(Expr::Column(c)) => c.as_str(),
+                _ => return Ok(None),
+            };
+            let agg_pos = match schema.get_column_position(agg_col) {
+                Some(p) => p,
+                None => return Ok(None),
+            };
+            let mut acc = agg::ValueAgg::new();
+            for r in &rows {
+                if let Some(v) = r.get(agg_pos) {
+                    acc.add(v);
                 }
+            }
+            match name.to_uppercase().as_str() {
+                "COUNT" => result_row.push(Value::Integer(acc.nn as i64)),
+                "SUM" => result_row.push(acc.sum_value()),
+                "MIN" => result_row.push(acc.min.unwrap_or(Value::Null)),
+                "MAX" => result_row.push(acc.max.unwrap_or(Value::Null)),
                 _ => return Ok(None),
             }
         }
-        let has_star = stmt.columns.iter().any(|c| matches!(c, SelectColumn::Star));
-        let mut final_row = Vec::new();
-        if has_star {
-            final_row.push(Value::Integer(count));
-        }
-        final_row.extend(result_row);
         let cols: Vec<String> = stmt
             .columns
             .iter()
             .map(|c| match c {
-                SelectColumn::Star => "COUNT(*)".to_string(),
                 SelectColumn::Expr(Expr::FunctionCall { name, args, .. }, alias) => {
                     alias.clone().unwrap_or_else(|| {
                         let col = match args.first() {
@@ -8644,7 +8653,7 @@ impl QueryExecutor {
             .collect();
         Ok(Some(StreamingQueryResult::SelectReady {
             columns: cols,
-            rows: vec![final_row],
+            rows: vec![result_row],
         }))
     }
 
@@ -8655,6 +8664,9 @@ impl QueryExecutor {
         &self,
         stmt: &SelectStmt,
     ) -> Result<Option<StreamingQueryResult>> {
+        if !Self::select_list_is_plain_aggregates(stmt) {
+            return Ok(None);
+        }
         // 🚨 Subqueries in WHERE (incl. correlated EXISTS) need per-row
         // execution by the general path — this fast path cannot evaluate
         // them and would silently return wrong counts.
@@ -8694,53 +8706,44 @@ impl QueryExecutor {
             Some(TableRef::Table { name, .. }) => name.as_str(),
             _ => return Ok(None),
         };
+        // 🔴 A table served by a ColSegmentStore is aggregated by the S9 block
+        // in execute_select_streaming_ref (and behind it by the general path) —
+        // defer: the engine scan below reads the LSM SSTables, not the segments.
+        if self.db.has_col_segment_store(table) {
+            return Ok(None);
+        }
         let schema = self.db.get_table_schema(table)?;
         let filter_pos = match schema.get_column_position(filter_col) {
             Some(p) => p,
             None => return Ok(None),
         };
         let col_types = schema.col_types();
+        // 🔴 DATE columns live in the fixed section too, but the offset math
+        // below predates them — every later column would be read shifted.
+        if col_types
+            .iter()
+            .any(|ct| matches!(ct, crate::types::ColumnType::Date))
+        {
+            return Ok(None);
+        }
 
         // Identify aggregate columns
+        // (the select list was validated by select_list_is_plain_aggregates;
+        // COUNT(*) — column "*" — has no position and defers.)
         let mut agg_cols: Vec<(String, usize)> = Vec::new();
-        let mut has_count_star = false;
         for col_expr in &stmt.columns {
-            match col_expr {
-                SelectColumn::Star => {
-                    has_count_star = true;
-                }
-                SelectColumn::Expr(expr, _) => {
-                    if let Expr::FunctionCall {
-                        name,
-                        args,
-                        distinct,
-                        ..
-                    } = expr
-                    {
-                        // 🔑 DISTINCT aggregates need dedup — this fast path
-                        // counts all rows without dedup. Fall back.
-                        if *distinct {
-                            return Ok(None);
-                        }
-                        // COUNT(*) or COUNT with any non-column arg
-                        if name.eq_ignore_ascii_case("COUNT")
-                            && !matches!(args.first(), Some(Expr::Column(_)))
-                        {
-                            has_count_star = true;
-                        } else {
-                            let pos = match args.first() {
-                                Some(Expr::Column(c)) => match schema.get_column_position(c) {
-                                    Some(p) => p,
-                                    None => return Ok(None),
-                                },
-                                _ => return Ok(None),
-                            };
-                            agg_cols.push((name.to_uppercase(), pos));
-                        }
-                    }
-                }
+            let (name, args) = match col_expr {
+                SelectColumn::Expr(Expr::FunctionCall { name, args, .. }, _) => (name, args),
                 _ => return Ok(None),
-            }
+            };
+            let pos = match args.first() {
+                Some(Expr::Column(c)) => match schema.get_column_position(c) {
+                    Some(p) => p,
+                    None => return Ok(None),
+                },
+                _ => return Ok(None),
+            };
+            agg_cols.push((name.to_uppercase(), pos));
         }
 
         // Pre-compute offsets for column extraction
@@ -8777,7 +8780,16 @@ impl QueryExecutor {
 
         // Extract a column value from raw bytes
         let extract_col = |data: &[u8], ci: usize| -> Option<Value> {
-            if data.len() < HEADER_SIZE {
+            if data.len() < HEADER_SIZE || ci >= 64 {
+                return None;
+            }
+            // 🔴 NULL column → the null_bitmap bit in the header. Unread, the
+            // placeholder bytes of a NULL took part in SUM/MIN/MAX (and a
+            // NULL filter value was compared against the literal).
+            let null_bitmap = u64::from_le_bytes([
+                data[4], data[5], data[6], data[7], data[8], data[9], data[10], data[11],
+            ]);
+            if null_bitmap & (1u64 << ci) != 0 {
                 return None;
             }
             let ct = &col_types[ci];
@@ -8863,9 +8875,10 @@ impl QueryExecutor {
             .scan_range_streaming(tp << 32, (tp + 1) << 32)?;
         let raw = it.has_raw_sst();
         let mut count: i64 = 0;
-        let mut sum = CompSum::default();
-        let mut min: Option<f64> = None;
-        let mut max: Option<f64> = None;
+        // 🔴 One accumulator per aggregate column. The old single sum/min/max
+        // was shared by every column: `SELECT SUM(a), SUM(b)` answered a+b
+        // twice, `MIN(text)` answered NULL, integer sums came back Float.
+        let mut accs: Vec<agg::ValueAgg> = agg_cols.iter().map(|_| agg::ValueAgg::new()).collect();
 
         if raw {
             loop {
@@ -8883,16 +8896,9 @@ impl QueryExecutor {
                             continue;
                         }
                         count += 1;
-                        for (_, pos) in &agg_cols {
+                        for (acc, (_, pos)) in accs.iter_mut().zip(&agg_cols) {
                             if let Some(av) = extract_col(d, *pos) {
-                                let fv = match av {
-                                    Value::Integer(i) => i as f64,
-                                    Value::Float(f) => f,
-                                    _ => continue,
-                                };
-                                sum.add(fv);
-                                min = Some(min.map_or(fv, |m| m.min(fv)));
-                                max = Some(max.map_or(fv, |m| m.max(fv)));
+                                acc.add(&av);
                             }
                         }
                     }
@@ -8919,16 +8925,9 @@ impl QueryExecutor {
                             continue;
                         }
                         count += 1;
-                        for (_, pos) in &agg_cols {
+                        for (acc, (_, pos)) in accs.iter_mut().zip(&agg_cols) {
                             if let Some(av) = extract_col(d, *pos) {
-                                let fv = match av {
-                                    Value::Integer(i) => i as f64,
-                                    Value::Float(f) => f,
-                                    _ => continue,
-                                };
-                                sum.add(fv);
-                                min = Some(min.map_or(fv, |m| m.min(fv)));
-                                max = Some(max.map_or(fv, |m| m.max(fv)));
+                                acc.add(&av);
                             }
                         }
                     }
@@ -8938,24 +8937,25 @@ impl QueryExecutor {
             }
         }
 
-        let mut r = Vec::new();
-        if has_count_star {
-            r.push(Value::Integer(count));
+        // 🔴 No matching row: SUM would come back as 0.0 where SQL says NULL.
+        if count == 0 {
+            return Ok(None);
         }
-        for (f, _) in &agg_cols {
-            match f.as_str() {
-                "SUM" => r.push(Value::Float(sum.total())),
-                "MIN" => r.push(min.map(Value::Float).unwrap_or(Value::Null)),
-                "MAX" => r.push(max.map(Value::Float).unwrap_or(Value::Null)),
-                "COUNT" => r.push(Value::Integer(count)),
-                _ => {}
-            }
+        let mut r = Vec::with_capacity(agg_cols.len());
+        for ((f, _), acc) in agg_cols.iter().zip(&accs) {
+            r.push(match f.as_str() {
+                "COUNT" => Value::Integer(acc.nn as i64),
+                "SUM" => acc.sum_value(),
+                "AVG" => acc.avg_value(),
+                "MIN" => acc.min.clone().unwrap_or(Value::Null),
+                "MAX" => acc.max.clone().unwrap_or(Value::Null),
+                _ => return Ok(None),
+            });
         }
         let cols: Vec<String> = stmt
             .columns
             .iter()
             .map(|c| match c {
-                SelectColumn::Star => "COUNT(*)".to_string(),
                 SelectColumn::Expr(Expr::FunctionCall { name, args, .. }, alias) => {
                     alias.clone().unwrap_or_else(|| {
                         format!(
@@ -13032,6 +13032,15 @@ impl QueryExecutor {
             .as_ref()
             .map(Self::extract_pushdown_preds)
             .unwrap_or_default();
+        // 🔴 Whether the rows below were fetched THROUGH the index (batch get
+        // by row id). The later WHERE stage skips its in-memory filter only
+        // when this is set. It used to decide by "an index exists on the
+        // column" — but an empty index result (async build still running),
+        // an index error, or a high-selectivity range all fall back to a
+        // table scan that is NOT filtered by the WHERE clause:
+        // `SELECT SUM(a) + 1 FROM t WHERE k = 99` answered the whole-table
+        // sum as soon as a column index on k existed.
+        let mut rows_from_index = false;
         let (all_sql_rows, combined_schema) = if let Some(ref where_clause) = stmt.where_clause {
             // Try range query first (dual-bound: col > X AND col < Y)
             if let Some((col_name, lower_value, lower_op, upper_value, upper_op)) =
@@ -13103,6 +13112,7 @@ impl QueryExecutor {
                             const SELECTIVITY_THRESHOLD: f64 = 0.15; // 15%
 
                             if selectivity < SELECTIVITY_THRESHOLD {
+                                rows_from_index = true;
                                 // ✅ Low selectivity (< 10%): Use index (faster!)
                                 debug_log!(
                                 "[Smart Index] Using INDEX SCAN: {} rows / {} total = {:.1}% selectivity",
@@ -13221,6 +13231,7 @@ impl QueryExecutor {
                                     || !self.db.is_async_index_pipeline_active() =>
                             {
                                 // 🚀 Use batch get
+                                rows_from_index = true;
                                 let schema = self.db.get_table_schema(table_name)?;
                                 let batch_rows =
                                     self.db.get_table_rows_batch(table_name, &row_ids)?;
@@ -13242,7 +13253,9 @@ impl QueryExecutor {
                                 (sql_rows, Arc::new(prefixed_schema))
                             }
                             Ok(_) | Err(_) => {
-                                // Fallback: index empty + pipeline active, or query error
+                                // Fallback: index empty + pipeline active, or query
+                                // error — an UNFILTERED scan; the WHERE stage
+                                // filters in memory (rows_from_index stays false).
                                 self.execute_from(from)?
                             }
                         }
@@ -13293,6 +13306,7 @@ impl QueryExecutor {
                                     || !self.db.is_async_index_pipeline_active() =>
                             {
                                 // 🚀 Use batch get
+                                rows_from_index = true;
                                 let schema = self.db.get_table_schema(table_name)?;
                                 let batch_rows =
                                     self.db.get_table_rows_batch(table_name, &row_ids)?;
@@ -13337,39 +13351,7 @@ impl QueryExecutor {
 
         // 🎯 Filter rows (WHERE clause) - Apply remaining conditions
         let filtered_rows: Vec<(u64, SqlRow)> = if let Some(ref where_clause) = stmt.where_clause {
-            // Check if we already used the index (in which case, no need to filter again)
-            let used_index = if self.try_extract_range_query(where_clause).is_some() {
-                // Range query - check if we used index
-                if let TableRef::Table {
-                    name: table_name, ..
-                } = from
-                {
-                    if let Some((col_name, _, _, _, _)) = self.try_extract_range_query(where_clause)
-                    {
-                        let index_name = format!("{}.{}", table_name, col_name);
-                        self.db.column_indexes.contains_key(&index_name)
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                }
-            } else if let Some((col_name, _)) = self.try_extract_point_query(where_clause) {
-                // Point query - check if we used index
-                if let TableRef::Table {
-                    name: table_name, ..
-                } = from
-                {
-                    let index_name = format!("{}.{}", table_name, col_name);
-                    self.db.column_indexes.contains_key(&index_name)
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-
-            if used_index {
+            if rows_from_index {
                 // Already filtered by index
                 all_sql_rows
             } else {
@@ -15625,226 +15607,46 @@ impl QueryExecutor {
             } => {
                 let func_name = name.to_uppercase();
                 match func_name.as_str() {
-                    "COUNT" => {
-                        if *distinct {
-                            // COUNT(DISTINCT column)
-                            if args.is_empty() || matches!(args[0], Expr::Column(ref c) if c == "*")
-                            {
+                    // COUNT / SUM / AVG / MIN / MAX: 共享的值级累加器
+                    // （agg::ValueAgg）—— 与向量化路径、列段路径、JOIN 聚合同一套
+                    // 类型规则（布尔按 0/1、日期按天数、时间戳按微秒、文本计 0）。
+                    // 此前这里是一份只认 Integer / Float 的本地实现，其余类型
+                    // 直接报 "SUM requires numeric values"。
+                    "COUNT" | "SUM" | "AVG" | "MIN" | "MAX" => {
+                        let is_count_star = func_name == "COUNT"
+                            && (args.is_empty() || matches!(&args[0], Expr::Column(c) if c == "*"));
+                        if args.is_empty() && !is_count_star {
+                            return Err(MoteDBError::InvalidArgument(format!(
+                                "{func_name} requires an argument"
+                            )));
+                        }
+                        if is_count_star {
+                            if *distinct {
                                 return Err(MoteDBError::InvalidArgument(
                                     "COUNT(DISTINCT *) is not supported".to_string(),
                                 ));
                             }
-
-                            use std::collections::HashSet;
-                            let mut distinct_values = HashSet::new();
-
-                            for row in rows {
-                                let val = self.evaluator.eval(&args[0], row)?;
-                                if !matches!(val, Value::Null) {
-                                    distinct_values.insert(val);
-                                }
-                            }
-
-                            Ok(Value::Integer(distinct_values.len() as i64))
-                        } else if args.is_empty()
-                            || matches!(args[0], Expr::Column(ref c) if c == "*")
-                        {
-                            // COUNT(*)
-                            Ok(Value::Integer(rows.len() as i64))
-                        } else {
-                            // COUNT(column) - count non-null values
-                            let mut count = 0i64;
-                            for row in rows {
-                                let val = self.evaluator.eval(&args[0], row)?;
-                                if !matches!(val, Value::Null) {
-                                    count += 1;
-                                }
-                            }
-                            Ok(Value::Integer(count))
+                            return Ok(Value::Integer(rows.len() as i64));
                         }
-                    }
-                    "SUM" => {
-                        if args.is_empty() {
-                            return Err(MoteDBError::InvalidArgument(
-                                "SUM requires an argument".to_string(),
-                            ));
-                        }
-                        // Collect values, dedup if DISTINCT.
-                        let all_vals: Vec<Value> = rows
-                            .iter()
-                            .map(|r| self.evaluator.eval(&args[0], r))
-                            .collect::<Result<Vec<_>>>()?;
-                        let vals: Vec<Value> = if *distinct {
-                            use std::collections::HashSet;
-                            let mut seen: HashSet<Value> = HashSet::new();
-                            all_vals
-                                .into_iter()
-                                .filter(|v| !matches!(v, Value::Null) && seen.insert(v.clone()))
-                                .collect()
-                        } else {
-                            all_vals
-                        };
-                        let mut int_sum: i64 = 0;
-                        let mut float_sum = CompSum::default();
-                        let mut has_float = false;
-                        let mut has_value = false;
-                        for val in &vals {
-                            match val {
-                                Value::Integer(i) => {
-                                    has_value = true;
-                                    if has_float {
-                                        float_sum.add(*i as f64);
-                                    } else if let Some(s) = int_sum.checked_add(*i) {
-                                        int_sum = s;
-                                    } else {
-                                        has_float = true;
-                                        float_sum.add(int_sum as f64);
-                                        float_sum.add(*i as f64);
-                                    }
-                                }
-                                Value::Float(f) => {
-                                    has_value = true;
-                                    if !has_float {
-                                        has_float = true;
-                                        float_sum.add(int_sum as f64);
-                                    }
-                                    float_sum.add(*f);
-                                }
-                                Value::Null => {}
-                                _ => {
-                                    return Err(MoteDBError::TypeError(
-                                        "SUM requires numeric values".to_string(),
-                                    ))
-                                }
-                            }
-                        }
-                        if !has_value {
-                            Ok(Value::Null)
-                        } else if has_float {
-                            Ok(Value::Float(float_sum.total()))
-                        } else {
-                            Ok(Value::Integer(int_sum))
-                        }
-                    }
-                    "AVG" => {
-                        if args.is_empty() {
-                            return Err(MoteDBError::InvalidArgument(
-                                "AVG requires an argument".to_string(),
-                            ));
-                        }
-                        let all_vals: Vec<Value> = rows
-                            .iter()
-                            .map(|r| self.evaluator.eval(&args[0], r))
-                            .collect::<Result<Vec<_>>>()?;
-                        let vals: Vec<Value> = if *distinct {
-                            use std::collections::HashSet;
-                            let mut seen: HashSet<Value> = HashSet::new();
-                            all_vals
-                                .into_iter()
-                                .filter(|v| !matches!(v, Value::Null) && seen.insert(v.clone()))
-                                .collect()
-                        } else {
-                            all_vals
-                        };
-                        let mut sum = CompSum::default();
-                        let mut count = 0;
-                        for val in &vals {
-                            match val {
-                                Value::Integer(i) => {
-                                    sum.add(*i as f64);
-                                    count += 1;
-                                }
-                                Value::Float(f) => {
-                                    sum.add(*f);
-                                    count += 1;
-                                }
-                                Value::Null => {}
-                                _ => {
-                                    return Err(MoteDBError::TypeError(
-                                        "AVG requires numeric values".to_string(),
-                                    ))
-                                }
-                            }
-                        }
-                        if count == 0 {
-                            Ok(Value::Null)
-                        } else {
-                            Ok(Value::Float(sum.total() / count as f64))
-                        }
-                    }
-                    "MIN" => {
-                        if args.is_empty() {
-                            return Err(MoteDBError::InvalidArgument(
-                                "MIN requires an argument".to_string(),
-                            ));
-                        }
-                        // DISTINCT has no effect on MIN/MAX, but for correctness we
-                        // still respect it (dedup is a no-op on the result).
-                        let mut min_val: Option<Value> = None;
-                        let mut seen: Option<std::collections::HashSet<Value>> = if *distinct {
-                            Some(std::collections::HashSet::new())
-                        } else {
-                            None
-                        };
+                        let arg = &args[0];
+                        let mut acc = agg::ValueAgg::new();
+                        let mut seen = distinct.then(std::collections::HashSet::new);
                         for row in rows {
-                            let val = self.evaluator.eval(&args[0], row)?;
-                            if matches!(val, Value::Null) {
-                                continue;
-                            }
+                            let val = self.evaluator.eval(arg, row)?;
                             if let Some(ref mut s) = seen {
                                 if !s.insert(val.clone()) {
                                     continue;
                                 }
                             }
-                            min_val = Some(match min_val {
-                                None => val,
-                                Some(current) => {
-                                    if val.partial_cmp(&current) == Some(std::cmp::Ordering::Less) {
-                                        val
-                                    } else {
-                                        current
-                                    }
-                                }
-                            });
+                            acc.add(&val);
                         }
-                        Ok(min_val.unwrap_or(Value::Null))
-                    }
-                    "MAX" => {
-                        if args.is_empty() {
-                            return Err(MoteDBError::InvalidArgument(
-                                "MAX requires an argument".to_string(),
-                            ));
-                        }
-                        let mut max_val: Option<Value> = None;
-                        let mut seen: Option<std::collections::HashSet<Value>> = if *distinct {
-                            Some(std::collections::HashSet::new())
-                        } else {
-                            None
-                        };
-                        for row in rows {
-                            let val = self.evaluator.eval(&args[0], row)?;
-                            if matches!(val, Value::Null) {
-                                continue;
-                            }
-                            if let Some(ref mut s) = seen {
-                                if !s.insert(val.clone()) {
-                                    continue;
-                                }
-                            }
-                            max_val = Some(match max_val {
-                                None => val,
-                                Some(current) => {
-                                    if val.partial_cmp(&current)
-                                        == Some(std::cmp::Ordering::Greater)
-                                    {
-                                        val
-                                    } else {
-                                        current
-                                    }
-                                }
-                            });
-                        }
-                        Ok(max_val.unwrap_or(Value::Null))
+                        Ok(match func_name.as_str() {
+                            "COUNT" => Value::Integer(acc.nn as i64),
+                            "SUM" => acc.sum_value(),
+                            "AVG" => acc.avg_value(),
+                            "MIN" => acc.min.clone().unwrap_or(Value::Null),
+                            _ => acc.max.clone().unwrap_or(Value::Null),
+                        })
                     }
                     "FIRST" | "LAST" => {
                         // 🔖 B5（0.18）: FIRST(v, ts)/LAST(v, ts) — 组内按 ts
@@ -15916,6 +15718,13 @@ impl QueryExecutor {
                             Ok(Value::text(parts.join(&sep)))
                         }
                     }
+                    // 🔴 标量函数包着聚合（`COALESCE(SUM(v), 0)`、`ROUND(AVG(x), 2)`、
+                    // `ABS(SUM(v))`、`CAST(SUM(v) AS TEXT)` …）: 先算出聚合子式，
+                    // 再把外层函数当纯标量表达式求值。此前这种形状落进下面的
+                    // "分组键表达式" 分支逐行求值，求值器碰到 SUM 直接报
+                    // "Aggregate function SUM not yet implemented"（两种执行器模式
+                    // 下都如此）。
+                    _ if Self::is_aggregate_expr(expr) => self.eval_aggregate_compound(expr, rows),
                     // Non-aggregate function in a GROUP BY SELECT list
                     // (e.g. the group-key expression `TIME_BUCKET('5s', ts)`
                     // itself): evaluate it as a scalar on the group's
@@ -15929,15 +15738,13 @@ impl QueryExecutor {
                 }
             }
             // 🆕 Compound expressions that wrap an aggregate (e.g.
-            // `CASE WHEN COUNT(*) > 3 THEN 'many' ELSE 'few' END` or
-            // `SUM(v) + 1`). Evaluate the aggregate sub-expressions against
-            // the group's rows, then evaluate the outer expression with the
-            // aggregates replaced by their computed scalar values.
-            Expr::Case { .. } | Expr::BinaryOp { .. } | Expr::UnaryOp { .. }
-                if Self::is_aggregate_expr(expr) =>
-            {
-                self.eval_aggregate_compound(expr, rows)
-            }
+            // `CASE WHEN COUNT(*) > 3 THEN 'many' ELSE 'few' END`,
+            // `SUM(v) + 1`, `SUM(v) IS NULL`, `MAX(d) BETWEEN a AND b`).
+            // Evaluate the aggregate sub-expressions against the group's
+            // rows, then evaluate the outer expression with the aggregates
+            // replaced by their computed scalar values. 任何含聚合的表达式
+            // 种类都走这里（此前只列了 CASE / 二元 / 一元运算）。
+            _ if Self::is_aggregate_expr(expr) => self.eval_aggregate_compound(expr, rows),
             // 🆕 纯非聚合表达式 (`b % 3`, `-b`, `CASE WHEN b > 0 …`):
             // 与 FunctionCall 的组键表达式同待遇 — 在组的代表行上求值
             // (组内每行共享组键, `SELECT b % 3 … GROUP BY b % 3` 合法,
@@ -16040,6 +15847,55 @@ impl QueryExecutor {
             Expr::UnaryOp { op, expr } => Ok(Expr::UnaryOp {
                 op: op.clone(),
                 expr: Box::new(self.resolve_aggregates_in_expr(expr, rows)?),
+            }),
+            Expr::In {
+                expr,
+                list,
+                negated,
+            } => Ok(Expr::In {
+                expr: Box::new(self.resolve_aggregates_in_expr(expr, rows)?),
+                list: list
+                    .iter()
+                    .map(|e| self.resolve_aggregates_in_expr(e, rows))
+                    .collect::<Result<Vec<_>>>()?,
+                negated: *negated,
+            }),
+            Expr::InHashset {
+                expr,
+                set,
+                negated,
+                has_null,
+            } => Ok(Expr::InHashset {
+                expr: Box::new(self.resolve_aggregates_in_expr(expr, rows)?),
+                set: set.clone(),
+                negated: *negated,
+                has_null: *has_null,
+            }),
+            Expr::Between {
+                expr,
+                low,
+                high,
+                negated,
+            } => Ok(Expr::Between {
+                expr: Box::new(self.resolve_aggregates_in_expr(expr, rows)?),
+                low: Box::new(self.resolve_aggregates_in_expr(low, rows)?),
+                high: Box::new(self.resolve_aggregates_in_expr(high, rows)?),
+                negated: *negated,
+            }),
+            Expr::Like {
+                expr,
+                pattern,
+                negated,
+                escape,
+            } => Ok(Expr::Like {
+                expr: Box::new(self.resolve_aggregates_in_expr(expr, rows)?),
+                pattern: Box::new(self.resolve_aggregates_in_expr(pattern, rows)?),
+                negated: *negated,
+                escape: *escape,
+            }),
+            Expr::IsNull { expr, negated } => Ok(Expr::IsNull {
+                expr: Box::new(self.resolve_aggregates_in_expr(expr, rows)?),
+                negated: *negated,
             }),
             _ => Ok(expr.clone()),
         }
@@ -16684,6 +16540,23 @@ impl QueryExecutor {
                 Self::is_aggregate_expr(left) || Self::is_aggregate_expr(right)
             }
             Expr::UnaryOp { expr, .. } => Self::is_aggregate_expr(expr),
+            // 其余带子表达式的种类: 聚合藏在任何一层都算聚合查询
+            // （`SUM(v) IS NULL` 此前被判成逐行表达式，每个输入行返回一行）。
+            Expr::In { expr, list, .. } => {
+                Self::is_aggregate_expr(expr) || list.iter().any(Self::is_aggregate_expr)
+            }
+            Expr::InHashset { expr, .. } => Self::is_aggregate_expr(expr),
+            Expr::Between {
+                expr, low, high, ..
+            } => {
+                Self::is_aggregate_expr(expr)
+                    || Self::is_aggregate_expr(low)
+                    || Self::is_aggregate_expr(high)
+            }
+            Expr::Like { expr, pattern, .. } => {
+                Self::is_aggregate_expr(expr) || Self::is_aggregate_expr(pattern)
+            }
+            Expr::IsNull { expr, .. } => Self::is_aggregate_expr(expr),
             _ => false,
         }
     }
@@ -16739,6 +16612,30 @@ impl QueryExecutor {
                     Self::collect_aggregate_calls_inner(e, out);
                 }
             }
+            // 🔴 The remaining compound shapes — the same ones is_aggregate_expr
+            // and resolve_aggregates_in_expr descend into. `HAVING SUM(a) IS
+            // NOT NULL` / `HAVING SUM(a) IN (..)` / `BETWEEN` / `LIKE` left the
+            // aggregate uncollected, the evaluator's lookup failed, and every
+            // group was dropped (empty result) instead of filtered.
+            Expr::In { expr, list, .. } => {
+                Self::collect_aggregate_calls_inner(expr, out);
+                for e in list {
+                    Self::collect_aggregate_calls_inner(e, out);
+                }
+            }
+            Expr::InHashset { expr, .. } => Self::collect_aggregate_calls_inner(expr, out),
+            Expr::Between {
+                expr, low, high, ..
+            } => {
+                Self::collect_aggregate_calls_inner(expr, out);
+                Self::collect_aggregate_calls_inner(low, out);
+                Self::collect_aggregate_calls_inner(high, out);
+            }
+            Expr::Like { expr, pattern, .. } => {
+                Self::collect_aggregate_calls_inner(expr, out);
+                Self::collect_aggregate_calls_inner(pattern, out);
+            }
+            Expr::IsNull { expr, .. } => Self::collect_aggregate_calls_inner(expr, out),
             _ => {}
         }
     }

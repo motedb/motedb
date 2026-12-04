@@ -478,25 +478,28 @@ fn sum_near_i64_max() {
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[test]
-fn round_on_aggregate_result_current_limitation() {
-    // ⚠️ KNOWN LIMITATION: wrapping a scalar function around an aggregate
-    // (e.g. ROUND(AVG(v))) is not supported — the aggregate resolver replaces
-    // AVG(v) with its computed value but doesn't then evaluate the outer
-    // scalar function, so "Unknown function: ROUND" leaks out. Workaround:
-    // compute the aggregate, then round in application code (or use a
-    // subquery: SELECT ROUND(x) FROM (SELECT AVG(v) AS x FROM t)).
-    //
-    // This test documents the limitation. When fixed, it will start erroring
-    // (because the inner SELECT succeeds and ROUND returns a value) — update
-    // to assert the rounded value at that point.
+fn round_on_aggregate_result() {
+    // 🔧 Fixed in 0.18.6: wrapping a scalar function around an aggregate
+    // (ROUND(AVG(v)) and the like) used to fail — "Unknown function: ROUND"
+    // leaked out (a later revision answered "Aggregate function AVG not yet
+    // implemented"). This test documented the limitation by asserting the
+    // error; it now asserts the rounded value. AVG(1.5, 2.5, 3.25) = 7/3 —
+    // no .5 tie, so the result does not depend on the tie rule.
     let (db, _dir) = new_db();
     exec(&db, "CREATE TABLE t (id INT PRIMARY KEY, v FLOAT)");
-    exec(&db, "INSERT INTO t VALUES (1, 1.5), (2, 2.5), (3, 3.5)");
-    let r = try_rows(&db, "SELECT ROUND(AVG(v)) FROM t");
-    assert!(
-        r.is_err(),
-        "ROUND(AVG(v)) should error (documented limitation)"
-    );
+    exec(&db, "INSERT INTO t VALUES (1, 1.5), (2, 2.5), (3, 3.0)");
+    let r = rows(&db, "SELECT ROUND(AVG(v)) FROM t");
+    assert_eq!(r.len(), 1, "one row for the whole table");
+    match &r[0][0] {
+        Value::Float(f) => assert!((*f - 2.0).abs() < 1e-9, "ROUND(7/3) = {}", f),
+        Value::Integer(n) => assert_eq!(*n, 2, "ROUND(7/3)"),
+        o => panic!("expected numeric, got {:?}", o),
+    }
+    let r = rows(&db, "SELECT ROUND(AVG(v), 2) FROM t");
+    match &r[0][0] {
+        Value::Float(f) => assert!((*f - 2.33).abs() < 1e-9, "ROUND(7/3, 2) = {}", f),
+        o => panic!("expected Float, got {:?}", o),
+    }
 }
 
 #[test]
