@@ -2209,6 +2209,10 @@ impl QueryExecutor {
                         .collect()
                 };
                 let (lc, rc) = self.extract_equi_join_columns(&on_equi).unwrap();
+                crate::trace_plan!(
+                    "join",
+                    "hash join {lc} = {rc} (single-side ON predicates pushed to each input)"
+                );
                 return self.hash_join_inner(&lf, &rf, &lc, &rc);
             }
         }
@@ -2218,16 +2222,22 @@ impl QueryExecutor {
         if on_residual.is_empty() {
             if let Some((left_col, right_col)) = self.extract_equi_join_columns(&on_equi) {
                 // 🚀 Use Hash Join (O(N + M))
+                crate::trace_plan!("join", "hash join {left_col} = {right_col}");
                 return self.hash_join_inner(left_rows, right_rows, &left_col, &right_col);
             }
             // 🔑 计算键 hash: `col = 单表表达式` (a.id = b.id - 1) — 此前
             // 嵌套循环 O(N×M) 逐候选建 SqlRow (2K×20K 自 join 23.5min)。
             if let Some(joined) = self.try_expr_key_hash_join(left_rows, right_rows, &on_equi)? {
+                crate::trace_plan!(
+                    "join",
+                    "hash join on a computed key (col = single-side expression)"
+                );
                 return Ok(joined);
             }
         }
 
         // Fallback: Nested Loop Join (O(N × M))
+        crate::trace_plan!("join", "inner nested loop join (no usable join key)");
         let mut result = Vec::new();
         let mut next_id = 1u64;
 
@@ -2566,6 +2576,10 @@ impl QueryExecutor {
                     }
                 }
                 let (lc, rc) = self.extract_equi_join_columns(&on_equi).unwrap();
+                crate::trace_plan!(
+                    "join",
+                    "left hash join {lc} = {rc} (right-side ON predicates pushed down)"
+                );
                 return self.hash_join_left(left_rows, &right_f, &lc, &rc, &null_right_row);
             }
         }
@@ -2573,6 +2587,7 @@ impl QueryExecutor {
         // 🔑 仅当残余为空 (纯等值 ON) — 否则 hash 丢残余条件。
         if on_residual.is_empty() {
             if let Some((left_col, right_col)) = self.extract_equi_join_columns(&on_equi) {
+                crate::trace_plan!("join", "left hash join {left_col} = {right_col}");
                 return self.hash_join_left(
                     left_rows,
                     right_rows,
@@ -2584,6 +2599,7 @@ impl QueryExecutor {
         }
 
         // Fallback: nested loop
+        crate::trace_plan!("join", "left nested loop join (no usable join key)");
         let mut result = Vec::new();
         let mut next_id = 1u64;
 
@@ -2734,6 +2750,7 @@ impl QueryExecutor {
 
         // Try hash join optimization for equi-join
         if let Some((left_col, right_col)) = self.extract_equi_join_columns(on_condition) {
+            crate::trace_plan!("join", "right hash join {left_col} = {right_col}");
             return self.hash_join_right(
                 left_rows,
                 right_rows,
@@ -2744,6 +2761,7 @@ impl QueryExecutor {
         }
 
         // Fallback: nested loop
+        crate::trace_plan!("join", "right nested loop join (no usable join key)");
         let mut result = Vec::new();
         let mut next_id = 1u64;
 
@@ -2900,6 +2918,7 @@ impl QueryExecutor {
 
         // Try hash join optimization for equi-join
         if let Some((left_col, right_col)) = self.extract_equi_join_columns(on_condition) {
+            crate::trace_plan!("join", "full hash join {left_col} = {right_col}");
             return self.hash_join_full(
                 left_rows,
                 right_rows,
@@ -2911,6 +2930,7 @@ impl QueryExecutor {
         }
 
         // Fallback: nested loop
+        crate::trace_plan!("join", "full nested loop join (no usable join key)");
         let mut result = Vec::new();
         let mut next_id = 1u64;
         let mut right_matched = vec![false; right_rows.len()];

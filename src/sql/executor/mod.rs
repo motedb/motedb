@@ -19541,9 +19541,23 @@ impl QueryExecutor {
         }
 
         let Some(crate::sql::ast::TableRef::Table { name: table, .. }) = sel.from.as_ref() else {
-            return Err(MoteDBError::InvalidArgument(
-                "EXPLAIN requires a simple FROM <table> in this version".into(),
-            ));
+            // v1 启发式只会描述单表。JOIN 等形状的计划来自上面的决策点实录;
+            // 实录为空说明这条路径还没有插桩 —— 如实说明，不报错（此前这里
+            // 对任何非单表的 FROM 都返回 "EXPLAIN requires a simple FROM"）。
+            return Ok(QueryResult::Select {
+                columns: vec![
+                    "step".to_string(),
+                    "operator".to_string(),
+                    "detail".to_string(),
+                ],
+                rows: vec![vec![
+                    Value::Integer(1),
+                    Value::text_from("note"),
+                    Value::text_from(
+                        "FROM is not a single table and this path records no live trace points; nothing to report",
+                    ),
+                ]],
+            });
         };
         let schema = self.db.get_table_schema(table)?;
         let total = self.db.fast_row_count(table).unwrap_or(0);

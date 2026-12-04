@@ -224,6 +224,15 @@ vector KNN index-vs-brute routing with freshness gates, continuous-view
 refresh). Paths without instrumentation fall back to the v1 heuristic
 description and are honestly labeled as such.
 
+`EXPLAIN` covers JOIN queries in both executor modes (vectorized on or off).
+The row engine reports the algorithm it actually picked: `hash join
+<left> = <right>` for an equi-condition (including single-side predicate
+pushdown and a computed key such as `a.id = b.id - 1`), and
+`inner nested loop join (no usable join key)` when the ON condition has no
+usable equality — LEFT / RIGHT / FULL JOIN say which join they are. A shape
+that leaves no trace and has no single-table description returns one
+explanatory `note` row instead of an error.
+
 ### UPDATE
 
 ```rust
