@@ -98,6 +98,98 @@ GROUP BY day` 的第一列是 `Integer(20454)`，不是 `Date`; 时间戳列同�
 
 修复: 输出前按键列类型还原（`restore_calendar_key`）。
 
+### 聚合嵌在标量函数或复合表达式里: 报"未实现"、返回空结果、返回一行零列
+
+**默认配置下即可复现**，向量化执行器开 / 关都一样，已发布的 0.18.5 上
+实测复现。`COALESCE(SUM(x), 0)` 是"空表要 0 而不是 NULL"的标准写法，此前
+整个形状家族都是坏的:
+
+- **标量函数包着聚合报 "Aggregate function SUM not yet implemented"**:
+  `COALESCE(SUM(x), 0)`、`IFNULL` / `NVL`、`ROUND(AVG(x), 2)`、`ABS(SUM(x))`、
+  `CAST(SUM(x) AS TEXT)`、`LENGTH(MAX(s))`……带不带 GROUP BY 都一样; 带
+  `WHERE` 时不报错，但 `SELECT COALESCE(SUM(a), 0) FROM t WHERE k = 99`
+  空集上返回的是 NULL，不是 0
+- **聚合藏在 `IS NULL` / `IN` / `BETWEEN` / `LIKE` 里时，每个输入行返回一行**:
+  `SELECT SUM(a) IS NULL FROM t`（4 行的表返回 4 行，而不是 1 行）
+- **HAVING 里的同类形状返回空结果**: `… GROUP BY k HAVING SUM(a) IS NOT NULL`
+  —— 该聚合不在 SELECT 列表里时没被收集，求值失败后整组被丢弃
+- **`WHERE col = 字面量` + 复合聚合返回一行零列**:
+  `SELECT SUM(a) + 1 FROM t WHERE k = 1` 返回 `[[]]` —— 一行、零个值
+  （见下一节）
+
+成因: 按组求值的那个函数只把 CASE / 二元 / 一元运算当作"包着聚合的复合
+表达式"，标量函数包着聚合时被当成"分组键表达式"在代表行上逐行求值，于是
+撞上 SUM; "是否含聚合"的判定与聚合调用收集器各自只下钻其中一部分节点种类。
+现在 `is_aggregate_expr` / `resolve_aggregates_in_expr` /
+`collect_aggregate_calls_inner` 对 IN / BETWEEN / LIKE / IS NULL 一并下钻，
+这类表达式按"先算聚合、再把结果代回外层表达式"求值。
+
+### 存储层聚合快路径: 一行零列，以及它们自身一直在错的细节
+
+上一节的 `[[]]` 不在聚合求值里: `WHERE col = 字面量` 的查询会先经过三条
+直接在存储上折叠聚合的旧快路径（`try_aggregate_columnar_fast` /
+`try_aggregate_via_column_index` / `try_aggregate_partial_scan`），它们只认
+`FUNC(col)` 形状的 SELECT 项，其余形状掉进空分支、一个值都不产出，却照样
+返回那一行。
+
+- **现在**: 三条路径只在整个 SELECT 列表都是普通聚合调用时接手
+  （`select_list_is_plain_aggregates`）; 由 ColSegmentStore 服务的表不再走
+  它们 —— 这类表由 S9 块与通用路径负责，而这三条路径读的是旧式列式
+  SSTable（只含同步过去的那个段）或 LSM，不保证等于表的内容
+- **顺带修正的既有错误**（都在这三条路径里，此前被"排在它们前面的快路径
+  基本都会先接手"掩盖）:
+  - 空集上 `SUM` 返回 0 / 0.0，SQL 应为 NULL
+  - 过滤列不按类型解码: 整数字面量对 REAL 列永远不匹配; 浮点 `=` 用的是
+    绝对误差 < 2.2e-16（`f = 0` 会匹配 1e-300）
+  - `SUM` / `MIN` / `MAX` 把 BOOLEAN（每行 1 字节）、DATE、TIMESTAMP 列按
+    f64 的位重解释
+  - 多个聚合列共用**一个**累加器: `SELECT SUM(a), SUM(b)` 两个都答 a+b，
+    `MIN(text)` 答 NULL，整数和答 `Float`
+  - 行头的 null 位图不读: NULL 的占位字节参与 `SUM` / `MIN` / `MAX`，过滤列
+    为 NULL 的行拿占位字节去和字面量比较; DATE 列不在偏移计算里，其后的列
+    整体错位
+  - 按列索引取数后一行都不剩时，答一整行 0（`MAX(a)` 应为 NULL）
+
+  连同第一节里逐行聚合的 `MIN` / `MAX`，`src/sql` 里的裸值比较从 44 处降到
+  40 处，棘轮上限一并调低。
+
+### 通用路径: 过滤列上一有列索引，WHERE 就可能被整个忽略
+
+上一条修完后才暴露出来（两种模式下都有）。通用路径取数时，"索引查询没有
+结果且异步建索引仍在进行"会回落到**不带过滤的**全表扫描（或索引查询直接
+出错时同样回落）; 而随后的 WHERE 阶段只凭"这一列上存在索引"就认定"已经
+过滤过了"，不再求值 —— `SELECT SUM(a) + 1 FROM t WHERE k = 99` 返回的是
+全表的和。普通查询被排在前面的流式快路径接手，所以此前没有暴露。
+
+修复: WHERE 阶段改为按行的**真实来源**判定（`rows_from_index`）—— 只有
+确实按 row id 批量取回的行才跳过内存过滤; 回落扫描、以及按选择率改走的
+流式扫描（它只用 `Value` 的裸比较过滤范围）都重新求值 WHERE。
+
+### 表达式谓词的 `LIMIT` 不再全表扫描
+
+- `WHERE id % 2 = 0 LIMIT 10`、`WHERE a + b > 10 LIMIT 10`、含子查询的
+  WHERE …… 这类"表达式谓词"走不了"列 对 字面量"的快路径，此前一律先把
+  全部满足条件的行物化、排序、再截断
+- 现在: 没有 ORDER BY / DISTINCT / 分组 / 聚合 / 窗口时，OFFSET / LIMIT
+  下推给扫描; 扫描按 key 序惰性进行 —— 刚进入一个段用点读取，访问超过 64
+  行还没凑够才切到整列缓存解码（`store.scan()` 的 MergeCursor 是给合并 /
+  压缩用的，每次创建都整列解码全部列、排序全部行号）
+- 性能（30 万行，release，单机）: `WHERE id % 2 = 0 LIMIT 10` 64ms →
+  0.05ms; `WHERE ival + 1 > 995 LIMIT 10` 53ms → 0.42ms;
+  `LIMIT 10 OFFSET 100` 0.21ms。`… ORDER BY id LIMIT 10` 不变（约 61ms，
+  仍是排序路径）; 无 LIMIT 的全扫描不变（约 49ms）
+
+### `EXPLAIN` 对 JOIN 查询不再报错
+
+- 关闭向量化执行器时所有 JOIN 都走通用的逐行连接路径，开启时向量化快
+  路径不接手的形状（例如带 HAVING 的 JOIN + GROUP BY）同样如此。这条路径
+  此前没有任何决策点可供 EXPLAIN 采集，`EXPLAIN SELECT … FROM a JOIN b …`
+  直接报 "EXPLAIN requires a simple FROM <table> in this version"
+- 现在 inner / left / right / full 四种连接在"哈希连接 / 嵌套循环 / 单侧
+  谓词下推 / 计算键"各决策点都留采集，计划如实写明实际使用的连接算法;
+  实录为空、又没有单表描述可用的形状（FROM 是子查询等）不再报错，而是给出
+  一行说明
+
 ### 向量化执行器关闭时: 过滤聚合快路径、逐行聚合与聚合列名
 
 以下六条**只在向量化执行器关闭时出现**（`MOTE_VEC=off`），均在已发布的
@@ -192,12 +284,24 @@ GROUP BY day` 的第一列是 `Integer(20454)`，不是 `Date`; 时间戳列同�
   类型规则（oracle 是同一条件下取行的路径）
 - `test_group_by_semantics`: 日期 / 时间戳分组键的类型（单表分组三条子路径
   + JOIN 分组两侧）、分组里对 BOOLEAN / DATE / TIMESTAMP 列的 SUM / AVG
+- `test_aggregate_inside_scalar_function`: 标量函数包着聚合、聚合藏在
+  IS NULL / IN / BETWEEN 里、`WHERE col = 字面量` 下的复合聚合（写缓冲里、
+  CHECKPOINT 后、重开之后、过滤列上建了列索引）、HAVING 里的聚合; 单表与
+  JOIN。6 个测试在已发布的 0.18.5 上两种模式全部失败
+- `test_limit_pushdown_paths`: 19 种表达式谓词 × 3 种投影 × 5 组分页，逐行
+  等于"同一查询不带 LIMIT/OFFSET 的结果再切片"（两套实现互为对照）;
+  新建与重开 + CHECKPOINT 两种布局。正确性守卫 —— 结果在 0.18.5 上本来就
+  对，差别在耗时: 同一个文件 0.18.5 的源码跑 85 秒，现在 32 秒
+- `test_explain_join`: 12 种 JOIN 形状的 EXPLAIN（含三表、外连接、连接 +
+  聚合）、哈希连接与嵌套循环之别、实录为空的形状。三个测试里两个在
+  0.18.5 上失败（两种模式）; 第三个（FROM 是子查询）在 0.18.5 上本来就不
+  报错，留作不许退化的守卫
 - 另写了一个不入库的对比工具: 同一批 1256 条查询在向量化执行器开 / 关
   两种模式下各跑一遍（含关闭重开之后），逐条比较列名与行。首轮 365 条
   不一致，其中真错值 / 类型变体 88 条; 全部修完后只剩无 ORDER BY 的
   GROUP BY / DISTINCT 结果顺序不同
 - 上述测试在向量化执行器开 / 关两种模式下均通过。CI 另在 ubuntu 的集成
-  测试 job 里增加一步: 关闭向量化执行器重跑 17 个回归套件（二进制复用，
+  测试 job 里增加一步: 关闭向量化执行器重跑 20 个回归套件（二进制复用，
   约 2 分钟）; 完整套件在该模式下仍只在本机跑
 
 ### 文档
@@ -207,6 +311,8 @@ GROUP BY day` 的第一列是 `Integer(20454)`，不是 `Date`; 时间戳列同�
   25k 合成数据的构造方式与"查询向量即已存向量"的前提; 删去未经核实的
   说法
 - FAQ 新增: 无 ORDER BY 时的行序约定
+- docs/03 EXPLAIN 一节: 写明 JOIN 查询在两种执行器模式下都有计划，以及
+  计划里连接算法的措辞
 
 ## [0.18.5] — 2026-11-23
 

@@ -281,6 +281,8 @@ jobs:
             --test test_join_aggregate_semantics \
             --test test_group_by_semantics \
             --test test_executor_off_aggregates \
+            --test test_aggregate_inside_scalar_function \
+            --test test_explain_join \
             --test test_blob_type \
             --test test_bug_hunt_v106 \
             --test test_cmp_differential \
