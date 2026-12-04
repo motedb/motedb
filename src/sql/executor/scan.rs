@@ -1832,8 +1832,36 @@ impl QueryExecutor {
             .map(|&p| scan_positions.iter().position(|&x| x == p).unwrap())
             .collect();
 
+        // 🚀 LIMIT / OFFSET 下推: 没有 ORDER BY / DISTINCT / 分组 / 聚合 / 窗口时，
+        // 结果就是"扫描序下第 offset 起的 limit 行"，扫描凑够即停。此前这里
+        // 一律传 usize::MAX —— 表达式谓词（`WHERE id % 2 = 0 LIMIT 10`）在
+        // 30 万行上要付全表求值的代价（约 64ms），而同一查询换成简单谓词不到
+        // 0.01ms（向量化投影取满即停）。分页由扫描完成后，下面不再重复应用
+        // OFFSET。
+        let pageable = stmt.order_by.is_none()
+            && !stmt.distinct
+            && stmt.group_by.is_none()
+            && stmt.having.is_none()
+            && stmt.latest_by.is_none()
+            && !self.has_aggregates(&stmt.columns)
+            && !stmt
+                .columns
+                .iter()
+                .any(|c| matches!(c, SelectColumn::Expr(e, _) if Self::expr_contains_window(e)));
+        let (scan_offset, scan_limit) = if pageable {
+            (offset, limit)
+        } else {
+            (0, usize::MAX)
+        };
         let mut result_rows: Vec<Vec<Value>> = if let Some(ref wc) = where_clause {
-            self.col_segment_projected_scan(store, wc, schema, &scan_positions, 0, usize::MAX)?
+            self.col_segment_projected_scan(
+                store,
+                wc,
+                schema,
+                &scan_positions,
+                scan_offset,
+                scan_limit,
+            )?
         } else {
             // No WHERE but has GROUP BY / ORDER BY / DISTINCT: full scan, project
             // all output cols + any order-by-only cols.
@@ -2183,8 +2211,9 @@ impl QueryExecutor {
                 seen.insert(key)
             });
         }
-        // Apply OFFSET then LIMIT over the sorted result.
-        if offset > 0 {
+        // Apply OFFSET then LIMIT over the sorted result.（已下推给扫描时
+        // OFFSET 在扫描里应用过了 —— 这里再减一次会少返回行。）
+        if offset > 0 && !pageable {
             if offset >= result_rows.len() {
                 result_rows.clear();
             } else {

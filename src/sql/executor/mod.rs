@@ -9399,23 +9399,22 @@ impl QueryExecutor {
         } else {
             Self::compile_where(wc, schema)
         };
-        let mut rows = Vec::new();
-        let mut skipped = 0usize;
-        for (_key, _ts, row) in store.scan() {
-            let m = if has_subquery {
+        // 行谓词: 三种求值方式（子查询 / 编译好的位置比较 / 逐行表达式）。
+        let matches = |row: &[Value]| -> bool {
+            if has_subquery {
                 // WHERE contains a (possibly correlated) subquery — bind outer
                 // refs to this row, then eval with subquery execution support.
-                let bound = Self::bind_outer_columns(wc, &row, schema);
-                match self.eval_correlated_expr(&bound, &row, schema) {
+                let bound = Self::bind_outer_columns(wc, row, schema);
+                match self.eval_correlated_expr(&bound, row, schema) {
                     Ok(Value::Bool(b)) => b,
                     Ok(Value::Integer(i)) => i != 0,
                     Ok(Value::Float(f)) => f != 0.0 && !f.is_nan(),
                     _ => false,
                 }
             } else if let Some(cw) = compiled.as_ref() {
-                match cw.eval(&row) {
+                match cw.eval(row) {
                     Some(b) => b,
-                    None => match Self::eval_expr_on_row(wc, &row, schema) {
+                    None => match Self::eval_expr_on_row(wc, row, schema) {
                         Ok(Value::Bool(b)) => b,
                         Ok(Value::Integer(i)) => i != 0,
                         Ok(Value::Float(f)) => f != 0.0 && !f.is_nan(),
@@ -9423,14 +9422,67 @@ impl QueryExecutor {
                     },
                 }
             } else {
-                match Self::eval_expr_on_row(wc, &row, schema) {
+                match Self::eval_expr_on_row(wc, row, schema) {
                     Ok(Value::Bool(b)) => b,
                     Ok(Value::Integer(i)) => i != 0,
                     Ok(Value::Float(f)) => f != 0.0 && !f.is_nan(),
                     _ => false,
                 }
-            };
-            if !m {
+            }
+        };
+        let mut rows = Vec::new();
+        let mut skipped = 0usize;
+
+        // 🚀 有 LIMIT: 惰性路径 —— 按 key 序逐行物化，凑够即停。`store.scan()`
+        // 返回的 MergeCursor 是给合并 / 压缩用的: 每次创建都会把每个段的全部
+        // 列整列解码、把全部行号排序、再拷贝三份行映射，与 LIMIT 多少无关
+        // （30 万行的三列表上，`WHERE id % 2 = 0 LIMIT 10` 光这一步就约
+        // 1.8ms; 列多、带向量列时更糟）。行序与 MergeCursor 相同: key 升序、
+        // 每个 key 只取最新版本、跳过墓碑。
+        if limit != usize::MAX {
+            let segs = store.segments_snapshot();
+            // 混合策略: 刚进入一个段时用点读取（窄页面完全不用整列解码）;
+            // 同一个段已访问超过 POINT_READ_BUDGET 行还没凑够（谓词选择性强），
+            // 才切到整列缓存解码 —— 之后每行只有内存读取。点读取每个值一次
+            // pread（约 3µs/行），整列解码一次要读完整列，两者各适合一头。
+            const POINT_READ_BUDGET: usize = 64;
+            let col_types = schema.col_types();
+            let mut cur_seg = usize::MAX;
+            let mut visited_in_seg = 0usize;
+            let mut bulk = None;
+            store.for_each_key_order_row(&segs, limit, &mut |s, i| {
+                if s != cur_seg {
+                    cur_seg = s;
+                    visited_in_seg = 0;
+                    bulk = None;
+                }
+                visited_in_seg += 1;
+                let seg = &segs[s];
+                let row = if visited_in_seg <= POINT_READ_BUDGET {
+                    seg.get_row_at_idx(i, col_types)
+                } else {
+                    bulk.get_or_insert_with(|| seg.cached_row_reader(col_types))
+                        .row(i)
+                };
+                if !matches(&row) {
+                    return false;
+                }
+                if skipped < offset {
+                    skipped += 1;
+                    return false;
+                }
+                let projected: Vec<Value> = out_positions
+                    .iter()
+                    .map(|&p| row.get(p).cloned().unwrap_or(Value::Null))
+                    .collect();
+                rows.push(projected);
+                true
+            });
+            return Ok(rows);
+        }
+
+        for (_key, _ts, row) in store.scan() {
+            if !matches(&row) {
                 continue;
             }
             if skipped < offset {

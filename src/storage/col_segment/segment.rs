@@ -611,6 +611,14 @@ impl Segment {
         self.decode_row_at(idx, col_types, true)
     }
 
+    /// 整列缓存视图下的行读取器（见 [`CachedRowReader`]）。
+    pub fn cached_row_reader<'a>(
+        &'a self,
+        col_types: &'a [crate::types::ColumnType],
+    ) -> CachedRowReader<'a> {
+        CachedRowReader::new(self, col_types)
+    }
+
     /// Get a row for scan paths: text columns use the bounded col_cache (full
     /// column decode once, reused across rows). This is faster than per-row
     /// `read_text_at` when scanning many rows from the same segment.
@@ -1039,5 +1047,68 @@ fn decode_cached_value(
             .map(|b| Value::Blob(crate::types::ArcBytes::new(b.to_vec())))
             .unwrap_or(Value::Null),
         _ => Value::Null,
+    }
+}
+
+/// 按行号读整行的扫描视图: 定长 / 文本 / BLOB 列走整列缓存（`col_cache`，
+/// 跨查询复用），每行只有内存读取。
+///
+/// 🔑 与 `Segment::get_row_at_idx` 的分工: 那个是给点查询用的 —— 定长列每个
+/// 值一次 pread、文本列逐行分页读盘，逐行扫描时约 3µs/行。这里建立读取器
+/// 要把各列整列读出来解码（句柄每段只取一次 —— 每行去取会把文本列的句柄
+/// 整个拷贝一遍），所以只在"已经访问了不少行还没凑够"时才值得切过来
+/// （`col_segment_general_scan` 的混合策略）。向量 / 空间列仍逐行读。
+pub struct CachedRowReader<'a> {
+    seg: &'a Segment,
+    col_types: &'a [crate::types::ColumnType],
+    /// 每列的缓存句柄; 向量 / 空间 / 段里没有的列是 None。
+    cols: Vec<Option<CachedCol>>,
+}
+
+impl<'a> CachedRowReader<'a> {
+    fn new(seg: &'a Segment, col_types: &'a [crate::types::ColumnType]) -> Self {
+        let cols = (0..col_types.len())
+            .map(|ci| {
+                let tag = seg.sst.column_tags.get(ci).copied();
+                if matches!(tag, Some(t) if t.is_fixed()) {
+                    seg.read_fixed_cached_arc(ci).map(CachedCol::Fixed)
+                } else if matches!(tag, Some(ColumnTypeTag::Text | ColumnTypeTag::Blob)) {
+                    seg.read_text_cached(ci).map(CachedCol::Text)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        Self {
+            seg,
+            col_types,
+            cols,
+        }
+    }
+
+    pub fn row(&self, idx: usize) -> Vec<crate::types::Value> {
+        use crate::types::Value;
+        let mut row = Vec::with_capacity(self.col_types.len());
+        for (ci, ct) in self.col_types.iter().enumerate() {
+            let v = match self.cols.get(ci) {
+                Some(Some(cached)) => decode_cached_value(cached, idx, ct),
+                _ => {
+                    let tag = self.seg.sst.column_tags.get(ci).copied();
+                    if matches!(
+                        tag,
+                        Some(ColumnTypeTag::Vector) | Some(ColumnTypeTag::Spatial)
+                    ) || matches!(
+                        ct,
+                        crate::types::ColumnType::Tensor(_) | crate::types::ColumnType::Spatial
+                    ) {
+                        self.seg.read_var_value_at(ci, idx)
+                    } else {
+                        Value::Null
+                    }
+                }
+            };
+            row.push(v);
+        }
+        row
     }
 }
