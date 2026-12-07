@@ -1508,6 +1508,7 @@ pub fn try_vec_group_by(
     let mut agg_specs: Vec<VecAggSpec> = Vec::new();
     for sc in &stmt.columns {
         match sc {
+            SelectColumn::QualifiedStar(_) => return Ok(None),
             SelectColumn::Star => return Ok(None),
             SelectColumn::Column(c) | SelectColumn::ColumnWithAlias(c, _) => {
                 // 🔑 普通列组键也接管 — 但仅限 col_segment_group_by 会整体
@@ -1549,7 +1550,13 @@ pub fn try_vec_group_by(
                     Some(p) => p,
                     None => return Ok(None),
                 };
-                out_names.push(bare.to_string());
+                // 输出名照 SELECT 里写的来（别名优先）—— 此前一律取裸名，
+                // `t.g AS gg` 的别名被丢掉、`t.g` 的表前缀被剥掉，与逐行
+                // 路径的列名对不上。
+                out_names.push(match sc {
+                    SelectColumn::ColumnWithAlias(_, a) => a.clone(),
+                    _ => c.clone(),
+                });
                 out_cols.push(Out::Key(key_exprs.len()));
                 key_exprs.push(KeyExpr::Col(pos));
             }
@@ -1895,9 +1902,11 @@ pub fn try_vec_group_by(
         })
         .collect();
 
-    // ORDER BY: 输出列名/别名唯一命中 (与 M1 的 try_expression_group_by 一致)
+    // ORDER BY: 输出列名/别名唯一命中 (与 M1 的 try_expression_group_by 一致);
+    // 没有 ORDER BY 时按分组键升序 (见 default_group_order) —— 必须排在
+    // 下面的 OFFSET / LIMIT 之前。
+    let mut specs: Vec<(usize, bool)> = Vec::new();
     if let Some(ref ob) = stmt.order_by {
-        let mut specs: Vec<(usize, bool)> = Vec::new();
         for oe in ob {
             // 两种键: 序号字面量 (ORDER BY 1) / 输出列名或别名
             let hit = match &oe.expr {
@@ -1928,17 +1937,26 @@ pub fn try_vec_group_by(
             };
             specs.push((p, oe.asc));
         }
-        if !specs.is_empty() {
-            rows.sort_by(|a, b| {
-                for &(i, asc) in &specs {
-                    let c = crate::storage::colbatch::colbatch_order_cmp(&a[i], &b[i]);
-                    if c != std::cmp::Ordering::Equal {
-                        return if asc { c } else { c.reverse() };
-                    }
+    } else {
+        let key_at: Vec<Option<usize>> = out_cols
+            .iter()
+            .map(|c| match c {
+                Out::Key(i) => Some(*i),
+                Out::Agg(_) => None,
+            })
+            .collect();
+        specs = default_group_order(group_items, &key_at, &out_names);
+    }
+    if !specs.is_empty() {
+        rows.sort_by(|a, b| {
+            for &(i, asc) in &specs {
+                let c = crate::storage::colbatch::colbatch_order_cmp(&a[i], &b[i]);
+                if c != std::cmp::Ordering::Equal {
+                    return if asc { c } else { c.reverse() };
                 }
-                std::cmp::Ordering::Equal
-            });
-        }
+            }
+            std::cmp::Ordering::Equal
+        });
     }
     let offset = stmt.offset.unwrap_or(0);
     if offset > 0 {
@@ -1951,6 +1969,35 @@ pub fn try_vec_group_by(
         columns: out_names,
         rows,
     }))
+}
+
+/// 没有 ORDER BY 时分组结果的默认输出序: 依次按每个 GROUP BY 项对应的输出列
+/// 升序。组表是哈希表，遍历序每次执行都不同 —— 不排序的话 OFFSET / LIMIT
+/// 每次取到的是不同的组。`key_at[p]` = 输出列 p 是第几个键（非键为 None）。
+/// GROUP BY 项按名字（去掉表别名后）对上输出列; 有一项对不上就按全部输出列
+/// 排（`QueryExecutor::sort_grouped_rows` 的同一条规则）—— 逐行路径与这里
+/// 给出同一个顺序。
+fn default_group_order(
+    group_items: &[String],
+    key_at: &[Option<usize>],
+    out_names: &[String],
+) -> Vec<(usize, bool)> {
+    let mut specs: Vec<(usize, bool)> = Vec::new();
+    for g in group_items {
+        fn bare(s: &str) -> &str {
+            s.rsplit('.').next().unwrap_or(s)
+        }
+        match key_at
+            .iter()
+            .enumerate()
+            .find(|(p, k)| k.is_some() && (out_names[*p] == *g || bare(&out_names[*p]) == bare(g)))
+            .map(|(p, _)| p)
+        {
+            Some(p) => specs.push((p, true)),
+            None => return (0..out_names.len()).map(|p| (p, true)).collect(),
+        }
+    }
+    specs
 }
 
 // ───────────────────────── M3: 批 hash equi-JOIN ─────────────────────────
@@ -2067,6 +2114,7 @@ pub fn try_vec_equi_join_gb(
     let mut agg_specs: Vec<VecAggSpec> = Vec::new();
     for sc in &stmt.columns {
         match sc {
+            SelectColumn::QualifiedStar(_) => return Ok(None),
             SelectColumn::Star => return Ok(None),
             SelectColumn::Column(c) | SelectColumn::ColumnWithAlias(c, _) => {
                 // 🔑 探测侧普通列作组键 (bench 形状: SELECT e.device, COUNT(*)) —
@@ -2090,6 +2138,7 @@ pub fn try_vec_equi_join_gb(
                 });
                 match probe_res {
                     Some(pos) => {
+                        // JOIN 的约定: 列按列名输出、不带表前缀（同逐行路径）
                         out_names.push(bare.to_string());
                         out_cols.push(Out::Key(key_exprs.len()));
                         key_exprs.push(KeyExpr::Col(pos));
@@ -2617,8 +2666,10 @@ pub fn try_vec_equi_join_gb(
                 .collect::<Vec<_>>()
         })
         .collect();
+    // 没有 ORDER BY 时按分组键升序 (见 default_group_order) —— 必须排在下面的
+    // OFFSET / LIMIT 之前; build 侧组键是第 key_exprs.len() 个键。
+    let mut specs: Vec<(usize, bool)> = Vec::new();
     if let Some(ref ob) = stmt.order_by {
-        let mut specs: Vec<(usize, bool)> = Vec::new();
         for oe in ob {
             let hit = match &oe.expr {
                 Expr::Literal(Value::Integer(nx)) if *nx >= 1 => {
@@ -2648,17 +2699,28 @@ pub fn try_vec_equi_join_gb(
             };
             specs.push((p, oe.asc));
         }
-        if !specs.is_empty() {
-            rows.sort_by(|a, b| {
-                for &(i, asc) in &specs {
-                    let c = crate::storage::colbatch::colbatch_order_cmp(&a[i], &b[i]);
-                    if c != std::cmp::Ordering::Equal {
-                        return if asc { c } else { c.reverse() };
-                    }
+    } else {
+        // build 侧组键排在探测侧键之后 (它是第 key_exprs.len() 个键)
+        let key_at: Vec<Option<usize>> = out_cols
+            .iter()
+            .map(|c| match c {
+                Out::Key(i) => Some(*i),
+                Out::BKey => Some(key_exprs.len()),
+                Out::Agg(_) => None,
+            })
+            .collect();
+        specs = default_group_order(group_items, &key_at, &out_names);
+    }
+    if !specs.is_empty() {
+        rows.sort_by(|a, b| {
+            for &(i, asc) in &specs {
+                let c = crate::storage::colbatch::colbatch_order_cmp(&a[i], &b[i]);
+                if c != std::cmp::Ordering::Equal {
+                    return if asc { c } else { c.reverse() };
                 }
-                std::cmp::Ordering::Equal
-            });
-        }
+            }
+            std::cmp::Ordering::Equal
+        });
     }
     let offset = stmt.offset.unwrap_or(0);
     if offset > 0 {
@@ -2807,7 +2869,9 @@ pub fn try_vec_projection(
     let mut proj: Vec<usize> = Vec::new();
     for sc in select_cols {
         match sc {
-            SelectColumn::Star => proj.extend(schema.visible_columns().map(|c| c.position)),
+            SelectColumn::Star | SelectColumn::QualifiedStar(_) => {
+                proj.extend(schema.visible_columns().map(|c| c.position))
+            }
             SelectColumn::Column(n) | SelectColumn::ColumnWithAlias(n, _) => {
                 let bare = if n.contains('.') {
                     n.rsplit('.').next().unwrap_or(n)
@@ -3100,6 +3164,14 @@ pub fn try_vec_filter_topk(
         return Ok(None);
     };
     let bare = cn.rsplit('.').next().unwrap_or(cn);
+    // 🔴 ORDER BY 名字先按输出列解析：别名指向别的列 / 表达式时这里按表列取前 k
+    // 行会取错（见 QueryExecutor::order_by_names_output_column）。显式 NULLS
+    // FIRST/LAST 也不是 topk_ord_key 的默认 NULL 位置。
+    if !crate::sql::executor::QueryExecutor::order_by_names_output_column(stmt, cn)
+        || obe.nulls_first.is_some()
+    {
+        return Ok(None);
+    }
     let Some(order_col) = schema.get_column_position(bare) else {
         return Ok(None);
     };
@@ -3138,7 +3210,9 @@ pub fn try_vec_filter_topk(
     let mut proj: Vec<usize> = Vec::new();
     for sc in &stmt.columns {
         match sc {
-            SelectColumn::Star => proj.extend(schema.visible_columns().map(|c| c.position)),
+            SelectColumn::Star | SelectColumn::QualifiedStar(_) => {
+                proj.extend(schema.visible_columns().map(|c| c.position))
+            }
             SelectColumn::Column(n) | SelectColumn::ColumnWithAlias(n, _) => {
                 let bare = if n.contains('.') {
                     n.rsplit('.').next().unwrap_or(n)

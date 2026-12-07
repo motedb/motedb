@@ -106,6 +106,134 @@ impl ValueAgg {
     }
 }
 
+/// 文本分组键 GROUP BY 下推（`col_segment_group_by`）的累加器 —— 规则同
+/// `VecAcc` / `ValueAgg`: 整数按 i64 精确累加（溢出才落到 f64，补偿求和），
+/// MIN / MAX 按列的类型比较并保留值类型，`nn` 是非空值个数。
+/// 此前这条路径把整数先转成 f64 再累加: 和超过 2^53 丢精度（3 ×
+/// 9007199254740993 得 …976），`MIN(ts)` / `MAX(ts)` 返回 Integer，按原始值里的
+/// i64::MIN 判断 NULL 而把真实的 i64::MIN 从 SUM / COUNT 里丢掉。
+#[derive(Clone)]
+struct GbAcc {
+    nn: i64,
+    int_sum: i64,
+    fsum: crate::types::CompSum,
+    has_f: bool,
+    imin: i64,
+    imax: i64,
+    fmin: f64,
+    fmax: f64,
+}
+
+impl GbAcc {
+    fn new() -> Self {
+        Self {
+            nn: 0,
+            int_sum: 0,
+            fsum: crate::types::CompSum::default(),
+            has_f: false,
+            imin: i64::MAX,
+            imax: i64::MIN,
+            fmin: f64::INFINITY,
+            fmax: f64::NEG_INFINITY,
+        }
+    }
+
+    /// 整数累加; 溢出时把已有整数和转入 f64（同 VecAcc::add_int）。
+    #[inline]
+    fn add_int(&mut self, x: i64) {
+        if let Some(s) = self.int_sum.checked_add(x) {
+            self.int_sum = s;
+        } else {
+            self.has_f = true;
+            self.fsum.add(self.int_sum as f64);
+            self.fsum.add(x as f64);
+            self.int_sum = 0;
+        }
+        self.nn += 1;
+        if x < self.imin {
+            self.imin = x;
+        }
+        if x > self.imax {
+            self.imax = x;
+        }
+    }
+
+    #[inline]
+    fn add_float(&mut self, x: f64) {
+        self.fsum.add(x);
+        self.has_f = true;
+        self.nn += 1;
+        // NaN 不参与大小比较（同语义层的比较）
+        if x < self.fmin {
+            self.fmin = x;
+        }
+        if x > self.fmax {
+            self.fmax = x;
+        }
+    }
+
+    /// 合并另一个累加器（并行 morsel 的 partial → merge）。
+    fn merge(&mut self, o: &GbAcc) {
+        self.nn += o.nn;
+        if let Some(s) = self.int_sum.checked_add(o.int_sum) {
+            self.int_sum = s;
+        } else {
+            self.has_f = true;
+            self.fsum.add(self.int_sum as f64);
+            self.fsum.add(o.int_sum as f64);
+            self.int_sum = 0;
+        }
+        self.fsum.merge(&o.fsum);
+        self.has_f |= o.has_f;
+        self.imin = self.imin.min(o.imin);
+        self.imax = self.imax.max(o.imax);
+        self.fmin = self.fmin.min(o.fmin);
+        self.fmax = self.fmax.max(o.fmax);
+    }
+
+    fn total(&self) -> f64 {
+        self.fsum.total() + self.int_sum as f64
+    }
+
+    fn minmax(&self, iv: i64, fv: f64, kind: ColumnType) -> Value {
+        if self.nn == 0 {
+            Value::Null
+        } else {
+            match kind {
+                ColumnType::Float => Value::Float(fv),
+                ColumnType::Timestamp => Value::Timestamp(crate::types::Timestamp::from_micros(iv)),
+                _ => Value::Integer(iv),
+            }
+        }
+    }
+
+    /// `kind`: 聚合列的类型 —— MIN / MAX 按它返回 Float / Timestamp / Integer。
+    fn value(&self, func: &str, kind: ColumnType) -> Value {
+        match func {
+            "COUNT" => Value::Integer(self.nn),
+            "SUM" => {
+                if self.nn == 0 {
+                    Value::Null
+                } else if self.has_f {
+                    Value::Float(self.total())
+                } else {
+                    Value::Integer(self.int_sum)
+                }
+            }
+            "AVG" => {
+                if self.nn == 0 {
+                    Value::Null
+                } else {
+                    Value::Float(self.total() / self.nn as f64)
+                }
+            }
+            "MIN" => self.minmax(self.imin, self.fmin, kind),
+            "MAX" => self.minmax(self.imax, self.fmax, kind),
+            _ => Value::Null,
+        }
+    }
+}
+
 impl QueryExecutor {
     /// Materialize a SELECT via `execute_select_internal` and wrap as streaming.
     /// ColSegmentStore multi-segment aggregate: COUNT/SUM/MIN/MAX/GROUP BY
@@ -150,8 +278,6 @@ impl QueryExecutor {
         {
             return Ok(None);
         }
-        let col_types = schema.col_types().to_vec();
-
         // Detect simple COUNT(*) with optional WHERE.
         let is_count_star = stmt.columns.len() == 1 && {
             matches!(&stmt.columns[0],
@@ -529,37 +655,6 @@ impl QueryExecutor {
                     .build_select_columns(&stmt.columns, &schema)
                     .unwrap_or_default();
                 return Ok(Some(StreamingQueryResult::SelectReady { columns, rows }));
-            }
-        }
-
-        // ORDER BY + LIMIT: scan only the sort column to find top-K indices,
-        // then decode output columns ONLY for those K rows (not all N).
-        // 🔑 PERF: the old code decoded ALL columns for ALL N rows via
-        // scan_projected_filtered, then sorted and took LIMIT. For LIMIT 10 on
-        // 20K rows, it decoded 20K TEXT ArcStrings that were thrown away.
-        // Now: scan 1 fixed-width column (f64/i64) → top-K heap → decode K rows.
-        // 🔑 Only for non-GROUP-BY queries — GROUP BY + LIMIT applies LIMIT to
-        // the grouped result, not to the pre-group rows.
-        if stmt.order_by.is_some() && stmt.limit.is_some() && stmt.group_by.is_none() {
-            let ob = stmt.order_by.as_ref().unwrap();
-            if let Some(obe) = ob.first() {
-                if let crate::sql::ast::Expr::Column(cn) = &obe.expr {
-                    let order_col = schema.get_column_position(cn).unwrap_or(0);
-                    let limit = stmt.limit.unwrap();
-                    let out_pos: Vec<usize> =
-                        Self::resolve_select_positions(&stmt.columns, &schema)
-                            .unwrap_or_else(|| (0..col_types.len()).collect());
-                    let is_float = matches!(col_types.get(order_col), Some(ColumnType::Float));
-                    let desc = !obe.asc;
-                    // Find top-K row indices by scanning ONLY the sort column.
-                    let top_indices =
-                        store.top_k_row_indices_typed(order_col, limit, desc, is_float);
-                    let rows = store.decode_rows_at(&top_indices, &out_pos);
-                    let columns = self
-                        .build_select_columns(&stmt.columns, &schema)
-                        .unwrap_or_default();
-                    return Ok(Some(StreamingQueryResult::SelectReady { columns, rows }));
-                }
             }
         }
 
@@ -1732,82 +1827,93 @@ impl QueryExecutor {
             // 🚀 Extended GROUP BY fast path: COUNT(*) + SUM/AVG/MIN/MAX on
             // fixed columns, grouped by a text column. Computes all aggregates
             // in a single pass using raw typed slices per agg column.
-            let has_count_star = stmt.columns.iter().any(|c| {
-                matches!(c, SelectColumn::Expr(
-                    crate::sql::ast::Expr::FunctionCall { name, args, .. }, _
-                ) if name.eq_ignore_ascii_case("COUNT")
-                  && (args.is_empty() || (args.len() == 1 && matches!(args[0], crate::sql::ast::Expr::Column(ref cn) if cn == "*"))))
-            });
-            // Collect aggregate functions (besides COUNT) and their columns.
-            // All must be on fixed-width columns for this path.
+            // 这条路径只认两种 SELECT 项 —— 分组列本身（可起别名）与聚合调用
+            // COUNT(*) / COUNT(col) / SUM / AVG / MIN / MAX（col 须是 INT / FLOAT /
+            // TIMESTAMP 列，可起别名），并且 SELECT 里必须有 COUNT(*)。其余项
+            // 一律让给后面的路径: 此前别的列被填上分组键的值（`SELECT g, h,
+            // COUNT(*)` 的 h 是 g 的值，`SELECT g, id, COUNT(*)` 的 id 是文本），
+            // 标量函数与这里不认识的聚合输出 NULL，列名只是函数名（`COUNT`、
+            // `SUM`），别名被丢掉。
             struct GbAgg {
                 func: String,
-                col: Option<usize>,
+                col: usize,
             }
+            fn bare(s: &str) -> &str {
+                s.rsplit('.').next().unwrap_or(s)
+            }
+            let group_bare = bare(group_col_name);
+            let is_count_star = |fname: &str, args: &[Expr]| {
+                fname == "COUNT"
+                    && (args.is_empty()
+                        || (args.len() == 1
+                            && matches!(args[0], crate::sql::ast::Expr::Column(ref cn) if cn == "*")))
+            };
+            let mut has_count_star = false;
             let mut gb_aggs: Vec<GbAgg> = Vec::new();
-            let mut all_fixed = has_count_star;
+            // 每个 SELECT 项对应 gb_aggs 的下标（分组列与 COUNT(*) 是 None）
+            let mut item_agg: Vec<Option<usize>> = Vec::with_capacity(stmt.columns.len());
             for col in &stmt.columns {
-                if let SelectColumn::Expr(
-                    crate::sql::ast::Expr::FunctionCall { name, args, .. },
-                    _,
-                ) = col
-                {
-                    let fname = name.to_uppercase();
-                    // 🔑 COUNT(*) (no column arg) is tracked separately via
-                    // group_counts. But COUNT(col) needs a per-agg nn_count
-                    // tracker to count non-NULL values — treat it like other
-                    // aggs by adding it to gb_aggs.
-                    if fname == "COUNT"
-                        && (args.is_empty()
-                            || (args.len() == 1
-                                && matches!(args[0], crate::sql::ast::Expr::Column(ref cn) if cn == "*")))
-                    {
-                        continue;
+                let agg_idx: Option<Option<usize>> = match col {
+                    SelectColumn::Column(name) | SelectColumn::ColumnWithAlias(name, _) => {
+                        if !bare(name).eq_ignore_ascii_case(group_bare) {
+                            return Ok(None);
+                        }
+                        Some(None)
                     }
-                    let agg_col = args
-                        .iter()
-                        .filter_map(|a| {
-                            if let crate::sql::ast::Expr::Column(cn) = a {
-                                schema.get_column_position(cn)
-                            } else {
-                                None
+                    SelectColumn::Expr(
+                        crate::sql::ast::Expr::FunctionCall {
+                            name,
+                            args,
+                            distinct,
+                            ..
+                        },
+                        _,
+                    ) => {
+                        let fname = name.to_uppercase();
+                        if is_count_star(&fname, args) {
+                            has_count_star = true;
+                            Some(None)
+                        } else if !*distinct
+                            && matches!(fname.as_str(), "COUNT" | "SUM" | "AVG" | "MIN" | "MAX")
+                            && args.len() == 1
+                        {
+                            let c = match &args[0] {
+                                crate::sql::ast::Expr::Column(cn) => {
+                                    schema.get_column_position(bare(cn))
+                                }
+                                _ => None,
+                            };
+                            match c {
+                                Some(c)
+                                    if matches!(
+                                        col_types.get(c),
+                                        Some(
+                                            ColumnType::Integer
+                                                | ColumnType::Float
+                                                | ColumnType::Timestamp
+                                        )
+                                    ) =>
+                                {
+                                    gb_aggs.push(GbAgg {
+                                        func: fname,
+                                        col: c,
+                                    });
+                                    Some(Some(gb_aggs.len() - 1))
+                                }
+                                _ => None,
                             }
-                        })
-                        .next();
-                    // Check the agg column is fixed-width.
-                    if let Some(c) = agg_col {
-                        if !matches!(
-                            col_types.get(c),
-                            Some(ColumnType::Integer | ColumnType::Float | ColumnType::Timestamp)
-                        ) {
-                            all_fixed = false;
-                            break;
+                        } else {
+                            None
                         }
                     }
-                    gb_aggs.push(GbAgg {
-                        func: fname,
-                        col: agg_col,
-                    });
-                } else if !matches!(col, SelectColumn::Column(_)) {
-                    // Non-column, non-function (e.g. expression) — can't handle.
-                    all_fixed = false;
-                    break;
-                }
+                    _ => None,
+                };
+                let Some(agg_idx) = agg_idx else {
+                    return Ok(None);
+                };
+                item_agg.push(agg_idx);
             }
-            // 🔑 Use this fast path for COUNT(*) with optional SUM/AVG/MIN/MAX
-            // on fixed columns. Uses a two-phase approach:
-            // Phase 1: scan text column → assign group index per row (HashMap)
-            // Phase 2: for each agg column, iterate raw typed slice and fold
-            // into per-group accumulators (vectorizable inner loop).
-            if !has_count_star || !all_fixed {
-                return Ok(None);
-            }
-            // 🔑 STDDEV/VARIANCE need sum-of-squared-deviations — this fast path
-            // only tracks sum/min/max. Fall back to compute_aggregate_positional.
-            if gb_aggs
-                .iter()
-                .any(|a| matches!(a.func.as_str(), "STDDEV" | "VARIANCE"))
-            {
+            if !has_count_star {
                 return Ok(None);
             }
             // 🔑 Use TextSegment::for_each_str which iterates raw &str without
@@ -1817,25 +1923,17 @@ impl QueryExecutor {
             // against every existing key (old linear-scan was O(groups) per row).
             let mut group_keys: Vec<Box<str>> = Vec::with_capacity(16);
             let mut group_counts: Vec<i64> = Vec::with_capacity(16);
-            // Per-group, per-agg accumulators.
+            // Per-group, per-agg accumulators（规则同 VecAcc / ValueAgg）。
             let n_aggs = gb_aggs.len();
-            let mut group_sums: Vec<Vec<f64>> =
-                (0..n_aggs).map(|_| Vec::with_capacity(16)).collect();
-            let mut group_mins: Vec<Vec<f64>> =
-                (0..n_aggs).map(|_| Vec::with_capacity(16)).collect();
-            let mut group_maxs: Vec<Vec<f64>> =
-                (0..n_aggs).map(|_| Vec::with_capacity(16)).collect();
-            // 🔑 Per-group, per-agg non-NULL value count — needed for correct
-            // COUNT(col) and AVG(col) (SQL: both ignore NULL values).
-            let mut group_nn_counts: Vec<Vec<i64>> =
+            let mut group_acc: Vec<Vec<GbAcc>> =
                 (0..n_aggs).map(|_| Vec::with_capacity(16)).collect();
             let agg_is_float: Vec<bool> = gb_aggs
                 .iter()
-                .map(|a| {
-                    a.col
-                        .map(|c| matches!(col_types.get(c), Some(ColumnType::Float)))
-                        .unwrap_or(false)
-                })
+                .map(|a| matches!(col_types.get(a.col), Some(ColumnType::Float)))
+                .collect();
+            let agg_kind: Vec<ColumnType> = gb_aggs
+                .iter()
+                .map(|a| col_types.get(a.col).cloned().unwrap_or(ColumnType::Integer))
                 .collect();
             let mut key_index: HashMap<Box<str>, usize> = HashMap::with_capacity(16);
             let mut null_count: i64 = 0;
@@ -1843,10 +1941,7 @@ impl QueryExecutor {
             // column itself is NULL). These rows are skipped by the main loop
             // (which only processes non-NULL text keys), so we track their
             // aggregates separately here.
-            let mut null_sum: Vec<f64> = vec![0.0; n_aggs];
-            let mut null_min: Vec<f64> = vec![f64::INFINITY; n_aggs];
-            let mut null_max: Vec<f64> = vec![f64::NEG_INFINITY; n_aggs];
-            let mut null_nn: Vec<i64> = vec![0; n_aggs];
+            let mut null_acc: Vec<GbAcc> = (0..n_aggs).map(|_| GbAcc::new()).collect();
 
             // 🔑 Dedup IS needed for GROUP BY when there are 2+ segments: a
             // DELETE creates a tombstone in a newer segment that must suppress
@@ -1926,15 +2021,11 @@ impl QueryExecutor {
                             gb_aggs
                                 .iter()
                                 .map(|agg| {
-                                    agg.col.and_then(|c| {
-                                        if c < seg.sst.column_tags.len()
-                                            && seg.sst.column_tags[c].is_fixed()
-                                        {
-                                            seg.read_fixed_cached(c).map(Arc::new)
-                                        } else {
-                                            None
-                                        }
-                                    })
+                                    (agg.col < seg.sst.column_tags.len()
+                                        && seg.sst.column_tags[agg.col].is_fixed())
+                                    .then(|| seg.read_fixed_cached(agg.col))
+                                    .flatten()
+                                    .map(Arc::new)
                                 })
                                 .collect(),
                         );
@@ -1961,10 +2052,7 @@ impl QueryExecutor {
                     struct PartialGb {
                         keys: Vec<Box<str>>,
                         counts: Vec<i64>,
-                        sums: Vec<Vec<f64>>,
-                        mins: Vec<Vec<f64>>,
-                        maxs: Vec<Vec<f64>>,
-                        nn: Vec<Vec<i64>>,
+                        acc: Vec<Vec<GbAcc>>,
                     }
 
                     let partials: Vec<PartialGb> = work
@@ -1975,10 +2063,7 @@ impl QueryExecutor {
                             let mut p = PartialGb {
                                 keys: Vec::with_capacity(16),
                                 counts: Vec::with_capacity(16),
-                                sums: (0..n_aggs).map(|_| Vec::with_capacity(16)).collect(),
-                                mins: (0..n_aggs).map(|_| Vec::with_capacity(16)).collect(),
-                                maxs: (0..n_aggs).map(|_| Vec::with_capacity(16)).collect(),
-                                nn: (0..n_aggs).map(|_| Vec::with_capacity(16)).collect(),
+                                acc: (0..n_aggs).map(|_| Vec::with_capacity(16)).collect(),
                             };
                             // 🚀 G2: byte-keyed FxHash group index — no
                             // per-row UTF-8 validation (from_utf8 was ~10ns/
@@ -2022,10 +2107,7 @@ impl QueryExecutor {
                                         p.keys.push(key);
                                         p.counts.push(0);
                                         for ai in 0..n_aggs {
-                                            p.sums[ai].push(0.0);
-                                            p.mins[ai].push(f64::INFINITY);
-                                            p.maxs[ai].push(f64::NEG_INFINITY);
-                                            p.nn[ai].push(0);
+                                            p.acc[ai].push(GbAcc::new());
                                         }
                                         index.insert(key_bytes.to_vec(), ix);
                                         ix
@@ -2034,46 +2116,30 @@ impl QueryExecutor {
                                 p.counts[idx] += 1;
                                 row_groups.push(idx as u32);
                             }
-                            // Phase 2: typed raw-slice fold for this chunk.
-                            for (ai, agg) in gb_aggs.iter().enumerate() {
-                                let Some(fs) = &seg_fixed[si][ai] else {
-                                    continue;
+                            // Phase 2: typed raw-slice fold for this chunk. NULL 以空值
+                            // 位图为准（原始值里的 i64::MIN / NaN 只是占位，真实的
+                            // i64::MIN / NaN 值照常参与聚合）。
+                            for ai in 0..n_aggs {
+                                let fs = match &seg_fixed[si][ai] {
+                                    Some(fs) => fs,
+                                    None => continue,
                                 };
-                                let need_minmax = agg.func == "MIN" || agg.func == "MAX";
+                                let has_nulls = fs.has_nulls();
                                 if agg_is_float[ai] {
                                     let raw = fs.raw_f64_typed_slice();
                                     for (li, i) in (r0..r1).enumerate() {
-                                        let v = raw[i];
-                                        if v.is_nan() {
+                                        if has_nulls && fs.is_null(i) {
                                             continue;
                                         }
-                                        let gi = row_groups[li] as usize;
-                                        p.sums[ai][gi] += v;
-                                        p.nn[ai][gi] += 1;
-                                        if need_minmax && v < p.mins[ai][gi] {
-                                            p.mins[ai][gi] = v;
-                                        }
-                                        if need_minmax && v > p.maxs[ai][gi] {
-                                            p.maxs[ai][gi] = v;
-                                        }
+                                        p.acc[ai][row_groups[li] as usize].add_float(raw[i]);
                                     }
                                 } else {
                                     let raw = fs.raw_i64_slice();
                                     for (li, i) in (r0..r1).enumerate() {
-                                        let v = raw[i];
-                                        if v == i64::MIN {
+                                        if has_nulls && fs.is_null(i) {
                                             continue;
                                         }
-                                        let gi = row_groups[li] as usize;
-                                        let vf = v as f64;
-                                        p.sums[ai][gi] += vf;
-                                        p.nn[ai][gi] += 1;
-                                        if need_minmax && vf < p.mins[ai][gi] {
-                                            p.mins[ai][gi] = vf;
-                                        }
-                                        if need_minmax && vf > p.maxs[ai][gi] {
-                                            p.maxs[ai][gi] = vf;
-                                        }
+                                        p.acc[ai][row_groups[li] as usize].add_int(raw[i]);
                                     }
                                 }
                             }
@@ -2104,10 +2170,7 @@ impl QueryExecutor {
                                     group_keys.push(key.clone());
                                     group_counts.push(0);
                                     for ai in 0..n_aggs {
-                                        group_sums[ai].push(0.0);
-                                        group_mins[ai].push(f64::INFINITY);
-                                        group_maxs[ai].push(f64::NEG_INFINITY);
-                                        group_nn_counts[ai].push(0);
+                                        group_acc[ai].push(GbAcc::new());
                                     }
                                     global.insert(key.clone(), g);
                                     g
@@ -2115,14 +2178,7 @@ impl QueryExecutor {
                             };
                             group_counts[gi] += p.counts[li];
                             for ai in 0..n_aggs {
-                                group_sums[ai][gi] += p.sums[ai][li];
-                                if p.mins[ai][li] < group_mins[ai][gi] {
-                                    group_mins[ai][gi] = p.mins[ai][li];
-                                }
-                                if p.maxs[ai][li] > group_maxs[ai][gi] {
-                                    group_maxs[ai][gi] = p.maxs[ai][li];
-                                }
-                                group_nn_counts[ai][gi] += p.nn[ai][li];
+                                group_acc[ai][gi].merge(&p.acc[ai][li]);
                             }
                         }
                     }
@@ -2199,10 +2255,7 @@ impl QueryExecutor {
                                     group_keys.push(boxed.clone());
                                     group_counts.push(0);
                                     for ai in 0..n_aggs {
-                                        group_sums[ai].push(0.0);
-                                        group_mins[ai].push(f64::INFINITY);
-                                        group_maxs[ai].push(f64::NEG_INFINITY);
-                                        group_nn_counts[ai].push(0);
+                                        group_acc[ai].push(GbAcc::new());
                                     }
                                     key_index.insert(boxed, idx);
                                     idx
@@ -2224,10 +2277,7 @@ impl QueryExecutor {
                                         );
                                         group_counts.push(0);
                                         for ai in 0..n_aggs {
-                                            group_sums[ai].push(0.0);
-                                            group_mins[ai].push(f64::INFINITY);
-                                            group_maxs[ai].push(f64::NEG_INFINITY);
-                                            group_nn_counts[ai].push(0);
+                                            group_acc[ai].push(GbAcc::new());
                                         }
                                         if group_keys.len() >= LINEAR_THRESHOLD {
                                             use_hash = true;
@@ -2242,11 +2292,11 @@ impl QueryExecutor {
                             group_counts[idx] += 1;
                             row_groups.push(idx as u32);
                         }
-                        // Phase 2: vectorized agg fold per column.
+                        // Phase 2: vectorized agg fold per column. NULL 以空值位图为准
+                        // （原始值里的 i64::MIN / NaN 只是占位，真实的 i64::MIN / NaN 值
+                        // 照常参与聚合 —— 此前按原始值判断，把它们当成 NULL 丢掉）。
                         for (ai, agg) in gb_aggs.iter().enumerate() {
-                            let Some(c) = agg.col else {
-                                continue;
-                            };
+                            let c = agg.col;
                             if c >= seg.sst.column_tags.len() || !seg.sst.column_tags[c].is_fixed()
                             {
                                 continue;
@@ -2254,72 +2304,22 @@ impl QueryExecutor {
                             let Some(fs) = seg.read_fixed_cached(c) else {
                                 continue;
                             };
-                            // 🔑 Always track min (cheap) even for SUM/AVG, because the
-                            // output stage uses group_mins == INFINITY as the "all values
-                            // were NULL" sentinel for SUM. Previously need_minmax=false
-                            // skipped this, making every SUM wrongly return NULL.
-                            let need_minmax = agg.func == "MIN" || agg.func == "MAX";
+                            let has_nulls = fs.has_nulls();
                             if agg_is_float[ai] {
                                 let raw = fs.raw_f64_typed_slice();
-                                if need_minmax {
-                                    for (i, &v) in raw.iter().enumerate().take(n) {
-                                        if v.is_nan() {
-                                            continue;
-                                        } // NULL sentinel
-                                        let gi = row_groups[i] as usize;
-                                        group_sums[ai][gi] += v;
-                                        group_nn_counts[ai][gi] += 1;
-                                        if v < group_mins[ai][gi] {
-                                            group_mins[ai][gi] = v;
-                                        }
-                                        if v > group_maxs[ai][gi] {
-                                            group_maxs[ai][gi] = v;
-                                        }
+                                for (i, &v) in raw.iter().enumerate().take(n) {
+                                    if has_nulls && fs.is_null(i) {
+                                        continue;
                                     }
-                                } else {
-                                    for (i, &v) in raw.iter().enumerate().take(n) {
-                                        if v.is_nan() {
-                                            continue;
-                                        } // NULL sentinel
-                                        let gi = row_groups[i] as usize;
-                                        group_sums[ai][gi] += v;
-                                        group_nn_counts[ai][gi] += 1;
-                                        if v < group_mins[ai][gi] {
-                                            group_mins[ai][gi] = v;
-                                        }
-                                    }
+                                    group_acc[ai][row_groups[i] as usize].add_float(v);
                                 }
                             } else {
                                 let raw = fs.raw_i64_slice();
-                                if need_minmax {
-                                    for (i, &v) in raw.iter().enumerate().take(n) {
-                                        if v == i64::MIN {
-                                            continue;
-                                        } // NULL sentinel
-                                        let gi = row_groups[i] as usize;
-                                        let vf = v as f64;
-                                        group_sums[ai][gi] += vf;
-                                        group_nn_counts[ai][gi] += 1;
-                                        if vf < group_mins[ai][gi] {
-                                            group_mins[ai][gi] = vf;
-                                        }
-                                        if vf > group_maxs[ai][gi] {
-                                            group_maxs[ai][gi] = vf;
-                                        }
+                                for (i, &v) in raw.iter().enumerate().take(n) {
+                                    if has_nulls && fs.is_null(i) {
+                                        continue;
                                     }
-                                } else {
-                                    for (i, &v) in raw.iter().enumerate().take(n) {
-                                        if v == i64::MIN {
-                                            continue;
-                                        } // NULL sentinel
-                                        let gi = row_groups[i] as usize;
-                                        let vf = v as f64;
-                                        group_sums[ai][gi] += vf;
-                                        group_nn_counts[ai][gi] += 1;
-                                        if vf < group_mins[ai][gi] {
-                                            group_mins[ai][gi] = vf;
-                                        }
-                                    }
+                                    group_acc[ai][row_groups[i] as usize].add_int(v);
                                 }
                             }
                         }
@@ -2329,15 +2329,10 @@ impl QueryExecutor {
                             gb_aggs
                                 .iter()
                                 .map(|a| {
-                                    a.col.and_then(|c| {
-                                        if c < seg.sst.column_tags.len()
-                                            && seg.sst.column_tags[c].is_fixed()
-                                        {
-                                            seg.read_fixed_cached(c)
-                                        } else {
-                                            None
-                                        }
-                                    })
+                                    (a.col < seg.sst.column_tags.len()
+                                        && seg.sst.column_tags[a.col].is_fixed())
+                                    .then(|| seg.read_fixed_cached(a.col))
+                                    .flatten()
                                 })
                                 .collect();
                         for i in 0..n {
@@ -2360,25 +2355,10 @@ impl QueryExecutor {
                                     if let Some(ref fs) = agg_segs[ai] {
                                         if agg_is_float[ai] {
                                             if let Some(v) = fs.get_f64(i) {
-                                                null_sum[ai] += v;
-                                                null_nn[ai] += 1;
-                                                if v < null_min[ai] {
-                                                    null_min[ai] = v;
-                                                }
-                                                if v > null_max[ai] {
-                                                    null_max[ai] = v;
-                                                }
+                                                null_acc[ai].add_float(v);
                                             }
                                         } else if let Some(v) = fs.get_i64(i) {
-                                            let vf = v as f64;
-                                            null_sum[ai] += vf;
-                                            null_nn[ai] += 1;
-                                            if vf < null_min[ai] {
-                                                null_min[ai] = vf;
-                                            }
-                                            if vf > null_max[ai] {
-                                                null_max[ai] = vf;
-                                            }
+                                            null_acc[ai].add_int(v);
                                         }
                                     }
                                 }
@@ -2393,10 +2373,7 @@ impl QueryExecutor {
                                 group_keys.push(boxed.clone());
                                 group_counts.push(0);
                                 for ai in 0..n_aggs {
-                                    group_sums[ai].push(0.0);
-                                    group_mins[ai].push(f64::INFINITY);
-                                    group_maxs[ai].push(f64::NEG_INFINITY);
-                                    group_nn_counts[ai].push(0);
+                                    group_acc[ai].push(GbAcc::new());
                                 }
                                 key_index.insert(boxed, idx);
                                 idx
@@ -2406,25 +2383,10 @@ impl QueryExecutor {
                                 if let Some(ref fs) = agg_segs[ai] {
                                     if agg_is_float[ai] {
                                         if let Some(v) = fs.get_f64(i) {
-                                            group_sums[ai][idx] += v;
-                                            group_nn_counts[ai][idx] += 1;
-                                            if v < group_mins[ai][idx] {
-                                                group_mins[ai][idx] = v;
-                                            }
-                                            if v > group_maxs[ai][idx] {
-                                                group_maxs[ai][idx] = v;
-                                            }
+                                            group_acc[ai][idx].add_float(v);
                                         }
                                     } else if let Some(v) = fs.get_i64(i) {
-                                        let vf = v as f64;
-                                        group_sums[ai][idx] += vf;
-                                        group_nn_counts[ai][idx] += 1;
-                                        if vf < group_mins[ai][idx] {
-                                            group_mins[ai][idx] = vf;
-                                        }
-                                        if vf > group_maxs[ai][idx] {
-                                            group_maxs[ai][idx] = vf;
-                                        }
+                                        group_acc[ai][idx].add_int(v);
                                     }
                                 }
                             }
@@ -2437,13 +2399,8 @@ impl QueryExecutor {
             let columns: Vec<String> = stmt
                 .columns
                 .iter()
-                .map(|c| match c {
-                    SelectColumn::Column(name) => name.clone(),
-                    SelectColumn::Expr(crate::sql::ast::Expr::FunctionCall { name, .. }, _) => {
-                        name.as_str().to_string()
-                    }
-                    _ => "expr".to_string(),
-                })
+                .enumerate()
+                .map(|(idx, c)| Self::default_select_column_name(c, idx))
                 .collect();
             let mut rows: Vec<Vec<Value>> = Vec::with_capacity(group_keys.len() + 1);
             for (gi, k) in group_keys.iter().enumerate() {
@@ -2454,225 +2411,37 @@ impl QueryExecutor {
                 // which produced NULL/wrong slots when the GROUP BY column was
                 // not the first SELECT item (e.g. `SELECT COUNT(*), g ...`).
                 let mut row: Vec<Value> = Vec::with_capacity(stmt.columns.len());
-                for col in stmt.columns.iter() {
-                    match col {
-                        // The GROUP BY column itself (must match the grouped column).
-                        SelectColumn::Column(_) => row.push(key_val.clone()),
-                        SelectColumn::Expr(
-                            crate::sql::ast::Expr::FunctionCall { name, args, .. },
-                            _,
-                        ) => {
-                            let fname = name.to_uppercase();
-                            // Find this agg in gb_aggs.
-                            let agg_col = args
-                                .iter()
-                                .filter_map(|a| {
-                                    if let crate::sql::ast::Expr::Column(cn) = a {
-                                        schema.get_column_position(cn)
-                                    } else {
-                                        None
-                                    }
-                                })
-                                .next();
-                            let ai = gb_aggs
-                                .iter()
-                                .position(|a| a.func == fname && a.col == agg_col);
-                            match fname.as_str() {
-                                "COUNT" => {
-                                    if agg_col.is_some() {
-                                        // 🔑 COUNT(col): count non-NULL values of col.
-                                        // If an explicit agg (SUM/MIN/MAX/AVG) on the
-                                        // same col exists, use its nn_count. Otherwise
-                                        // COUNT(col) is the only agg on this col — but
-                                        // gb_aggs skips COUNT, so there's no tracker.
-                                        // Fall back to scanning for a matching nn_count.
-                                        let any_agg = gb_aggs
-                                            .iter()
-                                            .enumerate()
-                                            .find(|(_, a)| a.col == agg_col);
-                                        if let Some((ai2, _)) = any_agg {
-                                            row.push(Value::Integer(group_nn_counts[ai2][gi]));
-                                        } else {
-                                            // No other agg on this col tracked nn_count.
-                                            // COUNT(col) without a co-located agg is rare
-                                            // in this fast path (which requires COUNT(*)).
-                                            // Approximate with total row count minus the
-                                            // NULL sentinel check via min tracker absence.
-                                            row.push(Value::Integer(cnt));
-                                        }
-                                    } else {
-                                        // COUNT(*) — total rows in group.
-                                        row.push(Value::Integer(cnt));
-                                    }
-                                }
-                                "SUM" => {
-                                    if let Some(ai) = ai {
-                                        // 🔑 If no non-NULL value was accumulated
-                                        // (min still at INFINITY = initial), SUM is NULL.
-                                        if group_mins[ai][gi] == f64::INFINITY {
-                                            row.push(Value::Null);
-                                        } else if agg_is_float[ai] {
-                                            row.push(Value::Float(group_sums[ai][gi]));
-                                        } else {
-                                            row.push(Value::Integer(group_sums[ai][gi] as i64));
-                                        }
-                                    } else {
-                                        row.push(Value::Null);
-                                    }
-                                }
-                                "AVG" => {
-                                    if let Some(ai) = ai {
-                                        // 🔑 AVG = SUM(non-NULL) / COUNT(non-NULL).
-                                        // SQL standard: AVG ignores NULL values.
-                                        let nn = group_nn_counts[ai][gi];
-                                        if nn > 0 {
-                                            row.push(Value::Float(group_sums[ai][gi] / nn as f64));
-                                        } else {
-                                            row.push(Value::Null);
-                                        }
-                                    } else {
-                                        row.push(Value::Null);
-                                    }
-                                }
-                                "MIN" => {
-                                    if let Some(ai) = ai {
-                                        // 🔑 No non-NULL value → NULL (don't leak the
-                                        // INFINITY initial sentinel as i64::MAX).
-                                        if group_mins[ai][gi] == f64::INFINITY {
-                                            row.push(Value::Null);
-                                        } else if agg_is_float[ai] {
-                                            row.push(Value::Float(group_mins[ai][gi]));
-                                        } else {
-                                            row.push(Value::Integer(group_mins[ai][gi] as i64));
-                                        }
-                                    } else {
-                                        row.push(Value::Null);
-                                    }
-                                }
-                                "MAX" => {
-                                    if let Some(ai) = ai {
-                                        // 🔑 No non-NULL value → NULL (don't leak the
-                                        // NEG_INFINITY initial sentinel as i64::MIN).
-                                        if group_mins[ai][gi] == f64::INFINITY {
-                                            row.push(Value::Null);
-                                        } else if agg_is_float[ai] {
-                                            row.push(Value::Float(group_maxs[ai][gi]));
-                                        } else {
-                                            row.push(Value::Integer(group_maxs[ai][gi] as i64));
-                                        }
-                                    } else {
-                                        row.push(Value::Null);
-                                    }
-                                }
-                                _ => row.push(Value::Null),
-                            }
+                for (col, agg_idx) in stmt.columns.iter().zip(&item_agg) {
+                    row.push(match (col, agg_idx) {
+                        // 分组列本身（可起别名; 其余列在入口处已经让给别的路径）
+                        (SelectColumn::Column(_) | SelectColumn::ColumnWithAlias(_, _), _) => {
+                            key_val.clone()
                         }
-                        _ => row.push(Value::Null),
-                    }
+                        (_, Some(ai)) => {
+                            group_acc[*ai][gi].value(&gb_aggs[*ai].func, agg_kind[*ai].clone())
+                        }
+                        // COUNT(*)
+                        (_, None) => Value::Integer(cnt),
+                    });
                 }
                 rows.push(row);
             }
             if null_count > 0 {
                 // 🔑 NULL group row: respect SELECT column order. The GROUP BY
-                // column is NULL; aggregates use the null_sum/min/max/nn
-                // accumulators populated when the main loop encountered NULL keys.
+                // column is NULL; aggregates use the null_acc accumulators
+                // populated when the main loop encountered NULL keys.
                 let mut null_row: Vec<Value> = Vec::with_capacity(stmt.columns.len());
-                for col in stmt.columns.iter() {
-                    match col {
-                        SelectColumn::Column(_) => null_row.push(Value::Null),
-                        SelectColumn::Expr(
-                            crate::sql::ast::Expr::FunctionCall { name, args, .. },
-                            _,
-                        ) => {
-                            let fname = name.to_uppercase();
-                            // Find the agg column + index for this function.
-                            let agg_col = args
-                                .iter()
-                                .filter_map(|a| {
-                                    if let crate::sql::ast::Expr::Column(cn) = a {
-                                        schema.get_column_position(cn)
-                                    } else {
-                                        None
-                                    }
-                                })
-                                .next();
-                            let is_count_star = fname == "COUNT"
-                                && (args.is_empty()
-                                    || (args.len() == 1
-                                        && matches!(args[0], crate::sql::ast::Expr::Column(ref cn) if cn == "*")));
-                            if is_count_star {
-                                null_row.push(Value::Integer(null_count));
-                            } else {
-                                let ai = gb_aggs
-                                    .iter()
-                                    .position(|a| a.func == fname && a.col == agg_col);
-                                match fname.as_str() {
-                                    "COUNT" => {
-                                        // COUNT(col) over NULL-key group → non-NULL count.
-                                        if let Some(ai) = ai {
-                                            null_row.push(Value::Integer(null_nn[ai]));
-                                        } else {
-                                            null_row.push(Value::Integer(null_count));
-                                        }
-                                    }
-                                    "SUM" => {
-                                        if let Some(ai) = ai {
-                                            if null_min[ai] == f64::INFINITY {
-                                                null_row.push(Value::Null);
-                                            } else if agg_is_float[ai] {
-                                                null_row.push(Value::Float(null_sum[ai]));
-                                            } else {
-                                                null_row.push(Value::Integer(null_sum[ai] as i64));
-                                            }
-                                        } else {
-                                            null_row.push(Value::Null);
-                                        }
-                                    }
-                                    "AVG" => {
-                                        if let Some(ai) = ai {
-                                            if null_nn[ai] > 0 {
-                                                null_row.push(Value::Float(
-                                                    null_sum[ai] / null_nn[ai] as f64,
-                                                ));
-                                            } else {
-                                                null_row.push(Value::Null);
-                                            }
-                                        } else {
-                                            null_row.push(Value::Null);
-                                        }
-                                    }
-                                    "MIN" => {
-                                        if let Some(ai) = ai {
-                                            if null_min[ai] == f64::INFINITY {
-                                                null_row.push(Value::Null);
-                                            } else if agg_is_float[ai] {
-                                                null_row.push(Value::Float(null_min[ai]));
-                                            } else {
-                                                null_row.push(Value::Integer(null_min[ai] as i64));
-                                            }
-                                        } else {
-                                            null_row.push(Value::Null);
-                                        }
-                                    }
-                                    "MAX" => {
-                                        if let Some(ai) = ai {
-                                            if null_min[ai] == f64::INFINITY {
-                                                null_row.push(Value::Null);
-                                            } else if agg_is_float[ai] {
-                                                null_row.push(Value::Float(null_max[ai]));
-                                            } else {
-                                                null_row.push(Value::Integer(null_max[ai] as i64));
-                                            }
-                                        } else {
-                                            null_row.push(Value::Null);
-                                        }
-                                    }
-                                    _ => null_row.push(Value::Null),
-                                }
-                            }
+                for (col, agg_idx) in stmt.columns.iter().zip(&item_agg) {
+                    null_row.push(match (col, agg_idx) {
+                        (SelectColumn::Column(_) | SelectColumn::ColumnWithAlias(_, _), _) => {
+                            Value::Null
                         }
-                        _ => null_row.push(Value::Null),
-                    }
+                        (_, Some(ai)) => {
+                            null_acc[*ai].value(&gb_aggs[*ai].func, agg_kind[*ai].clone())
+                        }
+                        // COUNT(*)
+                        (_, None) => Value::Integer(null_count),
+                    });
                 }
                 rows.push(null_row);
             }

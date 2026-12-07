@@ -2,10 +2,11 @@
 use super::ast::*;
 
 mod agg;
+mod compound;
 mod join;
 mod scan;
 use super::evaluator::ExprEvaluator;
-use super::row_converter::{row_to_sql_row, rows_to_sql_rows};
+use super::row_converter::{row_to_sql_row, row_values_to_sql_row, rows_to_sql_rows};
 use crate::database::MoteDB;
 use crate::error::{MoteDBError, Result};
 use crate::storage::row_format;
@@ -101,6 +102,54 @@ pub(crate) fn nan_aware_cmp(a: f64, b: f64) -> Ordering {
     }
 }
 
+/// 把表达式里对 SELECT 别名的引用（`s * 2` 里的 `s`）换成别名所指的表达式。
+/// 只改写复合节点; 子查询、窗口函数等整块原样保留。
+fn substitute_select_aliases(expr: &Expr, resolve: &dyn Fn(&str) -> Option<Expr>) -> Expr {
+    compound::rewrite_expr(expr, &|e| match e {
+        Expr::Column(name) => resolve(name),
+        _ => None,
+    })
+    .unwrap_or_else(|| expr.clone())
+}
+
+/// SQL text of a literal as it appears in a generated column name
+/// (`SUM(v) + 1`, `COALESCE(SUM(v), 0)`). Types without a short SQL spelling
+/// keep their Debug form.
+fn literal_column_name(v: &Value) -> String {
+    match v {
+        Value::Integer(i) => i.to_string(),
+        Value::Float(f) => f.to_string(),
+        Value::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
+        Value::Null => "NULL".to_string(),
+        Value::Text(t) => format!("'{}'", t.as_str().replace('\'', "''")),
+        other => format!("{other:?}"),
+    }
+}
+
+/// SQL spelling of a binary operator, for generated column names.
+fn binary_operator_sql(op: &crate::sql::ast::BinaryOperator) -> &'static str {
+    use crate::sql::ast::BinaryOperator as B;
+    match op {
+        B::Eq => "=",
+        B::Ne => "<>",
+        B::Lt => "<",
+        B::Gt => ">",
+        B::Le => "<=",
+        B::Ge => ">=",
+        B::And => "AND",
+        B::Or => "OR",
+        B::Add => "+",
+        B::Sub => "-",
+        B::Mul => "*",
+        B::Div => "/",
+        B::Mod => "%",
+        B::Concat => "||",
+        B::L2Distance => "<->",
+        B::CosineDistance => "<=>",
+        B::DotProduct => "<#>",
+    }
+}
+
 /// Total order for ORDER BY keys: NULLs first (matches every existing sort
 /// site), NaN after all real values (Postgres ASC semantics). Plain
 /// `partial_cmp().unwrap_or(Equal)` treats a NaN key as "equal to everything",
@@ -109,6 +158,18 @@ pub(crate) fn nan_aware_cmp(a: f64, b: f64) -> Ordering {
 /// ONLY for sort keys; WHERE/filter comparisons keep three-valued logic
 /// (any comparison against NaN is false) and must not use this.
 #[inline]
+/// 去掉结果末尾的 `n` 个隐藏列（提升出来的分组键）。
+fn strip_hidden_columns(columns: &mut Vec<String>, rows: &mut [Vec<Value>], n: usize) {
+    if n == 0 {
+        return;
+    }
+    let keep = columns.len().saturating_sub(n);
+    columns.truncate(keep);
+    for row in rows.iter_mut() {
+        row.truncate(row.len().min(keep));
+    }
+}
+
 fn order_by_cmp(a: &Value, b: &Value) -> Ordering {
     match (a, b) {
         (Value::Null, Value::Null) => Ordering::Equal,
@@ -126,6 +187,42 @@ fn order_by_cmp(a: &Value, b: &Value) -> Ordering {
                 a.partial_cmp(b).unwrap_or(Ordering::Equal)
             }
         }
+    }
+}
+
+/// ORDER BY 单个键的比较：NULL 的位置与值的方向相互独立。`nulls_first` 缺省
+/// 随方向（升序 NULL 在前、降序在后）；`order_by_cmp` 本身固定 NULL 在前，
+/// 只适合没有显式 NULLS 子句的升序键。
+pub(crate) fn order_key_cmp(
+    va: &Value,
+    vb: &Value,
+    asc: bool,
+    nulls_first: Option<bool>,
+) -> Ordering {
+    let nulls_first_effective = nulls_first.unwrap_or(asc);
+    let rank = |v: &Value| -> i8 {
+        if matches!(v, Value::Null) {
+            if nulls_first_effective {
+                0
+            } else {
+                2
+            }
+        } else {
+            1
+        }
+    };
+    let (ra, rb) = (rank(va), rank(vb));
+    if ra != rb {
+        return ra.cmp(&rb);
+    }
+    if ra != 1 {
+        return Ordering::Equal; // 两个 NULL → 交给下一个键
+    }
+    let cmp = order_by_cmp(va, vb);
+    if asc {
+        cmp
+    } else {
+        cmp.reverse()
     }
 }
 
@@ -1074,6 +1171,19 @@ impl StreamingQueryResult {
         columns: &[String],
         order_clauses: &[OrderByExpr],
     ) -> Result<()> {
+        Self::apply_order_by_with_select(rows, columns, order_clauses, None)
+    }
+
+    /// `apply_order_by` + SELECT 列表：JOIN 的输出列名不带表前缀（`SELECT a.id,
+    /// b.id` → 两列都叫 `id`），`ORDER BY a.id` 按输出列名解析不到，落到按名字
+    /// 求值时会撞上后插入的 `b.id` —— 按第二张表的列排了序。先照 SELECT 列表
+    /// 的书写形式定位输出列。
+    fn apply_order_by_with_select(
+        rows: &mut [Vec<Value>],
+        columns: &[String],
+        order_clauses: &[OrderByExpr],
+        select_items: Option<&[crate::sql::ast::SelectColumn]>,
+    ) -> Result<()> {
         use std::cmp::Ordering;
 
         // Resolve each clause: projected column index when possible, else
@@ -1086,7 +1196,9 @@ impl StreamingQueryResult {
         let mut specs: Vec<(OrderByKey, bool, Option<bool>)> =
             Vec::with_capacity(order_clauses.len());
         for clause in order_clauses {
-            let key = match order_by_projected_index(&clause.expr, columns) {
+            let key = match order_by_projected_index(&clause.expr, columns).or_else(|| {
+                select_items.and_then(|items| order_by_select_item_index(&clause.expr, items))
+            }) {
                 Some(idx) => OrderByKey::Col(idx),
                 None => {
                     // Build a SqlRow per row (columns → values) and evaluate.
@@ -1131,34 +1243,9 @@ impl StreamingQueryResult {
                     _ => continue,
                 };
 
-                // 🔑 NULL placement and value ordering are INDEPENDENT:
-                // NULLS FIRST/LAST (explicit, or the dialect default
-                // NULLs-first-ASC / NULLs-last-DESC) fixes where NULLs sit;
-                // ASC/DESC orders only the non-NULL values.
-                let nulls_first_effective = nulls_first.unwrap_or(*asc);
-                let rank = |v: &Value| -> i8 {
-                    if matches!(v, Value::Null) {
-                        if nulls_first_effective {
-                            0
-                        } else {
-                            2
-                        }
-                    } else {
-                        1
-                    }
-                };
-                let (ra, rb) = (rank(va), rank(vb));
-                if ra != rb {
-                    return ra.cmp(&rb);
-                }
-                if matches!(va, Value::Null) {
-                    continue; // both NULL → next key
-                }
-                // order_by_cmp: NULLs first, NaN after reals (Postgres ASC),
-                // everything else via Value::partial_cmp.
-                let value_cmp = order_by_cmp(va, vb);
-                let final_cmp = if *asc { value_cmp } else { value_cmp.reverse() };
-
+                // NULL 的位置（NULLS FIRST/LAST，缺省升序在前、降序在后）与值的
+                // 方向相互独立。
+                let final_cmp = order_key_cmp(va, vb, *asc, *nulls_first);
                 if final_cmp != Ordering::Equal {
                     return final_cmp;
                 }
@@ -1278,10 +1365,16 @@ enum OrderByKey {
 fn order_by_projected_index(expr: &Expr, columns: &[String]) -> Option<usize> {
     match expr {
         Expr::Column(name) => {
-            let bare = name.rsplit('.').next().unwrap_or(name);
+            // 带表名限定的名字（`ORDER BY t.g`）指表列：只认照书写带的限定输出名
+            // （`SELECT t.g`），不按去限定后的裸名去匹配别名（`SELECT v AS g …
+            // ORDER BY t.g` 排的是表列 g，不是别名）。解析不到交给调用方 ——
+            // 能拿到整行的路径在投影前按表列排序。
+            if name.contains('.') {
+                return columns.iter().position(|c| c == name);
+            }
             columns
                 .iter()
-                .position(|c| c == name || c.rsplit('.').next().unwrap_or(c) == bare)
+                .position(|c| c == name || c.rsplit('.').next().unwrap_or(c) == name)
         }
         Expr::Literal(Value::Integer(n)) => {
             let idx = (*n as usize).wrapping_sub(1);
@@ -1293,6 +1386,26 @@ fn order_by_projected_index(expr: &Expr, columns: &[String]) -> Option<usize> {
         }
         _ => None,
     }
+}
+
+/// `ORDER BY t.col` 这类限定名按 SELECT 列表的书写形式定位输出列（`SELECT
+/// t.col` / `SELECT t.col AS x`）。只管限定名：裸名的输出列匹配
+/// `order_by_projected_index` 已经做了。
+fn order_by_select_item_index(
+    expr: &Expr,
+    items: &[crate::sql::ast::SelectColumn],
+) -> Option<usize> {
+    use crate::sql::ast::SelectColumn;
+    let Expr::Column(name) = expr else {
+        return None;
+    };
+    if !name.contains('.') {
+        return None;
+    }
+    items.iter().position(|item| match item {
+        SelectColumn::Column(n) | SelectColumn::ColumnWithAlias(n, _) => n == name,
+        _ => false,
+    })
 }
 
 /// Metadata for a single aggregate function extracted from a SELECT column.
@@ -1857,6 +1970,11 @@ thread_local! {
     static TEXT_MATCH_MEMO: std::cell::RefCell<
         std::collections::HashMap<String, Arc<std::collections::HashSet<u64>>>,
     > = std::cell::RefCell::new(std::collections::HashMap::new());
+    /// KNN_SEARCH 的近邻行号集合，每条语句只算一次（同 SPATIAL_KNN_MEMO）。
+    /// 此前那个求值分支对**每一行**查一次索引。
+    static VECTOR_KNN_MEMO: std::cell::RefCell<
+        std::collections::HashMap<String, Arc<std::collections::HashSet<u64>>>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
     /// 🔓 v2 CTE materialization: name → (columns, rows). Every CTE — plain
     /// or recursive — is evaluated ONCE when the WITH clause is applied and
     /// registered here; FROM references to the name resolve from this map
@@ -1869,6 +1987,15 @@ thread_local! {
     /// Re-entrancy guard: recursive-CTE evaluation itself calls
     /// execute_streaming_ref, which must NOT clear MATERIALIZED_CTES.
     static CTE_EVAL_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// 事务叠加行集注册进 MATERIALIZED_CTES 时用的名字序号（同一条语句里不同
+    /// 表、嵌套的子查询各自注册一份）。
+    static TXN_OVERLAY_SEQ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+thread_local! {
+    /// `eval_expr_simple` 的数学函数回退用的完整求值器。每线程一个，省掉逐行
+    /// `ExprEvaluator::new()` 的分配; rayon 工作线程各有一份。
+    static MATH_FALLBACK_EVALUATOR: std::cell::RefCell<ExprEvaluator> =
+        std::cell::RefCell::new(ExprEvaluator::new());
 }
 
 /// A materialized CTE: output column names + rows (shared, cheap clones).
@@ -1876,6 +2003,15 @@ thread_local! {
 struct MaterializedCte {
     columns: Vec<String>,
     rows: Arc<Vec<Row>>,
+    /// 列类型（与 `columns` 对齐）。普通 CTE 为 None —— 从首行的值推断；
+    /// 事务叠加行集带真实表的类型（否则首行是 NULL 的 TIMESTAMP 列会被当成
+    /// TEXT，分组键就从时间戳变成别的）。
+    column_types: Option<Vec<ColumnType>>,
+    /// 每一行的真实行号与来源表（事务叠加行集用）。普通 CTE 为 None —— 行号
+    /// 就是下标、`__table__` 是 CTE 名。带上真实值，`SELECT __row_id__` /
+    /// `__table__` 在叠加行集上与非事务的结果一致。
+    row_ids: Option<Arc<Vec<u64>>>,
+    source_table: Option<String>,
 }
 
 /// How a CTE is presented to referencing statements during the WITH-apply
@@ -2334,6 +2470,474 @@ impl QueryExecutor {
 
     /// Returns the (row_id, row) pairs buffered in the active transaction's
     /// write_set that belong to `table`. Empty when not in a transaction.
+    /// 当前事务对 `table` 有没有尚未提交的写入（写集、缓冲的 UPDATE、缓冲的
+    /// DELETE 任一非空）。直接读存储 / 索引的快路径在这些情况下看不到未提交
+    /// 的行，必须让位给会叠加事务写入的路径。
+    pub(crate) fn txn_has_uncommitted_writes(&self, table: &str) -> bool {
+        self.current_txn_id().is_some()
+            && (!self.txn_write_set_rows(table).is_empty()
+                || !self.txn_pending_rows(table).is_empty()
+                || !self.txn_pending_delete_ids(table).is_empty())
+    }
+
+    fn stmt_has_window(stmt: &SelectStmt) -> bool {
+        let has_window = |e: &Expr| Self::expr_contains_window(e);
+        stmt.columns.iter().any(|c| match c {
+            SelectColumn::Expr(e, _) => has_window(e),
+            _ => false,
+        }) || stmt
+            .order_by
+            .iter()
+            .flatten()
+            .any(|ob| has_window(&ob.expr))
+    }
+
+    /// SELECT / ORDER BY 里有聚合函数（不是窗口函数）。
+    fn stmt_has_plain_aggregate(stmt: &SelectStmt) -> bool {
+        let is_aggregate = |e: &Expr| Self::is_aggregate_expr(e) && !Self::expr_contains_window(e);
+        stmt.columns.iter().any(|c| match c {
+            SelectColumn::Expr(e, _) => is_aggregate(e),
+            _ => false,
+        }) || stmt
+            .order_by
+            .iter()
+            .flatten()
+            .any(|ob| is_aggregate(&ob.expr))
+    }
+
+    /// 这条语句要不要改在"事务叠加行集"上执行。
+    ///
+    /// * 两层入口都换的：GROUP BY / HAVING / LATEST BY、窗口函数、DISTINCT、
+    ///   JOIN（JOIN 的每一侧各自判断有没有未提交写入）。各条分组 / 去重 /
+    ///   窗口快路径都直接读存储。
+    /// * 通用路径（`execute_select_internal`，也是子查询 / 派生表的入口）另外换
+    ///   不分组的聚合：`txn_aggregate_overlaid` 只认一部分形状，其余的落到直接
+    ///   读存储的路径上就看不到本事务的 INSERT / UPDATE / DELETE。顶层流式入口
+    ///   （`grouped_only`）先让 `txn_aggregate_overlaid` 按位置算，它不认的形状
+    ///   再由入口里换过来。
+    ///
+    /// WHERE 里用了空间索引谓词（ST_KNN_3D / ST_WITHIN_3D / ST_RADIUS_3D）的语句
+    /// 也换: 叠加行集上没有空间索引，但半径 / 包围盒按行值判定，近邻集合在叠加
+    /// 行集上精确算（`txn_overlaid_spatial_knn_row_ids`）—— 此前这类语句留在直接
+    /// 读存储的路径上，事务里新插入的点、改过位置的点不参与，删掉的行还在。谓词
+    /// 只出现在 SELECT / ORDER BY / HAVING 里（WHERE 里没有）的语句不换，照旧。
+    fn needs_txn_overlay_route(stmt: &SelectStmt, grouped_only: bool) -> bool {
+        // 带 MATCH / KNN_SEARCH / 空间谓词的 JOIN 不走叠加（列名限定只按单表处理）。
+        if matches!(stmt.from, Some(TableRef::Join { .. }))
+            && stmt
+                .where_clause
+                .as_ref()
+                .is_some_and(Self::expr_has_index_predicate_of_full)
+        {
+            return false;
+        }
+        // LATEST BY 走通用路径的 apply_latest_by，在叠加行集上同样成立（时间戳为
+        // NULL 的行不会成为最新行，见那里的说明）。
+        stmt.latest_by.is_some()
+            || stmt.group_by.is_some()
+            || stmt.having.is_some()
+            || Self::stmt_has_window(stmt)
+            || stmt.distinct
+            || matches!(stmt.from, Some(TableRef::Join { .. }))
+            // WHERE 里有 MATCH / KNN_SEARCH / 空间谓词: 都是"行号集合的成员判定"，
+            // 只能在物化路径上求值 —— 事务里对叠加行集逐行分词匹配 / 精确算近邻。
+            || stmt
+                .where_clause
+                .iter()
+                .any(Self::expr_has_index_predicate_of_full)
+            // 通用路径（子查询 / 派生表的入口）另外换不分组的聚合。
+            || (!grouped_only && Self::stmt_has_plain_aggregate(stmt))
+    }
+
+    /// 表达式里有没有"行号集合的成员判定"类谓词（MATCH、KNN_SEARCH、ST_KNN_3D、
+    /// ST_WITHIN_3D、ST_RADIUS_3D），作为函数指针传给 `Iterator::any`。
+    fn expr_has_index_predicate_of_full(e: &Expr) -> bool {
+        matches!(e, Expr::Match { .. }) || Self::expr_has_index_predicate_of(e, true)
+    }
+
+    /// "已提交的行 + 事务写入 − 事务删除"，与合并扫描同一套规则（见
+    /// `txn_overlaid_rows`）。
+    fn txn_overlaid_row_set(&self, table: &str, schema: &TableSchema) -> Vec<(RowId, Row)> {
+        let ws = self.txn_write_set_rows(table);
+        let deleted = self.txn_deleted_row_ids(table);
+        let pending = self.txn_pending_rows(table);
+        match self
+            .db
+            .get_or_create_col_segment_store(table, schema.col_types())
+        {
+            Ok(store) => {
+                let _ = store.prepare_for_query();
+                Self::txn_overlaid_rows(&store, &ws, &deleted, &pending)
+            }
+            // 表还没有段存储（行全是本事务写进去的）: 只有未提交的行，
+            // 缓冲的 UPDATE 覆盖写集里的版本。
+            Err(_) => {
+                let mut by_id: std::collections::HashMap<RowId, Row> = ws.into_iter().collect();
+                for (rid, row) in pending {
+                    by_id.insert(rid, row);
+                }
+                let mut v: Vec<(RowId, Row)> = by_id.into_iter().collect();
+                v.sort_by_key(|(rid, _)| *rid);
+                v
+            }
+        }
+    }
+
+    /// 把一张表"叠加了本事务写入的行集"注册成物化 CTE，返回注册名。`first`: 这些
+    /// 行（按给出的次序）排在行集最前面，其余保持原序 —— 裸 `KNN_SEARCH` 用它让
+    /// 近邻行先出，与非事务的快路径同一个出序。
+    fn register_txn_overlay(&self, table: &str, first: Option<&[u64]>) -> Result<String> {
+        let schema = self.db.get_table_schema(table)?;
+        let mut overlaid = self.txn_overlaid_row_set(table, &schema);
+        if let Some(first) = first {
+            let rank: std::collections::HashMap<u64, usize> =
+                first.iter().enumerate().map(|(i, id)| (*id, i)).collect();
+            overlaid.sort_by_key(|(rid, _)| rank.get(rid).copied().unwrap_or(usize::MAX));
+        }
+        let visible: Vec<&crate::types::ColumnDef> = schema.visible_columns().collect();
+        let columns: Vec<String> = visible.iter().map(|c| c.name.clone()).collect();
+        let column_types: Vec<ColumnType> = visible.iter().map(|c| c.col_type.clone()).collect();
+        let mut row_ids = Vec::with_capacity(overlaid.len());
+        let mut rows = Vec::with_capacity(overlaid.len());
+        for (rid, row) in overlaid {
+            row_ids.push(rid);
+            rows.push(
+                visible
+                    .iter()
+                    .map(|c| row.get(c.position).cloned().unwrap_or(Value::Null))
+                    .collect(),
+            );
+        }
+        let overlay_name = format!(
+            "__mote_txn_overlay_{}",
+            TXN_OVERLAY_SEQ.with(|c| {
+                let n = c.get();
+                c.set(n + 1);
+                n
+            })
+        );
+        MATERIALIZED_CTES.with(|m| {
+            m.borrow_mut().insert(
+                overlay_name.clone(),
+                MaterializedCte {
+                    columns,
+                    rows: Arc::new(rows),
+                    column_types: Some(column_types),
+                    row_ids: Some(Arc::new(row_ids)),
+                    source_table: Some(table.to_string()),
+                },
+            )
+        });
+        Ok(overlay_name)
+    }
+
+    /// 事务里 `KNN_SEARCH(col, …, k)` 的近邻行号（由近到远）: 在叠加了本事务写入的
+    /// 行集上精确算 —— 新插入的行、改过向量的行照常参与，删掉的行不参与。索引里
+    /// 只有已提交的数据，按索引查在事务里就不是"读己之写"。
+    fn txn_overlaid_knn_row_ids(
+        &self,
+        table: &str,
+        column: &str,
+        query_vector: &crate::types::ArcVec,
+        k: usize,
+    ) -> Result<Vec<u64>> {
+        let schema = self.db.get_table_schema(table)?;
+        let pos = schema
+            .get_column_position(column)
+            .ok_or_else(|| MoteDBError::ColumnNotFound(format!("{table}.{column}")))?;
+        if let Some(ColumnType::Tensor(d)) = schema.col_types().get(pos) {
+            if query_vector.len() != *d {
+                return Err(MoteDBError::InvalidArgument(format!(
+                    "Vector dimension mismatch: query has {} dims, column '{}' declares {}",
+                    query_vector.len(),
+                    column,
+                    d
+                )));
+            }
+        }
+        let query = query_vector.as_slice();
+        // 与 brute_force_vector_knn 同样的 top-k 最大堆: 堆顶是留着的候选里最远的
+        let mut heap: std::collections::BinaryHeap<(OrderedF32, u64)> =
+            std::collections::BinaryHeap::with_capacity(k + 1);
+        for (rid, row) in self.txn_overlaid_row_set(table, &schema) {
+            let vec: &[f32] = match row.get(pos) {
+                Some(Value::Vector(v)) => v.as_slice(),
+                Some(Value::Tensor(t)) => t.as_f32(),
+                _ => continue,
+            };
+            if vec.len() != query.len() {
+                continue;
+            }
+            let cand = (
+                OrderedF32(crate::distance::euclidean::euclidean_distance_squared(
+                    query, vec,
+                )),
+                rid,
+            );
+            if heap.len() < k {
+                heap.push(cand);
+            } else if heap.peek().is_some_and(|&(worst, _)| cand.0 < worst) {
+                heap.pop();
+                heap.push(cand);
+            }
+        }
+        let mut sorted: Vec<(OrderedF32, u64)> = heap.into_iter().collect();
+        sorted.sort_unstable();
+        Ok(sorted.into_iter().map(|(_, id)| id).collect())
+    }
+
+    /// 事务里 `ST_KNN_3D(col, x, y, z, k)` 的近邻行号（由近到远）: 在叠加了本事务
+    /// 写入的行集上精确算，与没有空间索引时的 `spatial_knn_row_ids` 同一个规则
+    /// —— 只有点（Point3D）参与，按距离取前 k 个。索引里只有已提交的数据。
+    fn txn_overlaid_spatial_knn_row_ids(
+        &self,
+        table: &str,
+        column: &str,
+        x: f64,
+        y: f64,
+        z: f64,
+        k: usize,
+    ) -> Result<Vec<u64>> {
+        let schema = self.db.get_table_schema(table)?;
+        let pos = schema
+            .get_column_position(column)
+            .ok_or_else(|| MoteDBError::ColumnNotFound(format!("{table}.{column}")))?;
+        let mut dists: Vec<(f64, u64)> = Vec::new();
+        for (rid, row) in self.txn_overlaid_row_set(table, &schema) {
+            if let Some(Value::Spatial(g)) = row.get(pos) {
+                if let crate::types::Geometry::Point3D(p) = &**g {
+                    let d = (p.x - x).powi(2) + (p.y - y).powi(2) + (p.z - z).powi(2);
+                    dists.push((d, rid));
+                }
+            }
+        }
+        dists.sort_by(|a, b| nan_aware_cmp(a.0, b.0));
+        Ok(dists.into_iter().take(k).map(|(_, id)| id).collect())
+    }
+
+    /// 把表达式里 `MATCH(col, …)` 的列名改成 `prefix.col`（已带限定名的不动）。
+    fn qualify_match_columns(expr: &mut Expr, prefix: &str) {
+        match expr {
+            Expr::Match { column, .. } => {
+                if !column.contains('.') {
+                    *column = format!("{prefix}.{column}");
+                }
+            }
+            Expr::BinaryOp { left, right, .. } => {
+                Self::qualify_match_columns(left, prefix);
+                Self::qualify_match_columns(right, prefix);
+            }
+            Expr::UnaryOp { expr, .. } | Expr::IsNull { expr, .. } => {
+                Self::qualify_match_columns(expr, prefix)
+            }
+            Expr::FunctionCall { args, .. } => {
+                for a in args {
+                    Self::qualify_match_columns(a, prefix);
+                }
+            }
+            Expr::In { expr, list, .. } => {
+                Self::qualify_match_columns(expr, prefix);
+                for e in list {
+                    Self::qualify_match_columns(e, prefix);
+                }
+            }
+            Expr::InHashset { expr, .. } => Self::qualify_match_columns(expr, prefix),
+            Expr::Between {
+                expr, low, high, ..
+            } => {
+                Self::qualify_match_columns(expr, prefix);
+                Self::qualify_match_columns(low, prefix);
+                Self::qualify_match_columns(high, prefix);
+            }
+            Expr::Like { expr, pattern, .. } => {
+                Self::qualify_match_columns(expr, prefix);
+                Self::qualify_match_columns(pattern, prefix);
+            }
+            Expr::Case { whens, else_expr } => {
+                for (c, v) in whens {
+                    Self::qualify_match_columns(c, prefix);
+                    Self::qualify_match_columns(v, prefix);
+                }
+                if let Some(e) = else_expr {
+                    Self::qualify_match_columns(e, prefix);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 把 FROM 引用里"事务中有未提交写入"的表换成叠加行集的注册名；别名照旧
+    /// （没写别名时用表名，`t.g` 这样的限定引用照旧能解析）。同一张表出现多次
+    /// （自连接）共用一份注册。派生表原样保留 —— 它里面的 SELECT 执行时自己
+    /// 走这条路。返回 None：没有任何表需要换。
+    fn txn_overlay_table_ref(
+        &self,
+        t: &TableRef,
+        names: &mut std::collections::HashMap<String, String>,
+        registered: &mut Vec<String>,
+        first: Option<&[u64]>,
+    ) -> Result<Option<TableRef>> {
+        match t {
+            TableRef::Table { name, alias } => {
+                if !self.txn_has_uncommitted_writes(name) {
+                    return Ok(None);
+                }
+                let overlay_name = match names.get(name) {
+                    Some(n) => n.clone(),
+                    None => {
+                        let n = self.register_txn_overlay(name, first)?;
+                        names.insert(name.clone(), n.clone());
+                        registered.push(n.clone());
+                        n
+                    }
+                };
+                Ok(Some(TableRef::Table {
+                    name: overlay_name,
+                    alias: Some(alias.clone().unwrap_or_else(|| name.clone())),
+                }))
+            }
+            TableRef::Join {
+                left,
+                right,
+                join_type,
+                on_condition,
+            } => {
+                let new_left = self.txn_overlay_table_ref(left, names, registered, None)?;
+                let new_right = self.txn_overlay_table_ref(right, names, registered, None)?;
+                if new_left.is_none() && new_right.is_none() {
+                    return Ok(None);
+                }
+                Ok(Some(TableRef::Join {
+                    left: Box::new(new_left.unwrap_or_else(|| (**left).clone())),
+                    right: Box::new(new_right.unwrap_or_else(|| (**right).clone())),
+                    join_type: *join_type,
+                    on_condition: on_condition.clone(),
+                }))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// 🔴 事务里的读己之写。
+    ///
+    /// 各条聚合、分组、去重、窗口快路径与通用路径的表扫描都直接读存储，事务里
+    /// 看不到本事务的写入：INSERT 的行不计入、UPDATE 的旧值还在、DELETE 的行
+    /// 还在。现在把"叠加了本事务写入的行集"（与合并扫描同一套规则，见
+    /// `txn_overlaid_rows`）注册成物化 CTE，把语句 FROM 里的表换成它，交给通用
+    /// 路径（窗口函数交给窗口路径）—— 分组、HAVING、ORDER BY、LIMIT、表达式键
+    /// 都是现成的语义，只是没有下推。事务不是热路径，正确优先。
+    ///
+    /// 返回 `None`：不在事务里 / FROM 里没有带未提交写入的表 / 不是要换的形状
+    /// （见 `needs_txn_overlay_route`）。
+    fn txn_overlay_select(
+        &self,
+        stmt: &SelectStmt,
+        grouped_only: bool,
+    ) -> Result<Option<QueryResult>> {
+        if !Self::needs_txn_overlay_route(stmt, grouped_only) {
+            return Ok(None);
+        }
+        let Some(from) = stmt.from.as_ref() else {
+            return Ok(None);
+        };
+        // 无论嵌套执行怎么退出，注册项都要摘掉; 嵌套执行期间也不清空 CTE 表。
+        struct OverlayGuard(Vec<String>);
+        impl Drop for OverlayGuard {
+            fn drop(&mut self) {
+                MATERIALIZED_CTES.with(|m| {
+                    let mut m = m.borrow_mut();
+                    for name in &self.0 {
+                        m.remove(name);
+                    }
+                });
+            }
+        }
+        // 裸 `KNN_SEARCH` 且没有 ORDER BY: 近邻行（由近到远）排在叠加行集的最前面，
+        // 与非事务的快路径同一个出序 —— 其余子句都在这个次序之上生效（LIMIT /
+        // OFFSET 取的就是最近的那些）。集合同时写进 memo，求值分支不再重算。
+        let mut knn_first: Option<Vec<u64>> = None;
+        if stmt.order_by.is_none() {
+            if let (Some(TableRef::Table { name, .. }), Some(where_expr)) =
+                (stmt.from.as_ref(), stmt.where_clause.as_ref())
+            {
+                if self.txn_has_uncommitted_writes(name) {
+                    match where_expr {
+                        Expr::KnnSearch {
+                            column,
+                            query_vector,
+                            k,
+                        } => {
+                            let bare = column.rsplit('.').next().unwrap_or(column);
+                            let ids =
+                                self.txn_overlaid_knn_row_ids(name, bare, query_vector, *k)?;
+                            let set: Arc<std::collections::HashSet<u64>> =
+                                Arc::new(ids.iter().copied().collect());
+                            VECTOR_KNN_MEMO.with(|m| {
+                                m.borrow_mut().insert(
+                                    format!("{name}|{bare}|{query_vector:?}|{k}|txn"),
+                                    Arc::clone(&set),
+                                )
+                            });
+                            knn_first = Some(ids);
+                        }
+                        // 裸 `ST_KNN_3D` 同理: 由近到远排在最前面，集合写进 memo
+                        // （求值分支的 key 与这里一致）。
+                        Expr::StKnn3D { column, x, y, z, k } => {
+                            let bare = column.rsplit('.').next().unwrap_or(column);
+                            let ids =
+                                self.txn_overlaid_spatial_knn_row_ids(name, bare, *x, *y, *z, *k)?;
+                            let set: Arc<std::collections::HashSet<u64>> =
+                                Arc::new(ids.iter().copied().collect());
+                            SPATIAL_KNN_MEMO.with(|m| {
+                                m.borrow_mut().insert(
+                                    format!("{name}|{bare}|{x}|{y}|{z}|{k}|txn"),
+                                    Arc::clone(&set),
+                                )
+                            });
+                            knn_first = Some(ids);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let mut registered = OverlayGuard(Vec::new());
+        let mut names = std::collections::HashMap::new();
+        let Some(new_from) =
+            self.txn_overlay_table_ref(from, &mut names, &mut registered.0, knn_first.as_deref())?
+        else {
+            return Ok(None);
+        };
+        CTE_EVAL_DEPTH.with(|d| d.set(d.get() + 1));
+        struct DepthGuard;
+        impl Drop for DepthGuard {
+            fn drop(&mut self) {
+                CTE_EVAL_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+            }
+        }
+        let _depth = DepthGuard;
+
+        let mut overlay_stmt = stmt.clone();
+        overlay_stmt.from = Some(new_from);
+        // MATCH(col, …) 在叠加行集上按行分词匹配: 列名要带上 FROM 的前缀
+        //（行里的键是 `t.col`）。JOIN 的情形不在这里处理 —— 带 MATCH 的 JOIN
+        // 语句本就不走叠加。
+        if let Some(TableRef::Table { alias, .. }) = overlay_stmt.from.as_ref() {
+            let prefix = alias.clone().unwrap_or_default();
+            if !prefix.is_empty() {
+                if let Some(wc) = overlay_stmt.where_clause.as_mut() {
+                    Self::qualify_match_columns(wc, &prefix);
+                }
+            }
+        }
+        let result = if Self::stmt_has_window(stmt) {
+            self.execute_window_query(&overlay_stmt)?.materialize()?
+        } else {
+            self.execute_select_internal(&overlay_stmt)?
+        };
+        Ok(Some(result))
+    }
+
     pub(crate) fn txn_write_set_rows(&self, table: &str) -> Vec<(RowId, Row)> {
         let txn_id = match self.current_txn_id() {
             Some(t) => t,
@@ -2421,10 +3025,29 @@ impl QueryExecutor {
                 _,
             ) = col
             {
-                let col_pos = args.first().and_then(|a| match a {
-                    Expr::Column(c) => schema.get_column_position(c),
+                // 只有聚合函数本身在这里算: `COALESCE(SUM(v), 0)` 这样的复合
+                // 表达式此前把 COALESCE 当成了聚合函数名，结果恒为 NULL ——
+                // 交给调用方换到叠加行集上走通用路径。
+                if !Self::is_aggregate_name(name) {
+                    return Ok(None);
+                }
+                let is_no_arg = args.is_empty()
+                    || (args.len() == 1 && matches!(args[0], Expr::Column(ref c) if c == "*"));
+                // 参数必须是裸列（可带表名前缀）; `SUM(v + 1)`、`SUM(CASE …)` 这类
+                // 复合参数没有列位置，按位置算会得到 NULL。
+                let col_pos = match args.first() {
+                    Some(Expr::Column(c)) if c != "*" => {
+                        let bare = c.rsplit('.').next().unwrap_or(c);
+                        match schema.get_column_position(bare) {
+                            Some(p) => Some(p),
+                            None => return Ok(None),
+                        }
+                    }
                     _ => None,
-                });
+                };
+                if !is_no_arg && col_pos.is_none() {
+                    return Ok(None);
+                }
                 agg_infos.push(AggregateInfo {
                     func: name.to_uppercase(),
                     col_pos,
@@ -2451,6 +3074,17 @@ impl QueryExecutor {
         // after a buffered UPDATE returned the unfiltered total). Positional
         // compiled evaluation — no per-row SqlRow HashMap.
         let filtered: Vec<Row> = match &stmt.where_clause {
+            // 子查询、全文 / 空间索引谓词、窗口函数: 按位置的求值器处理不了，
+            // 出错会被当成"不匹配"—— 整张表都被过滤掉（`COUNT(*) WHERE
+            // NOT EXISTS (…)` 得 0）。交给调用方换到叠加行集上走通用路径。
+            Some(wc)
+                if Self::expr_contains_subquery(wc)
+                    || Self::expr_contains_st_knn(wc)
+                    || Self::expr_has_index_predicate(wc)
+                    || Self::expr_contains_window(wc) =>
+            {
+                return Ok(None);
+            }
             Some(wc) => {
                 let compiled = Self::compile_where(wc, schema);
                 all_rows
@@ -2466,15 +3100,13 @@ impl QueryExecutor {
             let v = self.compute_aggregate_positional(agg, &row_refs)?;
             out_row.push(v);
         }
+        // 结果列名与其他路径同一个约定（`COUNT(*)`、`SUM(v)`，别名照写）——
+        // 此前这里是函数名本身（`COUNT`、`SUM`）。
         let columns: Vec<String> = stmt
             .columns
             .iter()
-            .map(|c| match c {
-                SelectColumn::Expr(Expr::FunctionCall { name: _, .. }, Some(a)) => a.clone(),
-                SelectColumn::Expr(Expr::FunctionCall { name, .. }, None) => name.clone(),
-                SelectColumn::Column(n) => n.clone(),
-                _ => "expr".to_string(),
-            })
+            .enumerate()
+            .map(|(idx, c)| Self::default_select_column_name(c, idx))
             .collect();
         Ok(Some(StreamingQueryResult::SelectReady {
             columns,
@@ -2558,6 +3190,7 @@ impl QueryExecutor {
         let max_rows = self.db.max_result_rows;
         SPATIAL_KNN_MEMO.with(|m| m.borrow_mut().clear());
         TEXT_MATCH_MEMO.with(|m| m.borrow_mut().clear());
+        VECTOR_KNN_MEMO.with(|m| m.borrow_mut().clear());
 
         // NOTE: We intentionally do NOT clear segment col_cache here. The cache
         // is bounded to 16 entries per segment (BoundedColCache), so it can't
@@ -2574,7 +3207,7 @@ impl QueryExecutor {
                     MATERIALIZED_CTES.with(|m| m.borrow_mut().clear());
                 }
                 let s = self.apply_ctes_for_select(s.clone(), ctes, *with_recursive)?;
-                self.execute_select_streaming_ref(&s)?
+                self.order_grouped_streaming(&s, self.execute_select_streaming_ref(&s)?)?
             }
             Statement::SetOp {
                 left,
@@ -3229,6 +3862,7 @@ impl QueryExecutor {
                                 )
                             }
                             crate::sql::ast::SelectColumn::Expr(_, a) => *a = Some(alias.clone()),
+                            SelectColumn::QualifiedStar(_) => {}
                             crate::sql::ast::SelectColumn::Star => {}
                         }
                     }
@@ -3475,6 +4109,9 @@ impl QueryExecutor {
                     MaterializedCte {
                         columns: columns.clone(),
                         rows: Arc::new(working.clone()),
+                        column_types: None,
+                        row_ids: None,
+                        source_table: None,
                     },
                 );
             });
@@ -3518,6 +4155,9 @@ impl QueryExecutor {
                 MaterializedCte {
                     columns: columns.clone(),
                     rows: Arc::clone(&rows),
+                    column_types: None,
+                    row_ids: None,
+                    source_table: None,
                 },
             );
         });
@@ -3918,8 +4558,99 @@ impl QueryExecutor {
         &self,
         stmt: &SelectStmt,
     ) -> Result<(crate::types::TableSchema, Vec<Vec<Value>>)> {
+        // 🔴 WHERE 里是 KNN_SEARCH / ST_KNN_3D / MATCH: 这三个谓词是"行号集合的成员
+        // 判定"，只能在带行号的物化行上求值; 窗口路径自己的逐行过滤是位置求值，
+        // 回答不了它们 —— 此前这类查询整条返回空（`SELECT id, ROW_NUMBER() OVER (…)
+        // FROM v WHERE KNN_SEARCH(…)`）。窗口源改由"同一条 WHERE 在物化路径上取出的
+        // 全部列"给出，调用方的逐行过滤随之跳过（WHERE 已经应用过）。
+        if stmt
+            .where_clause
+            .as_ref()
+            .is_some_and(Self::expr_contains_st_knn)
+        {
+            let mut src_stmt = stmt.clone();
+            src_stmt.columns = vec![SelectColumn::Star];
+            src_stmt.order_by = None;
+            src_stmt.limit = None;
+            src_stmt.offset = None;
+            src_stmt.distinct = false;
+            let result = self.materialize_as_streaming(&src_stmt)?.materialize()?;
+            let QueryResult::Select { columns, rows } = result else {
+                return Err(MoteDBError::Query("Window base query failed".into()));
+            };
+            // 列类型: 事务叠加行集带真实类型; 真实表按表 schema; 其余从首行推断。
+            let mat_types = match stmt.from.as_ref() {
+                Some(crate::sql::ast::TableRef::Table { name, .. }) => MATERIALIZED_CTES
+                    .with(|m| m.borrow().get(name).and_then(|c| c.column_types.clone())),
+                _ => None,
+            };
+            let table_types = match stmt.from.as_ref() {
+                Some(crate::sql::ast::TableRef::Table { name, .. }) => {
+                    self.db.get_table_schema(name).ok()
+                }
+                _ => None,
+            };
+            let mut cols = Vec::with_capacity(columns.len());
+            for (idx, cname) in columns.iter().enumerate() {
+                let bare = cname.rsplit('.').next().unwrap_or(cname);
+                let col_type = mat_types
+                    .as_ref()
+                    .and_then(|t| t.get(idx))
+                    .cloned()
+                    .or_else(|| {
+                        table_types.as_ref().and_then(|sc| {
+                            sc.get_column_position(bare)
+                                .and_then(|p| sc.columns.get(p))
+                                .map(|c| c.col_type.clone())
+                        })
+                    })
+                    .or_else(|| {
+                        rows.first().and_then(|r| r.get(idx)).map(|v| match v {
+                            Value::Integer(_) => ColumnType::Integer,
+                            Value::Float(_) => ColumnType::Float,
+                            Value::Text(_) | Value::TextDoc(_) => ColumnType::Text,
+                            Value::Bool(_) => ColumnType::Boolean,
+                            Value::Timestamp(_) => ColumnType::Timestamp,
+                            Value::Date(_) => ColumnType::Date,
+                            Value::Tensor(t) => ColumnType::Tensor(t.dimension()),
+                            Value::Spatial(_) => ColumnType::Spatial,
+                            Value::Blob(_) => ColumnType::Blob,
+                            Value::Vector(v) => ColumnType::Tensor(v.len()),
+                            Value::Null => ColumnType::Text,
+                        })
+                    })
+                    .unwrap_or(ColumnType::Text);
+                cols.push(crate::types::ColumnDef::new(
+                    bare.to_string(),
+                    col_type,
+                    idx,
+                ));
+            }
+            return Ok((
+                crate::types::TableSchema::new("window_source".to_string(), cols),
+                rows,
+            ));
+        }
         match stmt.from.as_ref() {
             Some(crate::sql::ast::TableRef::Table { name, .. }) => {
+                // 🔓 物化 CTE（含事务叠加行集）: 行已经算好，列名是不带限定的
+                // 真实列名 —— 窗口源是单一来源，不需要 JOIN 那套前缀。
+                if let Some(mat) = MATERIALIZED_CTES.with(|m| m.borrow().get(name).cloned()) {
+                    let mut cols = Vec::with_capacity(mat.columns.len());
+                    for (idx, cname) in mat.columns.iter().enumerate() {
+                        let col_type = mat
+                            .column_types
+                            .as_ref()
+                            .and_then(|t| t.get(idx))
+                            .cloned()
+                            .unwrap_or(ColumnType::Text);
+                        cols.push(crate::types::ColumnDef::new(cname.clone(), col_type, idx));
+                    }
+                    return Ok((
+                        TableSchema::new("window_source".to_string(), cols),
+                        (*mat.rows).clone(),
+                    ));
+                }
                 let schema = self.db.get_table_schema(name)?;
                 let store = self
                     .db
@@ -4135,7 +4866,13 @@ impl QueryExecutor {
         // per-row filter (v1 evaluated them to NULL → EVERY row filtered →
         // silently empty result for `... WHERE v IN (SELECT ...)`). GROUP BY
         // queries already applied WHERE inside the base.
-        if stmt.group_by.is_none() {
+        // （WHERE 是行号集合的成员判定时窗口源已经应用了 WHERE，见 window_raw_source）
+        if stmt.group_by.is_none()
+            && !stmt
+                .where_clause
+                .as_ref()
+                .is_some_and(Self::expr_contains_st_knn)
+        {
             if let Some(wc) = stmt.where_clause.as_ref() {
                 let effective = if Self::expr_contains_subquery(wc) {
                     self.materialize_subqueries_checked(wc, Some(&schema))?
@@ -4252,6 +4989,7 @@ impl QueryExecutor {
                     let bare = name.rsplit('.').next().unwrap_or(name);
                     ProjCell::Pos(schema.get_column_position(bare))
                 }
+                SelectColumn::QualifiedStar(_) => ProjCell::Star,
                 SelectColumn::Star => ProjCell::Star,
                 SelectColumn::Expr(expr, alias) => {
                     if grouped && !matches!(expr, Expr::Column(_)) {
@@ -4275,21 +5013,19 @@ impl QueryExecutor {
                     .iter()
                     .map(|pc| match pc {
                         ProjCell::Pos(p) => {
-                            p.and_then(|p| row.get(p).cloned()).unwrap_or(Value::Null)
+                            Ok(p.and_then(|p| row.get(p).cloned()).unwrap_or(Value::Null))
                         }
-                        ProjCell::Star => row.first().cloned().unwrap_or(Value::Null),
+                        ProjCell::Star => Ok(row.first().cloned().unwrap_or(Value::Null)),
                         // aggregate / group-key output column: take the value
                         // computed by the base, resolved by its output name.
                         ProjCell::GroupedName(p) => {
-                            p.and_then(|p| row.get(p).cloned()).unwrap_or(Value::Null)
+                            Ok(p.and_then(|p| row.get(p).cloned()).unwrap_or(Value::Null))
                         }
-                        ProjCell::Expr(expr) => {
-                            Self::eval_expr_on_row(expr, row, &schema).unwrap_or(Value::Null)
-                        }
+                        ProjCell::Expr(expr) => self.eval_projected_expr(expr, row, &schema),
                     })
-                    .collect()
+                    .collect::<Result<Vec<_>>>()
             })
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
         let final_cols: Vec<String> = stmt
             .columns
             .iter()
@@ -4297,6 +5033,7 @@ impl QueryExecutor {
                 SelectColumn::Column(n) | SelectColumn::ColumnWithAlias(n, _) => n.clone(),
                 SelectColumn::Expr(_, Some(a)) => a.clone(),
                 SelectColumn::Expr(e, None) => Self::display_expr_name(e),
+                SelectColumn::QualifiedStar(q) => format!("{}.*", q),
                 SelectColumn::Star => "*".to_string(),
             })
             .collect();
@@ -5307,6 +6044,19 @@ impl QueryExecutor {
         }
     }
 
+    /// A FROM table function's rows: `EPISODES(…)` or `RRF(…)`.
+    fn execute_table_fn(
+        &self,
+        name: &str,
+        args: &[crate::sql::ast::TableFnArg],
+    ) -> Result<QueryResult> {
+        if name.eq_ignore_ascii_case("episodes") {
+            self.execute_episodes_table_fn(name, args)
+        } else {
+            self.execute_rrf_table_fn(name, args)
+        }
+    }
+
     fn materialize_as_streaming(&self, stmt: &SelectStmt) -> Result<StreamingQueryResult> {
         let result = self.execute_select_internal(stmt)?;
         match result {
@@ -5332,7 +6082,49 @@ impl QueryExecutor {
     ///
     /// Takes &SelectStmt — no cloning of the AST at all.
     /// This is the primary entry point from the statement cache.
+    /// `execute_select_streaming_ref_inner` 的外壳: 先展开与其他项并列的 `*`、
+    /// 提升不在 SELECT 列表里的分组键（两者都靠改写语句实现），返回前把隐藏的
+    /// 分组键列从结果末尾去掉。
     fn execute_select_streaming_ref(&self, stmt: &SelectStmt) -> Result<StreamingQueryResult> {
+        // 🔴 事务里对 FROM 的表有未提交写入：带分组 / HAVING / 窗口 / LATEST BY
+        // 的语句改在叠加了本事务写入的行集上执行（各条分组快路径直接读存储）。
+        // 不分组的聚合由入口里的 txn_aggregate_overlaid 处理。
+        if let Some(QueryResult::Select { columns, rows }) = self.txn_overlay_select(stmt, true)? {
+            return Ok(StreamingQueryResult::SelectReady { columns, rows });
+        }
+        let expanded_storage = self.expand_stars(stmt)?;
+        let stmt = expanded_storage.as_ref().unwrap_or(stmt);
+        Self::check_group_by_ordinals(stmt)?;
+        let hoisted_storage = Self::hoist_group_by_keys(stmt);
+        let (stmt, n_hidden) = match &hoisted_storage {
+            Some((hoisted, n)) => (hoisted, *n),
+            None => (stmt, 0),
+        };
+        let result = self.execute_select_streaming_ref_inner(stmt)?;
+        if n_hidden == 0 {
+            return Ok(result);
+        }
+        // 聚合本身照旧走各条快路径; 这类形状（分组键不输出）不多见，结果在这里
+        // 收拢一次再去掉隐藏列 —— 尾部的 LIMIT / OFFSET / DISTINCT 由
+        // materialize() 先应用
+        match result.materialize()? {
+            QueryResult::Select {
+                mut columns,
+                mut rows,
+            } => {
+                strip_hidden_columns(&mut columns, &mut rows, n_hidden);
+                Ok(StreamingQueryResult::SelectReady { columns, rows })
+            }
+            _ => Err(MoteDBError::Query(
+                "SELECT produced a non-select result".to_string(),
+            )),
+        }
+    }
+
+    fn execute_select_streaming_ref_inner(
+        &self,
+        stmt: &SelectStmt,
+    ) -> Result<StreamingQueryResult> {
         // 🔑 Substitute bind parameters FIRST: every downstream dispatch
         // (point query, col-segment scan, ORDER BY keys carried to
         // materialize) must see literal-only expressions — Parameter nodes
@@ -5434,7 +6226,12 @@ impl QueryExecutor {
                 unreachable!("materialize_as_streaming always yields Select");
             };
             if let Some(ob) = &stmt.order_by {
-                StreamingQueryResult::apply_order_by(&mut rows, &cols, ob)?;
+                StreamingQueryResult::apply_order_by_with_select(
+                    &mut rows,
+                    &cols,
+                    ob,
+                    Some(&stmt.columns),
+                )?;
             }
             if let Some(off) = off {
                 let off = off.min(rows.len());
@@ -5614,17 +6411,6 @@ impl QueryExecutor {
             stmt
         };
 
-        // 🚀 Fast path: Text search (MATCH AGAINST), spatial (ST_WITHIN/ST_KNN),
-        // and ORDER BY ST_DISTANCE must go through execute_select_internal which
-        // has the index pushdown paths. Check this BEFORE the ColSegmentStore S9
-        // routing, otherwise these WHERE clauses hit the columnar scan which
-        // cannot evaluate spatial/text expressions (returns 0 rows).
-        if let Some(ref where_clause) = stmt.where_clause {
-            if Self::expr_needs_materialized_path(where_clause) {
-                return self.materialize_as_streaming(stmt);
-            }
-        }
-
         // 🚀 FAST PATH: Vector KNN (KNN_SEARCH) — single index lookup.
         // `WHERE KNN_SEARCH(col, [...], k)` is the highest-value query for
         // embodied AI/robotics. Without this path it falls through to the
@@ -5633,11 +6419,32 @@ impl QueryExecutor {
         // to the materialized path — brute-force scans the whole table calling
         // vector_search per row (~50ms on 10K rows). Detect the bare pattern and
         // push it down to a single vector_search call + batch row fetch.
+        //
+        // 🔴 这条路径自己投影、不认 SELECT / ORDER BY / DISTINCT / OFFSET / 聚合 /
+        // 窗口 / LATEST BY —— 此前凡是 WHERE 恰好是一个裸 KNN_SEARCH 就接手:
+        // `ORDER BY id` 返回的仍是距离序、`OFFSET` 被丢掉、`COUNT(*)` 报 "Aggregate
+        // function COUNT not yet implemented"、窗口函数返回空。现在它只接手"纯投影
+        // + LIMIT"（见函数开头），其余形状落到下面的物化路径 —— 那里 KNN_SEARCH
+        // 按近邻行号集合的成员判定求值（`eval_with_materialized`）。所以这一段
+        // 必须排在 `expr_needs_materialized_path` 之前: 裸 KNN_SEARCH 现在也算
+        // "要走物化路径"的谓词。
         if let Some(ref where_clause) = stmt.where_clause {
             if let Some(QueryResult::Select { columns, rows }) =
                 self.try_vector_knn_fast_path(stmt, where_clause)?
             {
                 return Ok(StreamingQueryResult::SelectReady { columns, rows });
+            }
+        }
+
+        // 🚀 Fast path: Text search (MATCH AGAINST), spatial (ST_WITHIN/ST_KNN),
+        // and ORDER BY ST_DISTANCE must go through execute_select_internal which
+        // has the index pushdown paths. Check this BEFORE the ColSegmentStore S9
+        // routing, otherwise these WHERE clauses hit the columnar scan which
+        // cannot evaluate spatial/text expressions (returns 0 rows).
+        // KNN_SEARCH 同理（见上）: 列存扫描求值不了它，出错被当成"不匹配"。
+        if let Some(ref where_clause) = stmt.where_clause {
+            if Self::expr_needs_materialized_path(where_clause) {
+                return self.materialize_as_streaming(stmt);
             }
         }
         if let Some(ref order_by) = stmt.order_by {
@@ -6006,6 +6813,15 @@ impl QueryExecutor {
                             store.release_pages_only();
                             return Ok(result);
                         }
+                        // 🔴 txn_aggregate_overlaid 不认的形状（FIRST/LAST、
+                        // SELECT 里还有聚合之外的表达式 …）不能落到下面直接读
+                        // 存储的路径 —— 换到叠加行集上执行。
+                        if let Some(QueryResult::Select { columns, rows }) =
+                            self.txn_overlay_select(stmt, false)?
+                        {
+                            store.release_pages_only();
+                            return Ok(StreamingQueryResult::SelectReady { columns, rows });
+                        }
                         // col_segment_aggregate returned None (complex aggregate).
                         // Try multi_aggregate and group_by directly (no sync needed).
                         let schema = self.db.get_table_schema(table_name)?;
@@ -6300,10 +7116,14 @@ impl QueryExecutor {
             // materialized route: the columnar scan path runs BEFORE the
             // i-Octree fast paths, so un-gating them makes indexed radius /
             // within queries full-scan (0.02ms → 22ms at 200K rows).
+            // KNN_SEARCH 同理: 它是"近邻行号集合的成员判定"，只能在带 __row_id__ /
+            // __table__ 的物化行上求值（eval_with_materialized）; 列存扫描的位置
+            // 求值器不认它，出错被当成"不匹配"。
             Expr::Match { .. }
             | Expr::StWithin3D { .. }
             | Expr::StKnn3D { .. }
-            | Expr::StRadius3D { .. } => true,
+            | Expr::StRadius3D { .. }
+            | Expr::KnnSearch { .. } => true,
             // Subqueries must be materialized by the executor before evaluation
             // (eval_expr_on_row cannot execute them — it returns an error, which
             // silently filters out every row). Without this, a 3-level nested
@@ -6343,14 +7163,62 @@ impl QueryExecutor {
         }
     }
 
-    /// Does `expr` contain an ST_KNN_3D or MATCH predicate? Both are *set*
-    /// predicates that need their index and the row id, so the positional
-    /// (schema-indexed row) evaluators cannot answer them; paths built on
-    /// them must yield to the materialized path, whose evaluator resolves
-    /// them through the index (memoized per statement).
+    /// Does `expr` contain an ST_KNN_3D, MATCH or KNN_SEARCH predicate? All are
+    /// *set* predicates that need the row id, so the positional (schema-indexed
+    /// row) evaluators cannot answer them; paths built on them must yield to the
+    /// materialized path, whose evaluator resolves them as row-id set membership
+    /// (memoized per statement).
+    /// 顶层 AND 链拆成各项（`a AND b AND c` → [a, b, c]）。
+    fn collect_and_terms<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+        if let Expr::BinaryOp {
+            left,
+            op: BinaryOperator::And,
+            right,
+        } = expr
+        {
+            Self::collect_and_terms(left, out);
+            Self::collect_and_terms(right, out);
+        } else {
+            out.push(expr);
+        }
+    }
+
+    /// 按行号查索引的空间 / 向量谓词：KNN_SEARCH、ST_KNN_3D、ST_WITHIN_3D、
+    /// ST_RADIUS_3D。位置求值器处理不了它们（出错会被当成"不匹配"），
+    /// 叠加行集上的行号也不是索引里的行号。
+    fn expr_has_index_predicate(expr: &Expr) -> bool {
+        Self::expr_has_index_predicate_of(expr, true)
+    }
+
+    /// 只看空间索引谓词（ST_KNN_3D / ST_WITHIN_3D / ST_RADIUS_3D）。
+    /// `include_knn`: KNN_SEARCH 算不算。事务叠加的排除清单里不算 —— 它的近邻
+    /// 集合可以直接在叠加行集上算（见 `eval_with_materialized` 的 KnnSearch 分支）。
+    fn expr_has_index_predicate_of(expr: &Expr, include_knn: bool) -> bool {
+        let hit = |e: &Expr| Self::expr_has_index_predicate_of(e, include_knn);
+        match expr {
+            Expr::KnnSearch { .. } => include_knn,
+            Expr::StKnn3D { .. } | Expr::StWithin3D { .. } | Expr::StRadius3D { .. } => true,
+            Expr::BinaryOp { left, right, .. } => hit(left) || hit(right),
+            Expr::UnaryOp { expr, .. } | Expr::IsNull { expr, .. } => hit(expr),
+            Expr::FunctionCall { args, .. } => args.iter().any(hit),
+            Expr::In { expr, list, .. } => hit(expr) || list.iter().any(hit),
+            Expr::InHashset { expr, .. } => hit(expr),
+            Expr::Between {
+                expr, low, high, ..
+            } => hit(expr) || hit(low) || hit(high),
+            Expr::Like { expr, pattern, .. } => hit(expr) || hit(pattern),
+            Expr::Case { whens, else_expr } => {
+                whens.iter().any(|(c, v)| hit(c) || hit(v)) || else_expr.as_deref().is_some_and(hit)
+            }
+            _ => false,
+        }
+    }
+
     fn expr_contains_st_knn(expr: &Expr) -> bool {
         match expr {
-            Expr::StKnn3D { .. } | Expr::Match { .. } => true,
+            // KNN_SEARCH 与 ST_KNN_3D / MATCH 是同一类谓词: "行号集合的成员判定"，
+            // 只能在带行号的物化行上求值（eval_with_materialized）。
+            Expr::StKnn3D { .. } | Expr::Match { .. } | Expr::KnnSearch { .. } => true,
             Expr::BinaryOp { left, right, .. } => {
                 Self::expr_contains_st_knn(left) || Self::expr_contains_st_knn(right)
             }
@@ -7346,6 +8214,21 @@ impl QueryExecutor {
         if order_by.len() > 1 {
             return Ok(None);
         }
+        // 🔴 这条路径只做"按排序列取前 K 行"，返回的是整行（全部列）: WHERE、
+        // 投影、DISTINCT、显式 NULLS FIRST / LAST 一概不应用。此前只在
+        // "事务里对表有未提交写入"时才会漏到这里来 —— 事务内
+        // `SELECT id, v FROM t WHERE id > 10 ORDER BY id LIMIT 3` 返回的是表的
+        // 全部列、key 序的前 3 行、WHERE 被忽略。现在只接它真正会做的形状
+        // （`SELECT * FROM t ORDER BY <列> LIMIT k`），并且直接读 LSM、看不到
+        // 事务里未提交的写入 —— 事务内一律不接。
+        if stmt.where_clause.is_some()
+            || stmt.distinct
+            || !matches!(&stmt.columns[..], [SelectColumn::Star])
+            || order_by[0].nulls_first.is_some()
+            || self.txn_has_uncommitted_writes(table)
+        {
+            return Ok(None);
+        }
         let schema = self.db.get_table_schema(table)?;
         // Resolve ORDER BY column position
         let (sort_col_idx, ascending) = {
@@ -8168,18 +9051,9 @@ impl QueryExecutor {
             .map(|c| match c {
                 SelectColumn::Star => "COUNT(*)".to_string(),
                 SelectColumn::Column(name) => name.clone(),
-                SelectColumn::Expr(Expr::FunctionCall { name, args, .. }, alias) => {
-                    alias.clone().unwrap_or_else(|| {
-                        format!(
-                            "{}({})",
-                            name.to_uppercase(),
-                            match args.first() {
-                                Some(Expr::Column(c)) => c.as_str(),
-                                _ => "?",
-                            }
-                        )
-                    })
-                }
+                SelectColumn::Expr(expr @ Expr::FunctionCall { .. }, alias) => alias
+                    .clone()
+                    .unwrap_or_else(|| Self::expr_to_column_name(expr)),
                 _ => "?".to_string(),
             })
             .collect();
@@ -8449,18 +9323,9 @@ impl QueryExecutor {
             .columns
             .iter()
             .map(|c| match c {
-                SelectColumn::Expr(Expr::FunctionCall { name, args, .. }, alias) => {
-                    alias.clone().unwrap_or_else(|| {
-                        format!(
-                            "{}({})",
-                            name.to_uppercase(),
-                            match args.first() {
-                                Some(Expr::Column(c)) => c.as_str(),
-                                _ => "?",
-                            }
-                        )
-                    })
-                }
+                SelectColumn::Expr(expr @ Expr::FunctionCall { .. }, alias) => alias
+                    .clone()
+                    .unwrap_or_else(|| Self::expr_to_column_name(expr)),
                 _ => "?".to_string(),
             })
             .collect();
@@ -8639,15 +9504,9 @@ impl QueryExecutor {
             .columns
             .iter()
             .map(|c| match c {
-                SelectColumn::Expr(Expr::FunctionCall { name, args, .. }, alias) => {
-                    alias.clone().unwrap_or_else(|| {
-                        let col = match args.first() {
-                            Some(Expr::Column(c)) => c.as_str(),
-                            _ => "?",
-                        };
-                        format!("{}({})", name.to_uppercase(), col)
-                    })
-                }
+                SelectColumn::Expr(expr @ Expr::FunctionCall { .. }, alias) => alias
+                    .clone()
+                    .unwrap_or_else(|| Self::expr_to_column_name(expr)),
                 _ => "?".to_string(),
             })
             .collect();
@@ -8956,18 +9815,9 @@ impl QueryExecutor {
             .columns
             .iter()
             .map(|c| match c {
-                SelectColumn::Expr(Expr::FunctionCall { name, args, .. }, alias) => {
-                    alias.clone().unwrap_or_else(|| {
-                        format!(
-                            "{}({})",
-                            name.to_uppercase(),
-                            match args.first() {
-                                Some(Expr::Column(c)) => c.as_str(),
-                                _ => "?",
-                            }
-                        )
-                    })
-                }
+                SelectColumn::Expr(expr @ Expr::FunctionCall { .. }, alias) => alias
+                    .clone()
+                    .unwrap_or_else(|| Self::expr_to_column_name(expr)),
                 _ => "?".to_string(),
             })
             .collect();
@@ -9169,24 +10019,39 @@ impl QueryExecutor {
         wc: &crate::sql::ast::Expr,
     ) -> Result<Option<StreamingQueryResult>> {
         use crate::sql::ast::{BinaryOperator, Expr};
-        // 🔑 If SELECT has computed expressions (subqueries, arithmetic), fall
-        // back to the full-scan path which resolves them via eval_expr_on_row.
-        if Self::select_has_computed_expression(&stmt.columns) {
+        // 🔑 SELECT 里的表达式在取出的这一行上求值（投影同全扫描路径）。只有
+        // 位置求值器处理不了的项 —— 标量子查询、全文 / 空间 / 向量索引谓词 ——
+        // 才让路: 它们需要整条语句走物化路径。此前这里一律拒绝"含计算表达式"
+        // 的 SELECT，连 `SELECT 1 FROM t WHERE id = 5` 也退回全表扫描 —— 相关
+        // 子查询 `EXISTS (SELECT 1 FROM t AS x WHERE x.id = …)` 因此对外层每一行
+        // 都扫一遍内表。
+        for col in &stmt.columns {
+            if let SelectColumn::Expr(e, _) = col {
+                // 聚合 / 窗口函数没有"取出的这一行"可求值: 这条路径给不出
+                // `SELECT COUNT(*) FROM t WHERE id = 1` 的那一行 0 / 1
+                // （行不存在时它返回零行，存在时报 "not yet implemented"）。
+                if Self::expr_contains_subquery(e)
+                    || Self::expr_contains_st_knn(e)
+                    || Self::expr_has_index_predicate(e)
+                    || Self::expr_needs_materialized_path(e)
+                    || Self::is_aggregate_expr(e)
+                    || Self::expr_contains_window(e)
+                {
+                    return Ok(None);
+                }
+            }
+        }
+        if stmt.group_by.is_some()
+            || stmt.having.is_some()
+            || stmt.latest_by.is_some()
+            || stmt
+                .order_by
+                .iter()
+                .flatten()
+                .any(|ob| Self::is_aggregate_expr(&ob.expr) || Self::expr_contains_window(&ob.expr))
+        {
             return Ok(None);
         }
-        // Only handle `pk_col = literal` (the common point-query shape).
-        let (col_name, literal) = match wc {
-            Expr::BinaryOp {
-                left,
-                op: BinaryOperator::Eq,
-                right,
-            } => match (left.as_ref(), right.as_ref()) {
-                (Expr::Column(c), Expr::Literal(v)) => (c.as_str(), v.clone()),
-                (Expr::Literal(v), Expr::Column(c)) => (c.as_str(), v.clone()),
-                _ => return Ok(None),
-            },
-            _ => return Ok(None),
-        };
         // Check the column is the PK.
         let schema = match self.db.get_table_schema(table_name) {
             Ok(s) => s,
@@ -9197,8 +10062,97 @@ impl QueryExecutor {
             None => return Ok(None),
         };
         let pk_bare = pk_name.rsplit('.').next().unwrap_or(pk_name);
-        if col_name != pk_bare && col_name != pk_name {
+        // 🔴 WHERE 可以是 AND 链：其中一项是 `pk = 字面量` 就先按主键点查取出这
+        // 一行，其余条件（剩余条件）在这一行上求值。此前只认整个 WHERE 恰好是
+        // `pk = 字面量` —— `WHERE id = 5 AND a > 500` 退回全表扫描；相关子查询
+        // `EXISTS (SELECT 1 FROM t AS x WHERE x.id = t.id + 1 AND x.a > 500)` 对
+        // 外层每一行都把内表扫一遍，O(N²)（2400 行的表在 debug 构建下要跑几分钟）。
+        let mut conjuncts: Vec<&Expr> = Vec::new();
+        Self::collect_and_terms(wc, &mut conjuncts);
+        // 列名可以带表名或别名（`x.id = 5`）: 限定符必须是本语句 FROM 的别名或表名。
+        let from_qualifier = match stmt.from.as_ref() {
+            Some(TableRef::Table { name, alias }) => alias.clone().unwrap_or_else(|| name.clone()),
+            _ => String::new(),
+        };
+        // 等式的另一侧：字面量，或不含列引用的常量表达式（相关子查询绑定外层值
+        // 之后是 `x.id = 5 + 1` 这样的形状 —— 先求值）。
+        let const_value = |e: &Expr| -> Option<Value> {
+            match e {
+                Expr::Literal(v) => Some(v.clone()),
+                _ => {
+                    if Self::expr_referenced_columns(e, &schema).is_empty()
+                        && !Self::expr_contains_subquery(e)
+                        && !Self::is_aggregate_expr(e)
+                        && !Self::expr_contains_st_knn(e)
+                        && !Self::expr_has_index_predicate(e)
+                    {
+                        Self::eval_expr_on_row(e, &[], &schema).ok()
+                    } else {
+                        None
+                    }
+                }
+            }
+        };
+        let mut pk_term: Option<(usize, &str, Value)> = None;
+        for (i, term) in conjuncts.iter().enumerate() {
+            let Expr::BinaryOp {
+                left,
+                op: BinaryOperator::Eq,
+                right,
+            } = term
+            else {
+                continue;
+            };
+            let sides = [
+                (left.as_ref(), right.as_ref()),
+                (right.as_ref(), left.as_ref()),
+            ];
+            for (col_side, lit_side) in sides {
+                if let Expr::Column(c) = col_side {
+                    let (bare, own_table) = match c.rsplit_once('.') {
+                        Some((q, b)) => (b, q == from_qualifier),
+                        None => (c.as_str(), true),
+                    };
+                    if let Some(v) = const_value(lit_side).filter(|_| own_table) {
+                        if bare == pk_bare || c == pk_name {
+                            pk_term = Some((i, c.as_str(), v));
+                        }
+                    }
+                }
+            }
+            if pk_term.is_some() {
+                break;
+            }
+        }
+        let Some((pk_idx, _col_name, literal)) = pk_term else {
             return Ok(None);
+        };
+        // 剩余条件：AND 链里除主键等值之外的那些项。
+        let residual: Option<Expr> = {
+            let mut rest = conjuncts
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != pk_idx)
+                .map(|(_, t)| (*t).clone());
+            let first = rest.next();
+            first.map(|head| {
+                rest.fold(head, |acc, e| Expr::BinaryOp {
+                    left: Box::new(acc),
+                    op: BinaryOperator::And,
+                    right: Box::new(e),
+                })
+            })
+        };
+        // 剩余条件必须能在这一行上求值：子查询、全文 / 空间 / 向量的索引谓词
+        // 位置求值器处理不了（出错会被当成"不匹配"，静默返回空结果）。
+        if let Some(r) = &residual {
+            if Self::expr_contains_subquery(r)
+                || Self::expr_contains_st_knn(r)
+                || Self::expr_needs_materialized_path(r)
+                || Self::expr_has_index_predicate(r)
+            {
+                return Ok(None);
+            }
         }
 
         // Resolve PK value → composite key.
@@ -9282,25 +10236,30 @@ impl QueryExecutor {
                 }
             },
         };
+        // 剩余条件在这一行上求值（与全扫描路径同一套规则：只有 Bool(true) 算命中，
+        // 求值出错视为不命中）。
+        if let Some(r) = &residual {
+            if !matches!(
+                Self::eval_expr_on_row(r, &row, &schema),
+                Ok(Value::Bool(true))
+            ) {
+                let columns: Vec<String> = self
+                    .build_select_columns(&stmt.columns, &schema)
+                    .unwrap_or_default();
+                return Ok(Some(StreamingQueryResult::SelectReady {
+                    columns,
+                    rows: vec![],
+                }));
+            }
+        }
         // Build output: SELECT * → full row; SELECT col1, col2 → project.
         let columns: Vec<String> = self
             .build_select_columns(&stmt.columns, &schema)
             .unwrap_or_default();
-        let result_row: Vec<Value> = if stmt
-            .columns
-            .iter()
-            .any(|c| matches!(c, crate::sql::ast::SelectColumn::Star))
-        {
-            row
-        } else {
-            // Project requested columns.
-            let positions: Vec<usize> = Self::resolve_select_positions(&stmt.columns, &schema)
-                .unwrap_or_else(|| (0..schema.columns.len()).collect());
-            positions
-                .iter()
-                .map(|&p| row.get(p).cloned().unwrap_or(Value::Null))
-                .collect()
-        };
+        // Project requested columns (lone `*` → the whole row; expressions are
+        // evaluated on the fetched row, like every other projection path).
+        let result_row: Vec<Value> =
+            Self::project_row_direct_checked(&row, &stmt.columns, &columns, &schema)?;
         // 🔑 OFFSET 语义: 单行结果也可能被整体跳过 — `WHERE id = 1 …
         // OFFSET 3` 应返回 0 行 (此前点查快路径忽略 OFFSET, fuzz seed 14
         // 差分对拍 SQLite 抓出)。
@@ -9510,6 +10469,7 @@ impl QueryExecutor {
         let mut positions = Vec::with_capacity(select_cols.len());
         for col in select_cols {
             match col {
+                SelectColumn::QualifiedStar(_) => return None,
                 SelectColumn::Star => return None,
                 SelectColumn::Expr(_, _) => return None,
                 SelectColumn::Column(name) | SelectColumn::ColumnWithAlias(name, _) => {
@@ -9523,6 +10483,30 @@ impl QueryExecutor {
             }
         }
         Some(positions)
+    }
+
+    /// SELECT 列表里一项的结果列名（没起别名时的约定）:
+    /// * 列 —— 照书写的名字
+    /// * 含聚合的表达式 —— SQL 文本（`COUNT(*)`、`SUM(id)`、`SUM(v) + 1`），与
+    ///   向量化路径、JOIN 路径、分组路径一致。此前关闭向量化执行器时，同一条
+    ///   `SELECT COUNT(*) FROM t` 的列名从 "COUNT(*)" 变成 "expr_0"
+    /// * 其余表达式 —— `expr_<SELECT 序号>`
+    ///
+    /// 🔴 通用投影路径（单表与 JOIN）此前给最后一种用的是表达式的 Debug 转储
+    /// （`BinaryOp { left: Column("t.id"), op: Add, … }`）。各条路径共用这一个
+    /// 函数，同一个查询的列名不再随执行路径变。
+    fn default_select_column_name(col: &SelectColumn, idx: usize) -> String {
+        match col {
+            SelectColumn::Column(name) => name.clone(),
+            SelectColumn::ColumnWithAlias(_, alias) => alias.clone(),
+            SelectColumn::Expr(_, Some(alias)) => alias.clone(),
+            SelectColumn::Expr(e, None) if Self::is_aggregate_expr(e) => {
+                Self::expr_to_column_name(e)
+            }
+            SelectColumn::Expr(_, None) => format!("expr_{}", idx),
+            SelectColumn::QualifiedStar(q) => format!("{}.*", q),
+            SelectColumn::Star => "*".to_string(),
+        }
     }
 
     /// 🔧 Helper: 构建 SELECT 列列表
@@ -9539,26 +10523,36 @@ impl QueryExecutor {
             select_cols
                 .iter()
                 .enumerate()
-                .map(|(idx, col)| match col {
-                    SelectColumn::Column(name) => name.clone(),
-                    SelectColumn::ColumnWithAlias(_, alias) => alias.clone(),
-                    SelectColumn::Expr(_, Some(alias)) => alias.clone(),
-                    // 🔴 顶层聚合调用按 SQL 文本命名（`COUNT(*)`、`SUM(id)`）
-                    // —— 与向量化路径、JOIN 路径、分组路径的命名一致。此前
-                    // 一律 `expr_N`: 关闭向量化执行器时，同一条
-                    // `SELECT COUNT(*) FROM t` 的列名从 "COUNT(*)" 变成
-                    // "expr_0"。嵌在算术式里的聚合（`SUM(x) + 1`）保持原约定。
-                    SelectColumn::Expr(e, None)
-                        if matches!(e, Expr::FunctionCall { .. }) && Self::is_aggregate_expr(e) =>
-                    {
-                        Self::expr_to_column_name(e)
-                    }
-                    SelectColumn::Expr(_, None) => format!("expr_{}", idx),
-                    SelectColumn::Star => "*".to_string(),
-                })
+                .map(|(idx, col)| Self::default_select_column_name(col, idx))
                 .collect()
         };
         Ok(columns)
+    }
+
+    /// `ORDER BY <名字>` 是不是"按 SELECT 里同一个表列排序"。
+    ///
+    /// ORDER BY 的名字先按输出列解析（别名优先于同名的表列，与 `apply_order_by` /
+    /// `try_sort_projected` 一致）：`SELECT g AS id FROM t ORDER BY id` 排的是输出
+    /// 列 g。各条 top-k 快路径只认表列位置 —— 名字命中一个输出列、而那一项不是
+    /// 同一个表列（别名指向别的列或表达式）时返回 false，由调用方放弃快路径，
+    /// 交给按输出列排序的通用路径。此前这类查询带 LIMIT 与不带 LIMIT 结果不同
+    /// （带 LIMIT 按表列 id 取前 k 行）。
+    pub(crate) fn order_by_names_output_column(stmt: &SelectStmt, cn: &str) -> bool {
+        // 带表名限定的名字（`ORDER BY t.g`）指的就是表列，不参与输出列解析。
+        if cn.contains('.') {
+            return true;
+        }
+        let bare = cn;
+        match stmt.columns.iter().position(|sc| {
+            let name = Self::default_select_column_name(sc, 0);
+            name == cn || name.rsplit('.').next().unwrap_or(&name) == bare
+        }) {
+            Some(i) => {
+                matches!(&stmt.columns[i], SelectColumn::Column(c)
+                    if c.rsplit('.').next().unwrap_or(c) == bare)
+            }
+            None => true,
+        }
     }
 
     /// 🔧 Static helper for row projection (used in closures)
@@ -9964,7 +10958,12 @@ impl QueryExecutor {
                     },
                     Value::Float(f) => Ok(Value::Float(f.abs())),
                     Value::Null => Ok(Value::Null),
-                    _ => Ok(Value::Null),
+                    // 与完整求值器一致（`SUM(ABS(text_col))` 报的就是这个错）;
+                    // 此前这里是 NULL —— 同一个类型错误，SELECT 给 NULL、聚合
+                    // 报错。
+                    _ => Err(MoteDBError::TypeError(
+                        "abs() requires numeric argument".to_string(),
+                    )),
                 }
             }
             "coalesce" => {
@@ -10488,42 +11487,13 @@ impl QueryExecutor {
                     }
                     "abs" | "round" | "floor" | "ceil" | "log" | "ln" | "log10" | "sqrt"
                     | "exp" => {
-                        let val = Self::eval_expr_simple(&args[0], row)?;
-                        match val {
-                            Value::Integer(i) => match fname.as_str() {
-                                "abs" => match i.checked_abs() {
-                                    Some(n) => Ok(Value::Integer(n)),
-                                    None => Ok(Value::Float(-(i as f64))),
-                                },
-                                _ => {
-                                    let f = i as f64;
-                                    Ok(Value::Float(match fname.as_str() {
-                                        "round" => crate::sql::evaluator::round_f64_half_away(f, 0),
-                                        "floor" => f.floor(),
-                                        "ceil" => f.ceil(),
-                                        "log" | "log10" => f.log10(),
-                                        "ln" => f.ln(),
-                                        "sqrt" => f.sqrt(),
-                                        "exp" => f.exp(),
-                                        _ => f,
-                                    }))
-                                }
-                            },
-                            Value::Float(f) => match fname.as_str() {
-                                "abs" => Ok(Value::Float(f.abs())),
-                                "round" => Ok(Value::Float(
-                                    crate::sql::evaluator::round_f64_half_away(f, 0),
-                                )),
-                                "floor" => Ok(Value::Float(f.floor())),
-                                "ceil" => Ok(Value::Float(f.ceil())),
-                                "log" | "log10" => Ok(Value::Float(f.log10())),
-                                "ln" => Ok(Value::Float(f.ln())),
-                                "sqrt" => Ok(Value::Float(f.sqrt())),
-                                "exp" => Ok(Value::Float(f.exp())),
-                                _ => Ok(Value::Float(f)),
-                            },
-                            _ => Ok(Value::Null),
-                        }
+                        // 🔑 数学函数交给完整求值器（evaluator.rs），与 SELECT 里的
+                        // 同一个函数同一套规则。此前这里自带一份实现: FLOOR/CEIL 给
+                        // 浮点（完整求值器给整数）、ROUND(x, 2) 丢掉第二个参数、
+                        // SQRT(负数) / LN(0) 给 NaN / -inf（完整求值器给 NULL）、
+                        // 文本参数给 NULL 而不是类型错误 —— `WHERE FLOOR(f) = 2`
+                        // 与 `SELECT FLOOR(f)` 是两种语义。
+                        MATH_FALLBACK_EVALUATOR.with(|ev| ev.borrow().eval(expr, row))
                     }
                     _ => Err(MoteDBError::Query(format!(
                         "eval_expr_simple: unsupported function: {}",
@@ -11648,6 +12618,32 @@ impl QueryExecutor {
         }
     }
 
+    /// `eval_expr_on_row` 报的是"这个形状我不认识"（而不是求值出错）。
+    fn is_unsupported_positional_expr(err: &MoteDBError) -> bool {
+        matches!(err, MoteDBError::Query(m) if m.starts_with("eval_expr_on_row: unsupported expression"))
+    }
+
+    /// SELECT 投影里给一个表达式求值（位置行）。位置求值器不认识的形状交给
+    /// 完整的 SqlRow 求值器; 求值出错（类型错误、除零、列不存在）照常返回错误。
+    ///
+    /// 🔴 此前调用方把这两类都掩成 NULL: `SELECT +g`（一元加号，位置求值器
+    /// 没有这一臂）每一行都是 NULL; `SELECT -text_col` 本该报的
+    /// "Cannot negate non-numeric value" 变成了整列 NULL。
+    fn eval_projected_expr(
+        &self,
+        expr: &Expr,
+        row: &[Value],
+        schema: &TableSchema,
+    ) -> Result<Value> {
+        match Self::eval_expr_on_row(expr, row, schema) {
+            Err(err) if Self::is_unsupported_positional_expr(&err) => {
+                let sql_row = row_values_to_sql_row(row, schema)?;
+                self.evaluator.eval(expr, &sql_row)
+            }
+            other => other,
+        }
+    }
+
     /// Evaluate expression directly on Vec<Value> using schema positions.
     /// Bypasses HashMap creation entirely.
     pub(crate) fn eval_expr_on_row(
@@ -11768,6 +12764,13 @@ impl QueryExecutor {
                     Ok(Value::Bool(!Self::is_truthy(&v)))
                 }
             }
+            // 🔴 一元加号原样返回操作数。此前没有这一臂，落到函数末尾的
+            // "unsupported expression"，而投影路径把这类错误掩成 NULL ——
+            // `SELECT +g` 每一行都是 NULL（两种执行器模式下都是）。
+            Expr::UnaryOp {
+                op: UnaryOperator::Plus,
+                expr: inner,
+            } => Self::eval_expr_on_row(inner, row, schema),
             Expr::UnaryOp {
                 op: UnaryOperator::Minus,
                 expr: inner,
@@ -12011,30 +13014,60 @@ impl QueryExecutor {
     pub(crate) fn expr_to_column_name(expr: &Expr) -> String {
         match expr {
             Expr::Column(name) => name.clone(),
-            Expr::Literal(v) => format!("{:?}", v),
-            Expr::FunctionCall { name, args, .. } => {
-                let arg_str = if args.is_empty() {
-                    "*".to_string()
-                } else {
-                    args.iter()
-                        .map(Self::expr_to_column_name)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                };
-                format!("{}({})", name.to_uppercase(), arg_str)
-            }
-            Expr::BinaryOp { left, op, right } => {
-                format!(
-                    "{} {:?} {}",
-                    Self::expr_to_column_name(left),
-                    op,
-                    Self::expr_to_column_name(right)
-                )
-            }
-            Expr::UnaryOp { op, expr } => {
-                format!("{:?}{}", op, Self::expr_to_column_name(expr))
+            Expr::FunctionCall {
+                name,
+                args,
+                distinct,
+                ..
+            } => Self::function_call_name(name, *distinct, args),
+            Expr::Literal(v) => literal_column_name(v),
+            Expr::BinaryOp { left, op, right } => format!(
+                "{} {} {}",
+                Self::expr_to_column_name(left),
+                binary_operator_sql(op),
+                Self::expr_to_column_name(right)
+            ),
+            Expr::UnaryOp { op, expr } => match op {
+                UnaryOperator::Minus => format!("-{}", Self::expr_to_column_name(expr)),
+                UnaryOperator::Plus => format!("+{}", Self::expr_to_column_name(expr)),
+                UnaryOperator::Not => format!("NOT {}", Self::expr_to_column_name(expr)),
+            },
+            Expr::Case { whens, else_expr } => {
+                let mut name = String::from("CASE");
+                for (cond, value) in whens {
+                    name.push_str(&format!(
+                        " WHEN {} THEN {}",
+                        Self::expr_to_column_name(cond),
+                        Self::expr_to_column_name(value)
+                    ));
+                }
+                if let Some(e) = else_expr {
+                    name.push_str(&format!(" ELSE {}", Self::expr_to_column_name(e)));
+                }
+                name.push_str(" END");
+                name
             }
             _ => format!("{:?}", expr),
+        }
+    }
+
+    /// `FUNC(a, b)` — `FUNC(DISTINCT a)` when the call is distinct. This is
+    /// both the result column name of a function call and the key HAVING /
+    /// ORDER BY look a pre-computed aggregate up by; both sides go through
+    /// here, so `COUNT(g)` and `COUNT(DISTINCT g)` never share a name.
+    pub(crate) fn function_call_name(name: &str, distinct: bool, args: &[Expr]) -> String {
+        let arg_str = if args.is_empty() {
+            "*".to_string()
+        } else {
+            args.iter()
+                .map(Self::expr_to_column_name)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        if distinct {
+            format!("{}(DISTINCT {})", name.to_uppercase(), arg_str)
+        } else {
+            format!("{}({})", name.to_uppercase(), arg_str)
         }
     }
 
@@ -12043,11 +13076,11 @@ impl QueryExecutor {
         select_cols: &[SelectColumn],
         columns: &[String],
         schema: &TableSchema,
-    ) -> Vec<Value> {
+    ) -> Result<Vec<Value>> {
         if select_cols.len() == 1 && matches!(select_cols[0], SelectColumn::Star) {
             // SELECT * - 按 schema 顺序返回所有列
             let table_name = schema.name.as_str();
-            schema
+            let row: Vec<Value> = schema
                 .columns
                 .iter()
                 .map(|col_def| {
@@ -12061,32 +13094,28 @@ impl QueryExecutor {
                         }
                     })
                 })
-                .collect()
-        } else {
-            // 显式列名
-            columns
-                .iter()
-                .zip(select_cols.iter())
-                .map(|(_alias, col_spec)| {
-                    match col_spec {
-                        SelectColumn::Column(name) => {
-                            sql_row.get(name).cloned().unwrap_or(Value::Null)
-                        }
-                        SelectColumn::ColumnWithAlias(name, _) => {
-                            sql_row.get(name).cloned().unwrap_or(Value::Null)
-                        }
-                        SelectColumn::Star => Value::Null,
-                        SelectColumn::Expr(expr, _) => {
-                            // Evaluate expression against the SQL row
-                            match Self::eval_expr_simple(expr, sql_row) {
-                                Ok(v) => v,
-                                Err(_) => Value::Null,
-                            }
-                        }
-                    }
-                })
-                .collect()
+                .collect();
+            return Ok(row);
         }
+        // 显式列名。列与表达式都走 eval_expr_simple: 写错的列名报
+        // ColumnNotFound（此前是一列 NULL），求值出错照常返回错误（此前
+        // 掩成 NULL —— `SELECT id, 1 / 0` 在这条路径上给出 NULL 而不是报错）。
+        columns
+            .iter()
+            .zip(select_cols.iter())
+            .map(|(_alias, col_spec)| match col_spec {
+                SelectColumn::Column(name) | SelectColumn::ColumnWithAlias(name, _) => {
+                    Self::eval_expr_simple(&Expr::Column(name.clone()), sql_row)
+                }
+                SelectColumn::Expr(expr, _) => Self::eval_expr_simple(expr, sql_row),
+                SelectColumn::Star => Err(MoteDBError::Query(
+                    "SELECT * is not supported here".to_string(),
+                )),
+                SelectColumn::QualifiedStar(_) => Err(MoteDBError::Query(
+                    "SELECT t.* is not supported here".to_string(),
+                )),
+            })
+            .collect()
     }
 
     /// 🚀 P0 Optimization: Direct row projection (skips HashMap conversion)
@@ -12147,6 +13176,11 @@ impl QueryExecutor {
                             .get_column_position(lookup_name)
                             .and_then(|pos| row.get(pos).cloned())
                             .unwrap_or(Value::Null)
+                    }
+                    SelectColumn::QualifiedStar(_) => {
+                        return Err(MoteDBError::Query(
+                            "SELECT t.* is not supported here".into(),
+                        ))
                     }
                     SelectColumn::Star => Value::Null,
                     // 🔑 Propagate evaluation errors instead of silently
@@ -12227,8 +13261,673 @@ impl QueryExecutor {
         })
     }
 
+    /// 🔴 GROUP BY + `ORDER BY <表达式>`: 分组结果上没有"原来的行"可供求值，
+    /// 排序键只能来自输出列。SELECT 列表里没有同一个表达式时 ——
+    /// `ORDER BY SUM(v) * 2`、`ORDER BY ROUND(AVG(v), 2)`、`ORDER BY g * 2`、
+    /// `ORDER BY s * 2`（`s` 是 SELECT 别名）…… —— 此前一律报
+    /// "ORDER BY expression … is not in the GROUP BY or SELECT list"
+    /// （两种执行器模式下都是）。
+    ///
+    /// 现在把这样的 ORDER BY 表达式（先换成它引用的 SELECT 别名所指的表达式）
+    /// 作为隐藏列追加到 SELECT 末尾一起求值，ORDER BY 改指这个隐藏列; 调用方
+    /// 在排完序之后把隐藏列摘掉。不在 SELECT 列表里的单个聚合调用
+    /// （`ORDER BY SUM(v)`）同样走这里 —— 单表上有各自的快路径，但 JOIN 后
+    /// 分组的查询此前落到通用路径上报同一句错。
+    ///
+    /// 🔴 对不上任何输出列的列名也走这里: `SELECT g AS k FROM t GROUP BY g
+    /// ORDER BY g` —— 分组键在 SELECT 里改了名，按原名排序时通用路径把它落到
+    /// "配对的那一行输入"上取值（第 i 个输出组配的是第 i 行输入，属于别的组），
+    /// 排序键是错的: 结果不有序，`ORDER BY c DESC, g LIMIT 3` 的并列项每次取到
+    /// 不同的组（两种执行器模式下都是）。作为隐藏列它在组的代表行上求值。
+    /// 只有对得上输出列的列名与序号 / 常量不走这里。
+    ///
+    /// 返回 (改写后的语句, 隐藏列个数)。`SELECT DISTINCT` 不改写: 隐藏列会
+    /// 参与去重。
+    fn hoist_grouped_order_keys(stmt: &SelectStmt) -> Option<(SelectStmt, usize)> {
+        let group_by = stmt.group_by.as_ref()?;
+        if group_by.is_empty() || stmt.distinct || stmt.latest_by.is_some() {
+            return None;
+        }
+        let select_exprs: Vec<String> = stmt
+            .columns
+            .iter()
+            .filter_map(|c| match c {
+                SelectColumn::Expr(e, _) => Some(format!("{e:?}")),
+                _ => None,
+            })
+            .collect();
+        let alias_expr = |name: &str| -> Option<Expr> {
+            stmt.columns.iter().find_map(|c| match c {
+                SelectColumn::ColumnWithAlias(col, alias) if alias == name => {
+                    Some(Expr::Column(col.clone()))
+                }
+                SelectColumn::Expr(e, Some(alias)) if alias == name => Some(e.clone()),
+                _ => None,
+            })
+        };
+        let mut hoisted = stmt.clone();
+        let order_by = hoisted.order_by.as_mut()?;
+        let mut n_keys = 0usize;
+        for oe in order_by {
+            // 序号 / 常量按输出列解析; SELECT 列表里已有同一个表达式时直接用它。
+            if matches!(oe.expr, Expr::Literal(_))
+                || select_exprs.contains(&format!("{:?}", oe.expr))
+            {
+                continue;
+            }
+            // 列名能对上某个输出列（输出名或别名，去表前缀后比较）时也直接用它。
+            if let Expr::Column(name) = &oe.expr {
+                fn bare(s: &str) -> &str {
+                    s.rsplit('.').next().unwrap_or(s)
+                }
+                // 只看输出名: `g AS k` 的输出列叫 k，`ORDER BY g` 指的是列本身
+                // （它不再是输出列），要走隐藏列。
+                let is_output = stmt.columns.iter().any(|c| match c {
+                    SelectColumn::Column(c) => c == name || bare(c) == bare(name),
+                    SelectColumn::ColumnWithAlias(_, alias) => alias == name,
+                    SelectColumn::Expr(_, Some(alias)) => alias == name,
+                    SelectColumn::Expr(Expr::Column(c), None) => c == name || bare(c) == bare(name),
+                    _ => false,
+                });
+                if is_output {
+                    continue;
+                }
+            }
+            let key_expr = substitute_select_aliases(&oe.expr, &alias_expr);
+            let key_name = format!("__mote_order_key_{n_keys}");
+            // 恰好是一个列引用时按列选择项登记（与 `SELECT g AS k` 同一种节点）——
+            // 分组路径把这种节点当分组键取值; 包成表达式项会被当成"不在 GROUP BY
+            // 里的非聚合表达式"。
+            let key_col = match &key_expr {
+                Expr::Column(name) => SelectColumn::ColumnWithAlias(name.clone(), key_name.clone()),
+                _ => SelectColumn::Expr(key_expr, Some(key_name.clone())),
+            };
+            hoisted.columns.push(key_col);
+            oe.expr = Expr::Column(key_name);
+            n_keys += 1;
+        }
+        (n_keys > 0).then_some((hoisted, n_keys))
+    }
+
     /// Internal SELECT execution (takes &SelectStmt to allow reuse in subqueries)
+    /// `execute_select_internal` — with the GROUP BY result order applied
+    /// (see `sort_grouped_rows`). Every exit of the body, early returns
+    /// included, passes through here, so grouped results consumed as
+    /// subqueries are ordered the same way as top-level ones.
+    /// 🔴 `*` 与别的项并列时的结果。
+    ///
+    /// `SELECT *, id + 1 AS n FROM t`、`SELECT *, BM25_SCORE(…) AS score FROM …`
+    /// （文档里的写法）、`SELECT t.*, d.label FROM t JOIN d …`。此前没有哪条
+    /// 路径展开这样的 `*`: 结果的列名是 `["*", "n"]`，而每行的值只有星号
+    /// 覆盖的那几列 —— `n` 整列丢失，`SELECT *, 1 / 0 AS x` 里的表达式根本
+    /// 不求值; 当成派生表再取 `n`，取到的是第一列的值; JOIN 上 `*` 是一列
+    /// NULL。`t.*` 则是解析错误。
+    ///
+    /// 现在在两个 SELECT 入口各做一次: 与其他项并列的 `*`、以及每个 `t.*`，
+    /// 按 FROM 里的顺序换成它覆盖的那些列，之后所有执行路径看到的都是普通
+    /// 的列项。单独一个 `*`（`SELECT * FROM t`）保持原样 —— 各条路径对它的
+    /// 处理是对的，快路径也依赖这个形状。
+    fn expand_stars(&self, stmt: &SelectStmt) -> Result<Option<SelectStmt>> {
+        // GROUP BY 查询保持原样: `SELECT *, COUNT(*) … GROUP BY g` 此前报
+        // "SELECT * not allowed with GROUP BY"，展开成具体列反而会让不该出现
+        // 的非聚合列跟着结果出来。
+        let needs_expansion = stmt.group_by.as_ref().is_none_or(|g| g.is_empty())
+            && stmt.columns.iter().any(|c| match c {
+                SelectColumn::Star => stmt.columns.len() > 1,
+                SelectColumn::QualifiedStar(_) => true,
+                _ => false,
+            });
+        if !needs_expansion {
+            return Ok(None);
+        }
+        let Some(from) = stmt.from.as_ref() else {
+            return Ok(None);
+        };
+        let sources = self.star_sources(from)?;
+        fn base(col: &str) -> &str {
+            let pos = col.rfind('.').map_or(0, |p| p + 1);
+            &col[pos..]
+        }
+        let same_name = |a: &str, b: &str| a == b || a.eq_ignore_ascii_case(b);
+        let mut columns: Vec<SelectColumn> = Vec::with_capacity(stmt.columns.len());
+        for col in &stmt.columns {
+            match col {
+                // FROM 只有一个数据源: 列名照 `SELECT *` 的来（不带前缀）——
+                // 表就是它的列名，派生表 / 表函数 / CTE 是输出列名去掉前缀
+                // 后的名字。JOIN: 每一列带上表名或别名前缀，自连接时两边
+                // 的列才分得开（输出列名由各条路径按 JOIN 的约定去掉前缀）
+                SelectColumn::Star if sources.len() == 1 => {
+                    columns.extend(
+                        sources[0]
+                            .1
+                            .iter()
+                            .map(|c| SelectColumn::Column(base(c).to_string())),
+                    );
+                }
+                SelectColumn::Star => {
+                    for (qualifier, cols) in &sources {
+                        columns.extend(
+                            cols.iter()
+                                .map(|c| SelectColumn::Column(format!("{qualifier}.{}", base(c)))),
+                        );
+                    }
+                }
+                SelectColumn::QualifiedStar(q) => {
+                    let source = sources.iter().find(|(qualifier, _)| {
+                        same_name(qualifier, q)
+                            || qualifier
+                                .rsplit('.')
+                                .next()
+                                .is_some_and(|n| same_name(n, q))
+                            || q.rsplit('.')
+                                .next()
+                                .is_some_and(|n| same_name(n, qualifier))
+                    });
+                    let Some((qualifier, cols)) = source else {
+                        return Err(MoteDBError::Query(format!(
+                            "SELECT {q}.*: no table or alias named '{q}' in FROM"
+                        )));
+                    };
+                    if sources.len() == 1 {
+                        columns.extend(
+                            cols.iter()
+                                .map(|c| SelectColumn::Column(base(c).to_string())),
+                        );
+                    } else {
+                        columns.extend(
+                            cols.iter()
+                                .map(|c| SelectColumn::Column(format!("{qualifier}.{}", base(c)))),
+                        );
+                    }
+                }
+                other => columns.push(other.clone()),
+            }
+        }
+        let mut expanded = stmt.clone();
+        expanded.columns = columns;
+        Ok(Some(expanded))
+    }
+
+    /// `expand_stars` 的数据源: FROM 里每个叶子（表 / 派生表 / 表函数）的
+    /// 限定名（别名，没有别名就是表名）和它输出的列名。JOIN 按从左到右的
+    /// 顺序拼接。
+    fn star_sources(&self, from: &TableRef) -> Result<Vec<(String, Vec<String>)>> {
+        match from {
+            TableRef::Table { name, alias } => {
+                let qualifier = alias.clone().unwrap_or_else(|| name.clone());
+                let schema = self.db.get_table_schema(name)?;
+                Ok(vec![(
+                    qualifier,
+                    schema.visible_columns().map(|c| c.name.clone()).collect(),
+                )])
+            }
+            TableRef::Join { left, right, .. } => {
+                let mut sources = self.star_sources(left)?;
+                sources.extend(self.star_sources(right)?);
+                Ok(sources)
+            }
+            // 派生表 / 表函数的列名只有执行了才知道。这两个形状 + 混合星号
+            // 很少见，多执行一次换取正确结果。
+            TableRef::Subquery { query, alias } => {
+                let cols =
+                    Self::star_source_columns(&self.execute_from_subquery_statement(query)?)?;
+                Ok(vec![(alias.clone(), cols)])
+            }
+            TableRef::TableFn { name, args } => {
+                let cols = Self::star_source_columns(&self.execute_table_fn(name, args)?)?;
+                Ok(vec![(name.clone(), cols)])
+            }
+        }
+    }
+
+    fn star_source_columns(result: &QueryResult) -> Result<Vec<String>> {
+        match result {
+            QueryResult::Select { columns, .. } => Ok(columns.clone()),
+            _ => Err(MoteDBError::Query(
+                "SELECT * with other select items: the FROM clause must produce rows".into(),
+            )),
+        }
+    }
+
+    /// 🔴 `GROUP BY` 的分组键不在 SELECT 列表里。
+    ///
+    /// * **不是列的表达式**（`SELECT COUNT(*) FROM t GROUP BY g % 2`、`GROUP BY
+    ///   UPPER(name)`）直接报 "Column not found": 分组项只按文本去对 SELECT 里的
+    ///   表达式，对不上就当成列名去找。两种执行器模式下都是如此，已发布的
+    ///   0.18.5 上同样复现
+    /// * **是列但不输出**（`SELECT COUNT(*) FROM t GROUP BY g`）时，默认顺序退化
+    ///   成按全部输出列排 —— 不是"按分组键升序"，而且输出列有并列时并列项
+    ///   之间还是哈希序
+    /// * **`GROUP BY 1` 被当成常量 1**: `SELECT g, COUNT(*) FROM t GROUP BY 1` 把整张
+    ///   表合成一组（SQL 里 `1` 指第 1 个 SELECT 项）
+    ///
+    /// 现在把这样的分组键（列、表达式、序号）作为隐藏列（`__mote_group_key_N`）
+    /// 加到 SELECT 列表末尾，GROUP BY 改成引用这个别名 —— 各条路径看到的就是最
+    /// 常见的 `SELECT k, COUNT(*) … GROUP BY k` 形状，默认顺序、LIMIT、快路径
+    /// 都照常成立; 返回前把隐藏列去掉（`strip_hidden_columns`）。表达式分组项在
+    /// 这里重新解析（`parse_group_key_expr`），其中的 SELECT 别名先替换成表达式。
+    ///
+    /// 🔴 带 ORDER BY 时排序值并列的组: `… GROUP BY g ORDER BY COUNT(*) DESC` 里
+    /// 行数相同的组此前按哈希序排，每次执行都不一样 —— `LIMIT 3` 每次取到的是
+    /// 不同的 3 个组。现在把分组键追加成 ORDER BY 最后几项（已在 ORDER BY 里的
+    /// 不重复加）: 每个组的分组键唯一，排序于是没有并列。
+    /// 一个分组项在 SELECT 列表里对应的输出名: 序号先换成它指的那一项; 其余按
+    /// 列、列的别名、表达式的别名或 SQL 文本去找。`SELECT g AS k … GROUP BY g` 指向
+    /// 输出列 `k`。对不上任何输出列时返回 None。
+    fn group_item_output_column(stmt: &SelectStmt, item: &str) -> Option<String> {
+        if let Some(n) = Self::group_by_ordinal(item) {
+            return Self::output_name_of(stmt, n);
+        }
+        fn bare(s: &str) -> &str {
+            s.rsplit('.').next().unwrap_or(s)
+        }
+        let same = |a: &str, b: &str| a == b || bare(a) == bare(b);
+        stmt.columns.iter().find_map(|c| {
+            let hit = match c {
+                SelectColumn::Column(c) => same(c, item),
+                SelectColumn::ColumnWithAlias(c, alias) => alias == item || same(c, item),
+                SelectColumn::Expr(e, Some(alias)) => {
+                    alias == item || Self::expr_to_column_name(e) == item
+                }
+                SelectColumn::Expr(e, None) => Self::expr_to_column_name(e) == item,
+                _ => false,
+            };
+            hit.then(|| Self::column_output_name(c)).flatten()
+        })
+    }
+
+    fn hoist_group_by_keys(stmt: &SelectStmt) -> Option<(SelectStmt, usize)> {
+        let group_by = stmt.group_by.as_ref()?;
+        if group_by.is_empty() || stmt.distinct || stmt.latest_by.is_some() {
+            return None;
+        }
+        if stmt.from.is_none() || stmt.columns.iter().any(|c| matches!(c, SelectColumn::Star)) {
+            return None;
+        }
+        fn bare(s: &str) -> &str {
+            s.rsplit('.').next().unwrap_or(s)
+        }
+        // 一个 SELECT 项的输出名
+        let output_of = Self::column_output_name;
+        let output_name = |item: &str| Self::group_item_output_column(stmt, item);
+        // 指向某个输出列的排序项: 无别名的表达式项用它自己的表达式（与 SELECT 里
+        // 一模一样的表达式，各条路径本来就认），其余用输出列名
+        let term_for_output = |name: &str| -> Expr {
+            match stmt
+                .columns
+                .iter()
+                .find(|c| output_of(c).as_deref() == Some(name))
+            {
+                Some(SelectColumn::Expr(e, None)) => e.clone(),
+                _ => Expr::Column(name.to_string()),
+            }
+        };
+        let alias_expr = |name: &str| -> Option<Expr> {
+            stmt.columns.iter().find_map(|c| match c {
+                SelectColumn::ColumnWithAlias(col, alias) if alias == name => {
+                    Some(Expr::Column(col.clone()))
+                }
+                SelectColumn::Expr(e, Some(alias)) if alias == name => Some(e.clone()),
+                _ => None,
+            })
+        };
+        let mut hoisted = stmt.clone();
+        let mut n_keys = 0usize;
+        let mut changed = false;
+        // 每个分组项追加到 ORDER BY 里时要用的排序项
+        let mut tie_terms: Vec<Expr> = Vec::with_capacity(group_by.len());
+        for item in group_by {
+            match output_name(item) {
+                Some(name) => {
+                    // `GROUP BY 1` 换成它指的那一项的输出名（列名 / 别名 / 表达式
+                    // 的 SQL 文本）—— 各条路径按名字找得到
+                    if Self::group_by_ordinal(item).is_some() {
+                        let items = hoisted.group_by.as_mut()?;
+                        let pos = items.iter().position(|x| x == item)?;
+                        items[pos] = name.clone();
+                        changed = true;
+                    }
+                    tie_terms.push(term_for_output(&name));
+                }
+                None => {
+                    let expr = Self::parse_group_key_expr(item, &stmt.columns)?;
+                    let expr = substitute_select_aliases(&expr, &alias_expr);
+                    let key_name = format!("__mote_group_key_{n_keys}");
+                    // 恰好是一个列引用时按列选择项登记（与 `SELECT g AS k` 同一种
+                    // 节点）; 其余是带别名的表达式项
+                    let key_col = match &expr {
+                        Expr::Column(name) => {
+                            SelectColumn::ColumnWithAlias(name.clone(), key_name.clone())
+                        }
+                        _ => SelectColumn::Expr(expr, Some(key_name.clone())),
+                    };
+                    let group_by = hoisted.group_by.as_mut()?;
+                    let pos = group_by.iter().position(|g| g == item)?;
+                    group_by[pos] = key_name.clone();
+                    hoisted.columns.push(key_col);
+                    n_keys += 1;
+                    tie_terms.push(Expr::Column(key_name));
+                    changed = true;
+                }
+            }
+        }
+        if let Some(order_by) = hoisted.order_by.as_mut() {
+            if !order_by.is_empty() {
+                // 已在 ORDER BY 里的排序项（按它指向的输出列认）不重复加
+                let present: Vec<String> = order_by
+                    .iter()
+                    .map(|ob| match &ob.expr {
+                        Expr::Column(name) => bare(name).to_string(),
+                        Expr::Literal(Value::Integer(n)) => usize::try_from(*n)
+                            .ok()
+                            .and_then(|n| Self::output_name_of(stmt, n))
+                            .map(|name| bare(&name).to_string())
+                            .unwrap_or_default(),
+                        other => format!("{other:?}"),
+                    })
+                    .collect();
+                for expr in tie_terms {
+                    let identity = match &expr {
+                        Expr::Column(name) => bare(name).to_string(),
+                        other => format!("{other:?}"),
+                    };
+                    if !present.contains(&identity) {
+                        order_by.push(OrderByExpr {
+                            expr,
+                            asc: true,
+                            nulls_first: None,
+                        });
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed.then_some((hoisted, n_keys))
+    }
+
+    /// SELECT 列表第 `n` 项（序号从 1 起）的输出名; 聚合项与 `*` 没有可以当
+    /// 分组键的输出名。
+    fn output_name_of(stmt: &SelectStmt, n: usize) -> Option<String> {
+        Self::column_output_name(stmt.columns.get(n.checked_sub(1)?)?)
+    }
+
+    /// 一个可以当分组键的 SELECT 项的输出名（聚合项与 `*` 返回 `None`）。
+    fn column_output_name(c: &SelectColumn) -> Option<String> {
+        Some(match c {
+            SelectColumn::Column(name) => name.clone(),
+            SelectColumn::ColumnWithAlias(_, alias) => alias.clone(),
+            SelectColumn::Expr(e, Some(alias)) if !Self::is_aggregate_expr(e) => alias.clone(),
+            SelectColumn::Expr(e, None) if !Self::is_aggregate_expr(e) => {
+                Self::expr_to_column_name(e)
+            }
+            _ => return None,
+        })
+    }
+
+    /// 把一个 GROUP BY 项的文本解析成表达式。解析不了（或不是一个单独的表达式
+    /// 项）返回 `None` —— 语句原样执行，沿用原有的报错。
+    fn parse_group_key_expr(item: &str, stmt_columns: &[SelectColumn]) -> Option<Expr> {
+        use crate::sql::lexer::Lexer;
+        use crate::sql::parser::Parser;
+        use crate::sql::token::TokenType;
+        let tokens = Lexer::new(item).tokenize().ok()?;
+        let types: Vec<TokenType> = tokens
+            .into_iter()
+            .map(|t| t.token_type)
+            .filter(|t| !matches!(t, TokenType::Eof))
+            .collect();
+        // 单独的标识符（可以带表前缀）是列引用
+        if matches!(
+            types.as_slice(),
+            [TokenType::Identifier(_)]
+                | [
+                    TokenType::Identifier(_),
+                    TokenType::Dot,
+                    TokenType::Identifier(_)
+                ]
+        ) {
+            return Some(Expr::Column(item.to_string()));
+        }
+        // `GROUP BY 2`: 序号，指 SELECT 列表里的第 2 项
+        if Self::group_by_ordinal(item).is_some() {
+            return Self::group_key_ordinal(item, stmt_columns);
+        }
+        let tokens = Lexer::new(&format!("SELECT {item}")).tokenize().ok()?;
+        let Statement::Select {
+            stmt: parsed, ctes, ..
+        } = Parser::new(tokens).parse().ok()?
+        else {
+            return None;
+        };
+        if !ctes.is_empty() || parsed.columns.len() != 1 {
+            return None;
+        }
+        match &parsed.columns[0] {
+            SelectColumn::Expr(e, None) => Some(e.clone()),
+            SelectColumn::Column(name) => Some(Expr::Column(name.clone())),
+            _ => None,
+        }
+    }
+
+    /// `GROUP BY 2` —— 第 2 个 SELECT 项的表达式（SQL 标准里的序号写法）。
+    fn group_key_ordinal(item: &str, stmt_columns: &[SelectColumn]) -> Option<Expr> {
+        let n = Self::group_by_ordinal(item)?;
+        match stmt_columns.get(n - 1)? {
+            SelectColumn::Column(name) => Some(Expr::Column(name.clone())),
+            SelectColumn::ColumnWithAlias(name, _) => Some(Expr::Column(name.clone())),
+            SelectColumn::Expr(e, _) if !Self::is_aggregate_expr(e) => Some(e.clone()),
+            _ => None,
+        }
+    }
+
+    /// 一个 GROUP BY 项是不是序号（`GROUP BY 2`）; 是就返回这个序号。
+    fn group_by_ordinal(item: &str) -> Option<usize> {
+        use crate::sql::lexer::Lexer;
+        use crate::sql::token::TokenType;
+        let tokens = Lexer::new(item).tokenize().ok()?;
+        let mut types = tokens.into_iter().map(|t| t.token_type);
+        let TokenType::PureInteger(n) = types.next()? else {
+            return None;
+        };
+        if types.any(|t| !matches!(t, TokenType::Eof)) {
+            return None;
+        }
+        usize::try_from(n).ok()
+    }
+
+    /// `GROUP BY <序号>` 指向的东西必须是 SELECT 列表里一个不是聚合的项。
+    /// 此前 `GROUP BY 1` 被当成常量 1（整张表合成一组），指向聚合时也是; 现在
+    /// 指向聚合、`*` 或超出范围都直接报错，错误信息里写明是哪一项。
+    fn check_group_by_ordinals(stmt: &SelectStmt) -> Result<()> {
+        for item in stmt.group_by.iter().flatten() {
+            let Some(n) = Self::group_by_ordinal(item) else {
+                continue;
+            };
+            let bad = |what: &str| {
+                Err(MoteDBError::Query(format!(
+                    "GROUP BY {n} refers to {what}: only a non-aggregate SELECT item can be grouped by"
+                )))
+            };
+            match stmt.columns.get(n.wrapping_sub(1)) {
+                None if n == 0 => {
+                    return Err(MoteDBError::Query(
+                        "GROUP BY 0: positions start at 1".to_string(),
+                    ));
+                }
+                None => {
+                    return Err(MoteDBError::Query(format!(
+                        "GROUP BY {n}: the SELECT list has {} item(s)",
+                        stmt.columns.len()
+                    )));
+                }
+                Some(SelectColumn::Star | SelectColumn::QualifiedStar(_)) => {
+                    return bad("`*`");
+                }
+                Some(SelectColumn::Expr(e, _)) if Self::is_aggregate_expr(e) => {
+                    return bad("an aggregate");
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     fn execute_select_internal(&self, stmt: &SelectStmt) -> Result<QueryResult> {
+        // 🔴 事务里对 FROM 的表有未提交写入时，聚合类语句改在叠加了本事务
+        // 写入的行集上执行（见 txn_overlay_select）。放在最前面：展开 `*`、
+        // 提升分组键这些改写会在换过的 FROM 上再做一遍。
+        if let Some(result) = self.txn_overlay_select(stmt, false)? {
+            return Ok(result);
+        }
+        let expanded_storage = self.expand_stars(stmt)?;
+        let stmt = expanded_storage.as_ref().unwrap_or(stmt);
+        Self::check_group_by_ordinals(stmt)?;
+        let hoisted_storage = Self::hoist_group_by_keys(stmt);
+        let (stmt, n_hidden) = match &hoisted_storage {
+            Some((hoisted, n)) => (hoisted, *n),
+            None => (stmt, 0),
+        };
+        let mut result = self.execute_select_internal_unordered(stmt)?;
+        // 默认分组序在去掉隐藏列**之前**排: 被提升的分组键此时还是输出列，
+        // 按它排就是"按分组键升序"
+        if let QueryResult::Select { columns, rows } = &mut result {
+            if Self::needs_group_order(stmt) {
+                Self::sort_grouped_rows(stmt, columns, rows);
+            }
+            strip_hidden_columns(columns, rows, n_hidden);
+        }
+        Ok(result)
+    }
+
+    /// 分页之前先给分组结果排上默认序: OFFSET / LIMIT 必须作用在排好序的组
+    /// 上 —— 各条分组路径都是先出哈希序的组再截断，截断之后再排（外层包装）
+    /// 取到的已经是哈希序里碰巧靠前的那些组了。带 ORDER BY 的查询不经过这里。
+    fn sort_grouped_rows_before_paging(
+        stmt: &SelectStmt,
+        columns: &[String],
+        rows: &mut [Vec<Value>],
+    ) {
+        if Self::needs_group_order(stmt) {
+            Self::sort_grouped_rows(stmt, columns, rows);
+        }
+    }
+
+    /// GROUP BY present, ORDER BY absent — the case `sort_grouped_rows` is for.
+    fn needs_group_order(stmt: &SelectStmt) -> bool {
+        stmt.group_by.as_ref().is_some_and(|g| !g.is_empty()) && stmt.order_by.is_none()
+    }
+
+    /// 🔴 GROUP BY 没有 ORDER BY 时的结果顺序。
+    ///
+    /// 分组是用哈希表做的，输出顺序就是哈希表的遍历顺序，而 std 的 HashMap
+    /// 每次执行都换一个随机哈希种子 —— 同一条查询每次执行的行序都不同
+    /// （实测 300 次执行 300 种顺序），`… GROUP BY g LIMIT 5` 每次取到的是
+    /// 不同的 5 个组。两种执行器模式下都是如此。
+    ///
+    /// 现在分组结果按分组列升序返回 —— 与"无 ORDER BY 的行按 key 升序"同一
+    /// 个约定; NULL 在最前（同升序 ORDER BY 的方言默认）。分组列不在 SELECT
+    /// 列表里时（`SELECT COUNT(*) FROM t GROUP BY g`）按全部输出列排序，
+    /// 顺序照样确定。带 ORDER BY 的查询不经过这里。
+    fn sort_grouped_rows(stmt: &SelectStmt, columns: &[String], rows: &mut [Vec<Value>]) {
+        if rows.len() < 2 || columns.is_empty() {
+            return;
+        }
+        fn bare(s: &str) -> &str {
+            s.rsplit('.').next().unwrap_or(s)
+        }
+        let same_column = |a: &str, b: &str| a == b || bare(a) == bare(b);
+        let mut key_pos: Vec<usize> =
+            Vec::with_capacity(stmt.group_by.as_ref().map_or(0, Vec::len));
+        for item in stmt.group_by.iter().flatten() {
+            // 分组项对应的输出列: 照书写的列名，或它的别名 / 表达式的别名 /
+            // SQL 文本（`SELECT g AS k … GROUP BY g` 排的是输出列 k）。此前只按
+            // 名字去对输出列，起了别名的分组键对不上 —— 不排序，行序就是各条
+            // 路径内部的哈希序。
+            match Self::group_item_output_column(stmt, item)
+                .and_then(|name| columns.iter().position(|c| same_column(c, &name)))
+            {
+                Some(p) => key_pos.push(p),
+                // 分组键不在输出列里（它作为隐藏列参与了执行，返回前已去掉）:
+                // 各条路径已经按它排好，这里保持原序 —— 此前改成按全部输出列
+                // 排，既不是"按分组键"，输出列有并列时并列项之间还是哈希序
+                None => return,
+            }
+        }
+        let mut order: Vec<usize> = (0..rows.len()).collect();
+        order.sort_by(|&a, &b| {
+            for &p in &key_pos {
+                let x = rows[a].get(p).unwrap_or(&Value::Null);
+                let y = rows[b].get(p).unwrap_or(&Value::Null);
+                let o = order_by_cmp(x, y);
+                if o != Ordering::Equal {
+                    return o;
+                }
+            }
+            Ordering::Equal
+        });
+        // 按置换搬动行缓冲（移动 Vec，不克隆值）: 新的 rows[i] 是旧的
+        // rows[order[i]]。先把每行的缓冲 take 出来，再按 order 放回。
+        let mut taken: Vec<Option<Vec<Value>>> =
+            rows.iter_mut().map(|r| Some(std::mem::take(r))).collect();
+        for (dst, src) in order.into_iter().enumerate() {
+            rows[dst] = taken[src].take().unwrap_or_default();
+        }
+    }
+
+    /// `sort_grouped_rows` for the streaming result shapes — the fast paths of
+    /// `execute_select_streaming_ref` return `SelectReady` / `SelectStreaming`
+    /// without going through `execute_select_internal`.
+    fn order_grouped_streaming(
+        &self,
+        stmt: &SelectStmt,
+        result: StreamingQueryResult,
+    ) -> Result<StreamingQueryResult> {
+        if !Self::needs_group_order(stmt) {
+            return Ok(result);
+        }
+        Ok(match result {
+            StreamingQueryResult::SelectReady { columns, mut rows } => {
+                Self::sort_grouped_rows(stmt, &columns, &mut rows);
+                StreamingQueryResult::SelectReady { columns, rows }
+            }
+            StreamingQueryResult::SelectStreaming {
+                columns,
+                rows,
+                order_by,
+                limit,
+                offset,
+                distinct,
+                max_result_rows,
+                size_hint,
+            } if order_by.is_none() => {
+                // 分组结果本来就是全部算完才输出的（每组一行）; 这里把迭代器
+                // 收拢成 Vec 再排序，其余子句照旧留给 materialize()。行数上限
+                // 此前是"取迭代器的前 N 行"，现在是"排好序的前 N 行"。
+                let mut materialized = Vec::with_capacity(size_hint.unwrap_or(1024));
+                for row in rows {
+                    materialized.push(row?);
+                }
+                Self::sort_grouped_rows(stmt, &columns, &mut materialized);
+                if let Some(max) = max_result_rows {
+                    materialized.truncate(max);
+                }
+                StreamingQueryResult::SelectStreaming {
+                    columns,
+                    rows: Box::new(materialized.into_iter().map(Ok)),
+                    order_by,
+                    limit,
+                    offset,
+                    distinct,
+                    max_result_rows,
+                    size_hint,
+                }
+            }
+            // 带 ORDER BY 的由 materialize() 排序; 列式结果只来自不带分组的扫描
+            other => other,
+        })
+    }
+
+    fn execute_select_internal_unordered(&self, stmt: &SelectStmt) -> Result<QueryResult> {
         // 🚀 Substitute bind parameters before executing
         let resolved_stmt;
         let stmt = if Self::contains_parameter_stmt(stmt) {
@@ -12242,6 +13941,28 @@ impl QueryExecutor {
         } else {
             stmt
         };
+        // 🔴 复合聚合（`COALESCE(SUM(x), 0)`、`SUM(a) + 1`、`… GROUP BY k` 配
+        // `SUM(a) * 2`）: 底层聚合走快路径，表达式 / HAVING / ORDER BY / LIMIT
+        // 在聚合结果上做 —— 此前整条走通用路径，把全部输入行物化一遍
+        // （见 executor::compound）。
+        if let Some(split) = Self::split_compound_aggregates(stmt) {
+            return self.execute_aggregate_split(&split);
+        }
+        if let Some((hoisted, n_keys)) = Self::hoist_grouped_order_keys(stmt) {
+            return match self.execute_select_internal_unordered(&hoisted)? {
+                QueryResult::Select { columns, rows } => Ok(QueryResult::Select {
+                    columns: columns[..columns.len().saturating_sub(n_keys)].to_vec(),
+                    rows: rows
+                        .into_iter()
+                        .map(|mut row| {
+                            row.truncate(row.len().saturating_sub(n_keys));
+                            row
+                        })
+                        .collect(),
+                }),
+                other => Ok(other),
+            };
+        }
         // 🔖 B5: FROM <continuous view> → 注册其惰性刷新的物化行（作为
         // 物化 CTE），继续通用路径——execute_from_with_limit 优先从
         // MATERIALIZED_CTES 解析。（在 WHERE 校验之前——cv 不是 registry 表。）
@@ -12368,11 +14089,17 @@ impl QueryExecutor {
 
             // Always compute column names (even when 0 rows) for metadata consistency.
             let mut column_names = Vec::new();
-            for col in &stmt.columns {
+            for (idx, col) in stmt.columns.iter().enumerate() {
                 match col {
-                    SelectColumn::Expr(expr, alias) => {
-                        let col_name = alias.clone().unwrap_or_else(|| format!("{:?}", expr));
-                        column_names.push(col_name);
+                    SelectColumn::Expr(..) => {
+                        // 同一条约定（expr_N），此前是无 FROM 的 SELECT 独有的
+                        // Debug 转储列名（`Literal(Integer(1))`）
+                        column_names.push(Self::default_select_column_name(col, idx));
+                    }
+                    SelectColumn::QualifiedStar(_) => {
+                        return Err(MoteDBError::InvalidArgument(
+                            "SELECT t.* requires a FROM clause".to_string(),
+                        ));
                     }
                     SelectColumn::Star => {
                         return Err(MoteDBError::InvalidArgument(
@@ -12888,12 +14615,17 @@ impl QueryExecutor {
         // 🔑 Nor for LATEST BY (same rule as 1c above): this path has no
         // latest-per-group fold — it returned every matching row for
         // `… WHERE sensor='s1' LATEST BY sensor` (Round-12c E2E).
+        // 🔴 FROM 是物化 CTE（递归 CTE、连续视图、事务叠加行集）时不走这里:
+        // try_positional_where 开头就 `get_table_schema(表名)?`，对不在 registry 里的
+        // 名字直接报 "Table '…' not found"。事务里带 MATCH 的普通查询（没有 ORDER
+        // BY / 聚合）正是这种形状 —— 改在叠加行集上执行之后整条查询报错。
         if stmt.where_clause.is_some()
             && stmt.group_by.is_none()
             && stmt.order_by.is_none()
             && stmt.latest_by.is_none()
             && !stmt.distinct
             && !self.has_aggregates(&stmt.columns)
+            && !from_is_materialized
         {
             if let TableRef::Table {
                 name: table_name, ..
@@ -13656,16 +15388,8 @@ impl QueryExecutor {
                             // this, the fall-through below evaluated SUM(v)
                             // against an arbitrary input row → wrong/constant
                             // sort key → non-deterministic group order.
-                            if let Expr::FunctionCall { name, args, .. } = &order.expr {
-                                let arg_str = args
-                                    .iter()
-                                    .map(|a| match a {
-                                        Expr::Column(c) => c.clone(),
-                                        e => format!("{:?}", e),
-                                    })
-                                    .collect::<Vec<_>>()
-                                    .join(", ");
-                                let ob_name = format!("{}({})", name.to_uppercase(), arg_str);
+                            if let Expr::FunctionCall { .. } = &order.expr {
+                                let ob_name = Self::expr_to_column_name(&order.expr);
                                 if let Some(idx) = column_names.iter().position(|cn| cn == &ob_name)
                                 {
                                     if idx < proj_row.len() {
@@ -13703,9 +15427,9 @@ impl QueryExecutor {
                             // error instead of silently mis-sorting.
                             if stmt.group_by.is_some() {
                                 return Err(MoteDBError::InvalidArgument(format!(
-                                    "ORDER BY expression {:?} is not in the GROUP BY \
+                                    "ORDER BY expression {} is not in the GROUP BY \
                                      or SELECT list of the grouped result",
-                                    order.expr
+                                    Self::expr_to_column_name(&order.expr)
                                 )));
                             }
                             // Otherwise, evaluate expression against original row
@@ -13785,11 +15509,12 @@ impl QueryExecutor {
         };
 
         // Apply DISTINCT (deduplication)
-        let deduplicated_rows = if stmt.distinct {
+        let mut deduplicated_rows = if stmt.distinct {
             self.apply_distinct(final_sorted_rows)
         } else {
             final_sorted_rows
         };
+        Self::sort_grouped_rows_before_paging(stmt, &column_names, &mut deduplicated_rows);
 
         // Apply LIMIT and OFFSET
         let offset = stmt.offset.unwrap_or(0);
@@ -13801,10 +15526,32 @@ impl QueryExecutor {
             .take(limit.unwrap_or(usize::MAX))
             .collect();
 
+        // 🔴 JOIN 的约定: 列按列名输出、不带表前缀（`SELECT t.id, d.label FROM t
+        // JOIN d …` → `id`, `label`）。哈希连接、主键连接、向量化分组、逐行聚合
+        // 各条 JOIN 路径都是这样; 只有这条通用路径（SELECT 里带表达式、计算键
+        // 连接等形状落在这里）此前留着表前缀。排序之后再改名: 排序键按书写名解析。
+        let column_names = Self::join_output_names(stmt, column_names);
         Ok(QueryResult::Select {
             columns: column_names,
             rows: final_rows,
         })
+    }
+
+    /// FROM 是 JOIN 时，把直接选列的输出名改成不带表前缀的列名; 别名、表达式、
+    /// `SELECT *` 的名字不动。单表查询保持照书写的名字（`SELECT t.id FROM t` →
+    /// `t.id`）。
+    fn join_output_names(stmt: &SelectStmt, names: Vec<String>) -> Vec<String> {
+        if !matches!(stmt.from, Some(TableRef::Join { .. })) || names.len() != stmt.columns.len() {
+            return names;
+        }
+        names
+            .into_iter()
+            .zip(&stmt.columns)
+            .map(|(name, col)| match col {
+                SelectColumn::Column(q) => q.rsplit('.').next().unwrap_or(q).to_string(),
+                _ => name,
+            })
+            .collect()
     }
 
     /// Direct Vec<Value> output for SELECT * with indexed WHERE.
@@ -13978,24 +15725,28 @@ impl QueryExecutor {
         // Infer column types from the first row (mirrors the Subquery arm).
         let mut schema_cols = Vec::with_capacity(mat.columns.len());
         for (idx, col_name) in mat.columns.iter().enumerate() {
-            let col_type = mat
-                .rows
-                .first()
-                .and_then(|r| r.get(idx))
-                .map(|v| match v {
-                    Value::Integer(_) => ColumnType::Integer,
-                    Value::Float(_) => ColumnType::Float,
-                    Value::Text(_) | Value::TextDoc(_) => ColumnType::Text,
-                    Value::Bool(_) => ColumnType::Boolean,
-                    Value::Timestamp(_) => ColumnType::Timestamp,
-                    Value::Date(_) => ColumnType::Date,
-                    Value::Tensor(t) => ColumnType::Tensor(t.dimension()),
-                    Value::Spatial(_) => ColumnType::Spatial,
-                    Value::Blob(_) => ColumnType::Blob,
-                    Value::Vector(v) => ColumnType::Tensor(v.len()),
-                    Value::Null => ColumnType::Text,
-                })
-                .unwrap_or(ColumnType::Text);
+            // 事务叠加行集带真实表的列类型；普通 CTE 从首行的值推断。
+            let col_type = match mat.column_types.as_ref().and_then(|t| t.get(idx)) {
+                Some(t) => t.clone(),
+                None => mat
+                    .rows
+                    .first()
+                    .and_then(|r| r.get(idx))
+                    .map(|v| match v {
+                        Value::Integer(_) => ColumnType::Integer,
+                        Value::Float(_) => ColumnType::Float,
+                        Value::Text(_) | Value::TextDoc(_) => ColumnType::Text,
+                        Value::Bool(_) => ColumnType::Boolean,
+                        Value::Timestamp(_) => ColumnType::Timestamp,
+                        Value::Date(_) => ColumnType::Date,
+                        Value::Tensor(t) => ColumnType::Tensor(t.dimension()),
+                        Value::Spatial(_) => ColumnType::Spatial,
+                        Value::Blob(_) => ColumnType::Blob,
+                        Value::Vector(v) => ColumnType::Tensor(v.len()),
+                        Value::Null => ColumnType::Text,
+                    })
+                    .unwrap_or(ColumnType::Text),
+            };
             schema_cols.push(crate::types::ColumnDef::new(
                 col_name.clone(),
                 col_type,
@@ -14007,8 +15758,25 @@ impl QueryExecutor {
         let mut sql_rows = Vec::with_capacity(mat.rows.len());
         for (row_id, row) in mat.rows.iter().enumerate() {
             let mut sql_row = SqlRow::with_capacity(mat.columns.len() + 2);
-            sql_row.insert("__row_id__".to_string(), Value::Integer(row_id as i64));
-            sql_row.insert("__table__".to_string(), Value::text(table.to_string()));
+            // 事务叠加行集带真实行号与来源表; 普通 CTE 的行号是下标。
+            let rid = mat
+                .row_ids
+                .as_ref()
+                .and_then(|ids| ids.get(row_id))
+                .copied()
+                .unwrap_or(row_id as u64);
+            sql_row.insert("__row_id__".to_string(), Value::Integer(rid as i64));
+            // 事务叠加行集不带 `__table__`: 带 `__table__` 的行上 MATCH() 按
+            // (表名, 行号) 查全文索引，而索引里只有已提交的数据 —— 事务内删掉
+            // 的行还会命中、新插入的行搜不到。不带它，MATCH() 退化成对行里实际
+            // 文本的分词匹配（同一套查询语义），看到的就是本事务的写入。
+            if mat.source_table.is_none() {
+                sql_row.insert("__table__".to_string(), Value::text(table.to_string()));
+            } else if let Some(src) = &mat.source_table {
+                // 来源表名: KNN_SEARCH 的近邻集合按它去找向量列（`__table__` 不设，
+                // 见上）。
+                sql_row.insert("__source_table__".to_string(), Value::text(src.clone()));
+            }
             for (col_name, value) in mat.columns.iter().zip(row.iter()) {
                 let base = col_name.rsplit('.').next().unwrap_or(col_name);
                 sql_row.insert(format!("{}.{}", prefix, base), value.clone());
@@ -14319,11 +16087,7 @@ impl QueryExecutor {
             // UNION ALL derived table so the outer query's WHERE/ORDER BY
             // resolve through the regular derived-table machinery.
             TableRef::TableFn { name, args } => {
-                let fused = if name.eq_ignore_ascii_case("episodes") {
-                    self.execute_episodes_table_fn(name, args)?
-                } else {
-                    self.execute_rrf_table_fn(name, args)?
-                };
+                let fused = self.execute_table_fn(name, args)?;
                 let QueryResult::Select { columns, rows } = fused else {
                     return Err(StorageError::InvalidData(
                         "table function must produce a SELECT result".into(),
@@ -15013,41 +16777,51 @@ impl QueryExecutor {
                         MoteDBError::Query("KNN_SEARCH requires __row_id__ in row".into())
                     })?;
 
-                // 🔧 Get table name
-                let table_name = row
-                    .get("__table__")
-                    .and_then(|v| match v {
+                // 🔧 表名: 普通扫描行带 `__table__`; 事务叠加行集带 `__source_table__`
+                //（它的 `__table__` 不设，见 materialized_cte_scan）
+                fn as_text(v: &Value) -> Option<&str> {
+                    match v {
                         Value::Text(s) => Some(s.as_str()),
                         _ => None,
-                    })
+                    }
+                }
+                let on_overlay = row.get("__source_table__").is_some();
+                let table_name = row
+                    .get("__source_table__")
+                    .and_then(|v| as_text(v))
+                    .or_else(|| row.get("__table__").and_then(|v| as_text(v)))
                     .ok_or_else(|| {
                         MoteDBError::Query("KNN_SEARCH requires __table__ in row".into())
                     })?;
 
-                // 🔧 Use index_registry to find the correct user-specified index name
-                let index_name = self
-                    .db
-                    .index_registry
-                    .find_by_column(
-                        table_name,
-                        column,
-                        crate::database::index_metadata::IndexType::Vector,
-                    )
-                    .ok_or_else(|| {
-                        MoteDBError::Query(format!(
-                            "No vector index found for column '{}.{}'",
-                            table_name, column
-                        ))
-                    })?;
-
-                // Perform KNN search using public API
-                let results = self
-                    .db
-                    .vector_search(&index_name, query_vector.as_slice(), *k)?;
-
-                // Check if row_id is in results
-                let in_results = results.iter().any(|(id, _)| *id == row_id);
-                Ok(Value::Bool(in_results))
+                // 列名可以带表名 / 别名限定（`KNN_SEARCH(t.emb, …)`）: 索引与 schema
+                // 都按裸列名登记。
+                let column = column.rsplit('.').next().unwrap_or(column);
+                // 🔑 每条语句只查一次，不是每行一次（同 ST_KNN_3D 的 memo）: 这个
+                // 分支在谓词位于聚合 / ORDER BY / AND 之下时对每一行都会走到，旧的
+                // "每行一次 vector_search" 是 O(N × 查询)。
+                let memo_key = format!(
+                    "{table_name}|{column}|{query_vector:?}|{k}|{}",
+                    if on_overlay { "txn" } else { "committed" }
+                );
+                let hit = VECTOR_KNN_MEMO.with(|m| m.borrow().get(&memo_key).cloned());
+                let set = match hit {
+                    Some(set) => set,
+                    None => {
+                        // 叠加行集上: 近邻在叠加了本事务写入的行上精确算（新插入 / 改过
+                        // 向量的行照常参与）; 否则走索引，没有可用的索引就全表精确算。
+                        let ids = if on_overlay {
+                            self.txn_overlaid_knn_row_ids(table_name, column, query_vector, *k)?
+                        } else {
+                            self.vector_knn_row_ids(table_name, column, query_vector, *k)?
+                        };
+                        let set: Arc<std::collections::HashSet<u64>> =
+                            Arc::new(ids.into_iter().collect());
+                        VECTOR_KNN_MEMO.with(|m| m.borrow_mut().insert(memo_key, Arc::clone(&set)));
+                        set
+                    }
+                };
+                Ok(Value::Bool(set.contains(&row_id)))
             }
 
             Expr::KnnDistance {
@@ -15177,8 +16951,14 @@ impl QueryExecutor {
                     .ok_or_else(|| {
                         MoteDBError::Query("ST_KNN_3D requires __row_id__ in row".into())
                     })?;
+                // 事务叠加行集上的行带 `__source_table__`（原表名），没有 `__table__`。
+                let on_overlay = row.get("__source_table__").is_some();
                 let table_name = row
-                    .get("__table__")
+                    .get(if on_overlay {
+                        "__source_table__"
+                    } else {
+                        "__table__"
+                    })
                     .and_then(|v| match v {
                         Value::Text(s) => Some(s.as_str()),
                         _ => None,
@@ -15186,6 +16966,7 @@ impl QueryExecutor {
                     .ok_or_else(|| {
                         MoteDBError::Query("ST_KNN_3D requires __table__ in row".into())
                     })?;
+                let bare = column.rsplit('.').next().unwrap_or(column);
 
                 // No index → exact kNN over the table's geometry column
                 // (computed once, memoized). Without this the arm errored
@@ -15202,12 +16983,19 @@ impl QueryExecutor {
                 // aggregate / ORDER BY / AND, and a fresh KNN walk per row is
                 // O(N × log N) — 200K rows took seconds. The memo is thread
                 // local and cleared at statement start (execute_streaming_ref).
-                let memo_key = format!("{table_name}|{column}|{x}|{y}|{z}|{k}");
+                let memo_key = format!(
+                    "{table_name}|{bare}|{x}|{y}|{z}|{k}|{}",
+                    if on_overlay { "txn" } else { "committed" }
+                );
                 let hit = SPATIAL_KNN_MEMO.with(|m| m.borrow().get(&memo_key).cloned());
                 let set = match hit {
                     Some(set) => set,
                     None => {
-                        let set: Arc<std::collections::HashSet<u64>> = Arc::new(
+                        // 事务里在叠加了本事务写入的行集上精确算（索引里只有已提交
+                        // 的数据）。
+                        let ids = if on_overlay {
+                            self.txn_overlaid_spatial_knn_row_ids(table_name, bare, *x, *y, *z, *k)?
+                        } else {
                             self.spatial_knn_row_ids(
                                 table_name,
                                 column,
@@ -15217,9 +17005,9 @@ impl QueryExecutor {
                                 *k,
                                 index_name.as_deref(),
                             )?
-                            .into_iter()
-                            .collect(),
-                        );
+                        };
+                        let set: Arc<std::collections::HashSet<u64>> =
+                            Arc::new(ids.into_iter().collect());
                         SPATIAL_KNN_MEMO
                             .with(|m| m.borrow_mut().insert(memo_key, Arc::clone(&set)));
                         set
@@ -15259,7 +17047,24 @@ impl QueryExecutor {
                 Ok(Value::Bool(dist <= *radius))
             }
 
-            _ => self.evaluator.eval(expr, row),
+            // 🔴 复合表达式里嵌着的成员判定（`NOT KNN_SEARCH(…)`、`CASE WHEN
+            // MATCH(…) …`、`ST_KNN_3D(…) OR …`、函数参数里的它们）: 先把这些叶子换成
+            // 本行的 Bool 值，再交给普通求值器。此前它们原样落到求值器上，求值器对
+            // 这三个节点只会报错 —— 过滤时被当成"不匹配"，`SELECT COUNT(*) …
+            // WHERE NOT KNN_SEARCH(…)` 得 0。
+            other => {
+                let substituted =
+                    crate::sql::executor::compound::rewrite_expr(other, &|e| match e {
+                        Expr::KnnSearch { .. } | Expr::StKnn3D { .. } | Expr::Match { .. } => {
+                            self.eval_with_materialized(e, row).ok().map(Expr::Literal)
+                        }
+                        _ => None,
+                    });
+                match substituted {
+                    Some(rewritten) => self.evaluator.eval(&rewritten, row),
+                    None => self.evaluator.eval(expr, row),
+                }
+            }
         }
     }
 
@@ -15298,6 +17103,17 @@ impl QueryExecutor {
             .find(|c| c.col_type == ColumnType::Timestamp)
             .map(|c| c.name.clone());
 
+        // 时间戳为 NULL 的行不会成为"最新": 组里有时间戳非空的行时取其中最新的;
+        // 全为空时退回行号（同没有 TIMESTAMP 列的表）取最后一行。此前只要表里有
+        // 一个 NULL 时间戳，所有 LATEST BY 查询都报 "must be TIMESTAMP or INTEGER
+        // type" —— 哪怕时间戳列根本没被选出来。
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        enum Recency {
+            /// 行号（没有可用的时间戳）
+            ByRowId(u64),
+            /// 时间戳
+            Ts(i64),
+        }
         // Build grouping key -> (max_timestamp, projected_row) map
         // Use Vec<Value> keys to avoid per-row String allocation from to_string()/format!()
         // Materialized rows key columns by QUALIFIED names ("t.col"); accept
@@ -15314,7 +17130,7 @@ impl QueryExecutor {
                 }
             })
         };
-        let mut groups: HashMap<Vec<Value>, (i64, usize)> = HashMap::new();
+        let mut groups: HashMap<Vec<Value>, (Recency, usize)> = HashMap::new();
 
         for (i, (_, full_row)) in filtered_rows.iter().enumerate() {
             // Extract grouping key as Vec<Value> — zero String allocation
@@ -15330,26 +17146,36 @@ impl QueryExecutor {
             // Extract timestamp
             // With no TIMESTAMP column the recency key is the row id
             // (insertion order).
-            let ts_value = match timestamp_col_name.as_ref() {
+            let recency = match timestamp_col_name.as_ref() {
                 Some(col_name) => match lookup(full_row, col_name) {
-                    Some(Value::Timestamp(ts)) => ts.as_micros(),
-                    Some(Value::Integer(i)) => i,
-                    _ => {
+                    Some(Value::Timestamp(ts)) => Recency::Ts(ts.as_micros()),
+                    Some(Value::Integer(v)) => Recency::Ts(v),
+                    // 缺失的键与 NULL 同样对待（物化行可能没带这一列）
+                    Some(Value::Null) | None => Recency::ByRowId(filtered_rows[i].0),
+                    Some(_) => {
                         return Err(MoteDBError::Query(format!(
                             "Timestamp column '{col_name}' must be TIMESTAMP or INTEGER type"
                         )))
                     }
                 },
-                None => filtered_rows[i].0 as i64,
+                None => Recency::ByRowId(filtered_rows[i].0),
             };
 
-            // Track the newest row's INDEX per group (ties keep the first seen,
-            // matching the old `ts_value > *max_ts` semantics).
-            match groups.get(&group_key) {
-                Some((max_ts, _)) if ts_value <= *max_ts => {}
-                _ => {
-                    groups.insert(group_key, (ts_value, i));
-                }
+            // Track the newest row's INDEX per group. 时间戳并列的保留先见者（同原来
+            // 的 `ts_value > *max_ts`）; 按行号退回的取行号最大的（后插入的）。
+            let take = match groups.get(&group_key) {
+                Some((Recency::Ts(max), _)) => match recency {
+                    Recency::Ts(v) => v > *max,
+                    Recency::ByRowId(_) => false,
+                },
+                Some((Recency::ByRowId(max), _)) => match recency {
+                    Recency::Ts(_) => true,
+                    Recency::ByRowId(id) => id > *max,
+                },
+                None => true,
+            };
+            if take {
+                groups.insert(group_key, (recency, i));
             }
         }
 
@@ -15476,6 +17302,11 @@ impl QueryExecutor {
                     SelectColumn::ColumnWithAlias(_, alias) => alias.clone(),
                     SelectColumn::Expr(_, Some(alias)) => alias.clone(),
                     SelectColumn::Expr(expr, None) => Self::expr_to_column_name(expr),
+                    SelectColumn::QualifiedStar(_) => {
+                        return Err(MoteDBError::Query(
+                            "SELECT * not allowed with GROUP BY".to_string(),
+                        ));
+                    }
                     SelectColumn::Star => {
                         return Err(MoteDBError::Query(
                             "SELECT * not allowed with GROUP BY".to_string(),
@@ -15493,7 +17324,8 @@ impl QueryExecutor {
                     SelectColumn::Expr(expr, _) => self.eval_aggregate(expr, &empty_rows)?,
                     SelectColumn::Column(_)
                     | SelectColumn::ColumnWithAlias(_, _)
-                    | SelectColumn::Star => Value::Null,
+                    | SelectColumn::Star
+                    | SelectColumn::QualifiedStar(_) => Value::Null,
                 };
                 result_row.push(col_value);
             }
@@ -15509,6 +17341,11 @@ impl QueryExecutor {
                     SelectColumn::ColumnWithAlias(_, alias) => alias.clone(),
                     SelectColumn::Expr(_, Some(alias)) => alias.clone(),
                     SelectColumn::Expr(expr, None) => Self::expr_to_column_name(expr),
+                    SelectColumn::QualifiedStar(_) => {
+                        return Err(MoteDBError::Query(
+                            "SELECT * not allowed with GROUP BY".to_string(),
+                        ));
+                    }
                     SelectColumn::Star => {
                         return Err(MoteDBError::Query(
                             "SELECT * not allowed with GROUP BY".to_string(),
@@ -15542,6 +17379,11 @@ impl QueryExecutor {
                     SelectColumn::Expr(expr, _) => {
                         // Aggregate function or expression
                         self.eval_aggregate(expr, &group_rows)?
+                    }
+                    SelectColumn::QualifiedStar(_) => {
+                        return Err(MoteDBError::Query(
+                            "SELECT * not allowed with GROUP BY".to_string(),
+                        ));
                     }
                     SelectColumn::Star => {
                         return Err(MoteDBError::Query(
@@ -15777,10 +17619,14 @@ impl QueryExecutor {
     /// scalar expression no longer depends on any row).
     fn eval_aggregate_compound(&self, expr: &Expr, rows: &[&SqlRow]) -> Result<Value> {
         let resolved = self.resolve_aggregates_in_expr(expr, rows)?;
-        // resolved has aggregates replaced with Literals; evaluate it.
-        // Use an empty SqlRow since no per-row data is needed.
+        // resolved has aggregates replaced with Literals. What is left may still
+        // name columns (`COUNT(*) * 10 + g`) — group columns are shared by
+        // every row of the group, so the group's representative row answers
+        // them; an empty row made that expression fail with "Column not
+        // found". No rows (an empty group) → an empty row.
         let empty_row = SqlRow::new();
-        self.evaluator.eval(&resolved, &empty_row)
+        let rep_row: &SqlRow = rows.first().copied().unwrap_or(&empty_row);
+        self.evaluator.eval(&resolved, rep_row)
     }
 
     /// Recursively replace aggregate FunctionCall nodes with Literal values
@@ -15946,9 +17792,10 @@ impl QueryExecutor {
 
     fn select_has_computed_expression(columns: &[SelectColumn]) -> bool {
         columns.iter().any(|col| match col {
-            SelectColumn::Star | SelectColumn::Column(_) | SelectColumn::ColumnWithAlias(_, _) => {
-                false
-            }
+            SelectColumn::Star
+            | SelectColumn::QualifiedStar(_)
+            | SelectColumn::Column(_)
+            | SelectColumn::ColumnWithAlias(_, _) => false,
             // Any Expr that isn't a bare Column requires eval_expr_on_row —
             // including literals (SELECT NULL, id) and function calls. These
             // can't be served by the zero-copy SelectColumnar path (raw columns
@@ -16004,6 +17851,7 @@ impl QueryExecutor {
         let mut out_names: Vec<String> = Vec::new();
         for c in columns {
             match c {
+                SelectColumn::QualifiedStar(_) => return false,
                 SelectColumn::Star => return false, // SELECT *: 所有列都可用
                 SelectColumn::Column(n) => {
                     out_names.push(n.clone());
@@ -16343,8 +18191,8 @@ impl QueryExecutor {
                 evaluator.eval_binary_op(op, l, r)
             }
             _ => {
-                // Non-subquery expr (Column, Literal): eval against row data.
-                Ok(Self::eval_expr_on_row(expr, row, schema).unwrap_or(Value::Null))
+                // Non-subquery expr (Column, Literal, …): eval against row data.
+                self.eval_projected_expr(expr, row, schema)
             }
         }
     }
@@ -16427,6 +18275,39 @@ impl QueryExecutor {
                     }
                 }
             }
+            // 🔴 `IN (SELECT …)` 物化之后是 InHashset（集合已建好，list 不再
+            // 存在）。此前它落到 `_ => {}` —— IN 左侧的列不在"需要解码的列"
+            // 清单里，按位置求值时恒为 NULL，谓词对每一行都不成立：
+            // `SELECT SUM(v) FROM t WHERE id IN (SELECT id FROM t)` 返回 NULL、
+            // 带 GROUP BY 时返回 0 行（左列恰好就是聚合列时碰巧正确）。
+            Expr::InHashset { expr, .. } => {
+                for p in Self::expr_referenced_columns(expr, schema) {
+                    if !out.contains(&p) {
+                        out.push(p);
+                    }
+                }
+            }
+            // 窗口函数: PARTITION BY 列与窗口 ORDER BY 键里的列
+            Expr::WindowFunction {
+                partition_by,
+                order_by,
+                ..
+            } => {
+                if let Some(parts) = partition_by {
+                    for name in parts {
+                        add(name, &mut out);
+                    }
+                }
+                if let Some(obs) = order_by {
+                    for oe in obs {
+                        for p in Self::expr_referenced_columns(&oe.expr, schema) {
+                            if !out.contains(&p) {
+                                out.push(p);
+                            }
+                        }
+                    }
+                }
+            }
             Expr::Between {
                 expr, low, high, ..
             } => {
@@ -16480,13 +18361,33 @@ impl QueryExecutor {
             | Expr::StWithin3D { column, .. }
             | Expr::StRadius3D { column, .. }
             | Expr::StKnn3D { column, .. }
-            | Expr::KnnDistance { column, .. } => add(column, &mut out),
+            | Expr::KnnDistance { column, .. }
+            | Expr::Match { column, .. }
+            | Expr::KnnSearch { column, .. } => add(column, &mut out),
             _ => {}
         }
         out
     }
 
     /// Check if an expression is an aggregate function
+    /// 函数名是不是聚合函数（含 STDDEV / VARIANCE / GROUP_CONCAT / 2 参的
+    /// FIRST / LAST）。
+    fn is_aggregate_name(name: &str) -> bool {
+        matches!(
+            name.to_uppercase().as_str(),
+            "COUNT"
+                | "SUM"
+                | "AVG"
+                | "MIN"
+                | "MAX"
+                | "STDDEV"
+                | "VARIANCE"
+                | "GROUP_CONCAT"
+                | "FIRST"
+                | "LAST"
+        )
+    }
+
     fn is_aggregate_expr(expr: &Expr) -> bool {
         match expr {
             Expr::FunctionCall {
@@ -16495,27 +18396,15 @@ impl QueryExecutor {
                 distinct: _,
             } => {
                 // Top-level aggregate function?
-                let is_agg_top = matches!(
-                    name.to_uppercase().as_str(),
-                    // 🔑 STDDEV/VARIANCE MUST be listed here — without them,
-                    // is_aggregate_expr returns false, the query isn't routed
-                    // to the aggregate path, and VARIANCE/STDDEV evaluate
-                    // per-row (returning NULL for every row instead of one
-                    // aggregated value).
-                    // 🔑 GROUP_CONCAT also — otherwise it's evaluated per-row
-                    // and returns NULL for every input row.
-                    // 🔑 FIRST/LAST（🔖 B5）同理——2 参聚合，只在通用路径实现。
-                    "COUNT"
-                        | "SUM"
-                        | "AVG"
-                        | "MIN"
-                        | "MAX"
-                        | "STDDEV"
-                        | "VARIANCE"
-                        | "GROUP_CONCAT"
-                        | "FIRST"
-                        | "LAST"
-                );
+                // 🔑 STDDEV/VARIANCE MUST be listed there — without them,
+                // is_aggregate_expr returns false, the query isn't routed
+                // to the aggregate path, and VARIANCE/STDDEV evaluate
+                // per-row (returning NULL for every row instead of one
+                // aggregated value).
+                // 🔑 GROUP_CONCAT also — otherwise it's evaluated per-row
+                // and returns NULL for every input row.
+                // 🔑 FIRST/LAST（🔖 B5）同理——2 参聚合，只在通用路径实现。
+                let is_agg_top = Self::is_aggregate_name(name);
                 if is_agg_top {
                     return true;
                 }
@@ -16644,24 +18533,14 @@ impl QueryExecutor {
     /// format the evaluator's aggregate dispatch expects: "FUNC(arg)" with
     /// the function name uppercased and the arg as the bare column name.
     fn aggregate_expr_key(expr: &Expr) -> String {
-        if let Expr::FunctionCall { name, args, .. } = expr {
-            let arg_str = if args.is_empty() {
-                "*".to_string()
-            } else {
-                args.iter()
-                    .map(|a| match a {
-                        Expr::Column(c) => c.clone(),
-                        // 🔑 Use expr_to_column_name (not {:?}) so the key matches
-                        // how expr_to_column_name generates the SELECT column name.
-                        // Previously used format!("{:?}", a) which produced Debug
-                        // output like `BinaryOp { ... }`, mismatching the SELECT
-                        // name `q Mul p` — breaking HAVING with SUM(q * p).
-                        _ => Self::expr_to_column_name(a),
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            };
-            return format!("{}({})", name.to_uppercase(), arg_str);
+        if let Expr::FunctionCall {
+            name,
+            args,
+            distinct,
+            ..
+        } = expr
+        {
+            return Self::function_call_name(name, *distinct, args);
         }
         format!("{:?}", expr)
     }
@@ -16825,6 +18704,7 @@ impl QueryExecutor {
                     // general path handle the error reporting.
                     return Ok(None);
                 }
+                SelectColumn::QualifiedStar(_) => return Ok(None),
                 SelectColumn::Star => return Ok(None),
             }
         }
@@ -17145,93 +19025,39 @@ impl QueryExecutor {
         if group_items.len() > 2 || stmt.having.is_some() || stmt.distinct {
             return Ok(None);
         }
+        // 每组的累加器: 行数 + 值级累加器 `ValueAgg`（规则同其余逐行路径: 整数
+        // 按 i64 精确累加、溢出才落到 f64，BOOLEAN / DATE / TIMESTAMP 按底层数值
+        // 参与 SUM / AVG）。此前这里自带一份: 整数和用 wrapping_add 静默回绕，
+        // TIMESTAMP 等类型不参与求和（`SUM(ts)` 得 0）。
         #[derive(Clone)]
         struct Acc {
             count: u64,
-            nn: u64,
-            int_sum: i64,
-            fsum: f64,
-            has_f: bool,
-            has_v: bool,
-            min: Option<Value>,
-            max: Option<Value>,
+            agg: crate::sql::executor::agg::ValueAgg,
         }
         impl Acc {
             fn new() -> Self {
                 Self {
                     count: 0,
-                    nn: 0,
-                    int_sum: 0,
-                    fsum: 0.0,
-                    has_f: false,
-                    has_v: false,
-                    min: None,
-                    max: None,
+                    agg: crate::sql::executor::agg::ValueAgg::new(),
                 }
             }
             fn update(&mut self, v: Option<&Value>) {
                 self.count += 1;
-                let Some(v) = v else { return };
-                if matches!(v, Value::Null) {
-                    return;
-                }
-                self.nn += 1;
-                self.has_v = true;
-                match v {
-                    Value::Integer(i) => self.int_sum = self.int_sum.wrapping_add(*i),
-                    Value::Float(f) => {
-                        self.fsum += f;
-                        self.has_f = true;
-                    }
-                    _ => {}
-                }
-                if self
-                    .min
-                    .as_ref()
-                    .is_none_or(|m| order_by_cmp(v, m) == std::cmp::Ordering::Less)
-                {
-                    self.min = Some(v.clone());
-                }
-                if self
-                    .max
-                    .as_ref()
-                    .is_none_or(|m| order_by_cmp(v, m) == std::cmp::Ordering::Greater)
-                {
-                    self.max = Some(v.clone());
+                if let Some(v) = v {
+                    self.agg.add(v);
                 }
             }
             fn finalize(&self, func: &str, col_pos: Option<usize>) -> Value {
                 match func {
-                    "COUNT" => {
-                        if col_pos.is_none() {
-                            Value::Integer(self.count as i64)
-                        } else {
-                            Value::Integer(self.nn as i64)
-                        }
-                    }
-                    "SUM" => {
-                        if self.nn == 0 {
-                            Value::Null
-                        } else if self.has_f {
-                            Value::Float(self.fsum + self.int_sum as f64)
-                        } else {
-                            Value::Integer(self.int_sum)
-                        }
-                    }
-                    "AVG" => {
-                        if self.nn == 0 {
-                            Value::Null
-                        } else {
-                            let total = if self.has_f {
-                                self.fsum + self.int_sum as f64
-                            } else {
-                                self.int_sum as f64
-                            };
-                            Value::Float(total / self.nn as f64)
-                        }
-                    }
-                    "MIN" => self.min.clone().unwrap_or(Value::Null),
-                    "MAX" => self.max.clone().unwrap_or(Value::Null),
+                    "COUNT" => Value::Integer(if col_pos.is_none() {
+                        self.count as i64
+                    } else {
+                        self.agg.nn as i64
+                    }),
+                    "SUM" => self.agg.sum_value(),
+                    "AVG" => self.agg.avg_value(),
+                    "MIN" => self.agg.min.clone().unwrap_or(Value::Null),
+                    "MAX" => self.agg.max.clone().unwrap_or(Value::Null),
                     _ => Value::Null,
                 }
             }
@@ -17247,6 +19073,7 @@ impl QueryExecutor {
         let mut agg_infos: Vec<AggregateInfo> = Vec::new();
         for sc in &stmt.columns {
             match sc {
+                SelectColumn::QualifiedStar(_) => return Ok(None),
                 SelectColumn::Star => return Ok(None),
                 SelectColumn::Column(_) | SelectColumn::ColumnWithAlias(_, _) => {
                     return Ok(None);
@@ -17329,7 +19156,8 @@ impl QueryExecutor {
             })
             .collect::<Vec<_>>();
         if let Some(ref ob) = stmt.order_by {
-            let mut specs: Vec<(usize, bool)> = Vec::new();
+            // (输出列下标, 是否升序, NULLS FIRST / LAST)
+            let mut specs: Vec<(usize, bool, Option<bool>)> = Vec::new();
             for oe in ob {
                 let Expr::Column(cn) = &oe.expr else {
                     return Ok(None);
@@ -17346,20 +19174,23 @@ impl QueryExecutor {
                 if hits.len() != 1 {
                     return Ok(None);
                 }
-                specs.push((hits[0], oe.asc));
+                specs.push((hits[0], oe.asc, oe.nulls_first));
             }
             if !specs.is_empty() {
+                // NULL 的位置按子句来（缺省升序在前、降序在后）—— 此前固定在前，
+                // 显式 NULLS LAST 也被忽略
                 rows.sort_by(|a, b| {
-                    for &(i, asc) in &specs {
-                        let c = order_by_cmp(&a[i], &b[i]);
+                    for &(i, asc, nulls_first) in &specs {
+                        let c = order_key_cmp(&a[i], &b[i], asc, nulls_first);
                         if c != std::cmp::Ordering::Equal {
-                            return if asc { c } else { c.reverse() };
+                            return c;
                         }
                     }
                     std::cmp::Ordering::Equal
                 });
             }
         }
+        Self::sort_grouped_rows_before_paging(stmt, &out_names, &mut rows);
         let offset = stmt.offset.unwrap_or(0);
         if offset > 0 {
             rows.drain(..offset.min(rows.len()));
@@ -17478,6 +19309,7 @@ impl QueryExecutor {
                         return Ok(None); // complex expression, fall back
                     }
                 }
+                SelectColumn::QualifiedStar(_) => return Ok(None),
                 SelectColumn::Star => return Ok(None),
             }
         }
@@ -17513,12 +19345,8 @@ impl QueryExecutor {
                     // columns resolve against group columns; output-matching
                     // aggregates resolve by name).
                     match &oe.expr {
-                        Expr::FunctionCall { name, args, .. } => {
-                            let arg_str = args.iter().map(|a| match a {
-                                Expr::Column(c) => c.clone(),
-                                e => format!("{:?}", e),
-                            }).collect::<Vec<_>>().join(", ");
-                            let ob_name = format!("{}({})", name.to_uppercase(), arg_str);
+                        Expr::FunctionCall { .. } => {
+                            let ob_name = Self::expr_to_column_name(&oe.expr);
                             // If the aggregate IS in the SELECT list (by name), single-pass is fine.
                             select_col_info.iter().any(|(cn, _, _)| cn == &ob_name)
                         }
@@ -17634,16 +19462,8 @@ impl QueryExecutor {
         let mut extra_order_aggs: Vec<(AggregateInfo, bool)> = Vec::new();
         if let Some(ref order_by) = stmt.order_by {
             for ob in order_by {
-                if let Expr::FunctionCall { name, args, .. } = &ob.expr {
-                    let arg_str = args
-                        .iter()
-                        .map(|a| match a {
-                            Expr::Column(c) => c.clone(),
-                            e => format!("{:?}", e),
-                        })
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    let ob_name = format!("{}({})", name.to_uppercase(), arg_str);
+                if let Expr::FunctionCall { .. } = &ob.expr {
+                    let ob_name = Self::expr_to_column_name(&ob.expr);
                     // Only if NOT already in the SELECT output.
                     if !select_col_info.iter().any(|(cn, _, _)| cn == &ob_name) {
                         // Parse the aggregate so we can compute it per group.
@@ -17750,16 +19570,8 @@ impl QueryExecutor {
                             .position(|c| c == col_name)
                             .map(|idx| (idx, ob.asc, ob.nulls_first));
                     }
-                    if let Expr::FunctionCall { name, args, .. } = &ob.expr {
-                        let arg_str = args
-                            .iter()
-                            .map(|a| match a {
-                                Expr::Column(c) => c.clone(),
-                                e => format!("{:?}", e),
-                            })
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        let ob_name = format!("{}({})", name.to_uppercase(), arg_str);
+                    if let Expr::FunctionCall { .. } = &ob.expr {
+                        let ob_name = Self::expr_to_column_name(&ob.expr);
                         // In SELECT list?
                         if let Some(idx) = column_names.iter().position(|c| c == &ob_name) {
                             return Some((idx, ob.asc, ob.nulls_first));
@@ -17834,6 +19646,7 @@ impl QueryExecutor {
             }
         }
 
+        Self::sort_grouped_rows_before_paging(stmt, &column_names, &mut result_rows);
         // Apply LIMIT/OFFSET
         if stmt.offset.is_some() || stmt.limit.is_some() {
             let skip_n = stmt.offset.unwrap_or(0);
@@ -18137,17 +19950,7 @@ impl QueryExecutor {
                     // group order (flaky test failures).
                     let ob_name = match &ob.expr {
                         Expr::Column(col_name) => col_name.clone(),
-                        Expr::FunctionCall { name, args, .. } => {
-                            let arg_str = args
-                                .iter()
-                                .map(|a| match a {
-                                    Expr::Column(c) => c.clone(),
-                                    e => format!("{:?}", e),
-                                })
-                                .collect::<Vec<_>>()
-                                .join(", ");
-                            format!("{}({})", name.to_uppercase(), arg_str)
-                        }
+                        Expr::FunctionCall { .. } => Self::expr_to_column_name(&ob.expr),
                         _ => String::new(),
                     };
                     if !ob_name.is_empty() {
@@ -18202,6 +20005,7 @@ impl QueryExecutor {
             });
         }
 
+        Self::sort_grouped_rows_before_paging(stmt, &column_names, &mut result_rows);
         // Apply LIMIT/OFFSET
         if stmt.offset.is_some() || stmt.limit.is_some() {
             let skip_n = stmt.offset.unwrap_or(0);
@@ -18531,13 +20335,8 @@ impl QueryExecutor {
             } else {
                 columns
                     .iter()
-                    .map(|col| match col {
-                        SelectColumn::Star => "*".to_string(),
-                        SelectColumn::Column(name) => name.clone(),
-                        SelectColumn::ColumnWithAlias(_, alias) => alias.clone(),
-                        SelectColumn::Expr(_, Some(alias)) => alias.clone(),
-                        SelectColumn::Expr(expr, None) => format!("{:?}", expr), // Use debug format as default
-                    })
+                    .enumerate()
+                    .map(|(idx, col)| Self::default_select_column_name(col, idx))
                     .collect()
             };
 
@@ -18600,7 +20399,7 @@ impl QueryExecutor {
                                 SelectColumn::Expr(expr, _) => self
                                     .eval_with_materialized(expr, row)
                                     .unwrap_or(Value::Null),
-                                SelectColumn::Star => Value::Null, // Shouldn't happen
+                                SelectColumn::Star | SelectColumn::QualifiedStar(_) => Value::Null, // Shouldn't happen
                             }
                         })
                         .collect()
@@ -18626,7 +20425,7 @@ impl QueryExecutor {
         let mut resolved_cols: Vec<(String, Option<usize>)> = Vec::new();
         for col_spec in &stmt.columns {
             match col_spec {
-                SelectColumn::Star => {
+                SelectColumn::Star | SelectColumn::QualifiedStar(_) => {
                     for col_def in &schema.columns {
                         resolved_cols.push((col_def.name.clone(), Some(col_def.position)));
                     }
@@ -18776,7 +20575,7 @@ impl QueryExecutor {
         let mut resolved_cols = Vec::new();
         for col_spec in &stmt.columns {
             match col_spec {
-                SelectColumn::Star => {
+                SelectColumn::Star | SelectColumn::QualifiedStar(_) => {
                     // Expand SELECT * into all schema columns for positional path
                     for col_def in &schema.columns {
                         resolved_cols.push((col_def.name.clone(), Some(col_def.position)));
@@ -21991,6 +23790,9 @@ impl QueryExecutor {
                 MaterializedCte {
                     columns,
                     rows: Arc::new(rows),
+                    column_types: None,
+                    row_ids: None,
+                    source_table: None,
                 },
             );
         });
@@ -23540,6 +25342,61 @@ impl QueryExecutor {
 
     // ==================== Vector KNN Fast Path ====================
 
+    /// `KNN_SEARCH(col, …, k)` 的近邻（存储 key 或行号，取行用）。有可用的向量索引
+    /// 就走索引; 没有索引、或图还没建好（小表）时全表精确近邻。此前这两种情况直接
+    /// 当作"没有结果": 顶层路径上 `KNN_SEARCH` 在没建索引的表上静默返回 0 行，物化
+    /// 路径上报 "No vector index found"（过滤时被当成"不匹配"）。
+    fn vector_knn_lookup(
+        &self,
+        table_name: &str,
+        column: &str,
+        query_vector: &[f32],
+        k: usize,
+    ) -> Result<Vec<(RowId, f32)>> {
+        let index_name = self.db.index_registry.find_by_column(
+            table_name,
+            column,
+            crate::database::index_metadata::IndexType::Vector,
+        );
+        let use_index = index_name
+            .as_ref()
+            .is_some_and(|n| self.db.has_vector_index(n));
+        if let Some(index_name) = index_name.as_ref().filter(|_| use_index) {
+            // 🔴 维度校验（同 `ORDER BY emb <->` 路径）: 维错的查询明确报错，不是
+            // 静默的空结果。
+            if let Some(dim) = self.db.vector_index_dim(index_name) {
+                if query_vector.len() != dim {
+                    return Err(MoteDBError::InvalidArgument(format!(
+                        "Vector dimension mismatch: query has {} dims, column '{}' declares {}",
+                        query_vector.len(),
+                        column,
+                        dim
+                    )));
+                }
+            }
+            if let Ok(results) = self.db.vector_search(index_name, query_vector, k) {
+                return Ok(results);
+            }
+        }
+        self.brute_force_vector_knn(table_name, column, query_vector, k, false)
+    }
+
+    /// 同上，取行号。行上的 `__row_id__` 是存储 key 的低 32 位（同
+    /// `txn_overlaid_rows` 的 `key as u32`），成员判定按它比。
+    fn vector_knn_row_ids(
+        &self,
+        table_name: &str,
+        column: &str,
+        query_vector: &crate::types::ArcVec,
+        k: usize,
+    ) -> Result<Vec<u64>> {
+        Ok(self
+            .vector_knn_lookup(table_name, column, query_vector.as_slice(), k)?
+            .into_iter()
+            .map(|(id, _)| id as u32 as u64)
+            .collect())
+    }
+
     /// 🚀 FAST PATH: detect `WHERE KNN_SEARCH(col, [...], k)` and push it down
     /// to a single `vector_search` index lookup + batch row fetch.
     ///
@@ -23561,6 +25418,27 @@ impl QueryExecutor {
             } => (column, query_vector, k),
             _ => return Ok(None),
         };
+
+        // 🔴 这条路径只投影近邻行，不认别的子句: 带 ORDER BY / OFFSET / DISTINCT /
+        // GROUP BY / HAVING / LATEST BY / 聚合 / 窗口函数的语句此前被它接手之后，
+        // 这些子句有的被静默丢掉（ORDER BY、OFFSET）、有的报错（COUNT(*)）、有的
+        // 返回空（窗口函数）。这些形状交给物化路径 —— 那里 KNN_SEARCH 按近邻行号
+        // 集合的成员判定求值，各子句照常生效。只有 LIMIT 留在这里: 截断近邻结果
+        // 的前 n 行，语义相同。
+        let has_general_clauses = stmt.order_by.is_some()
+            || stmt.offset.is_some()
+            || stmt.distinct
+            || stmt.group_by.is_some()
+            || stmt.having.is_some()
+            || stmt.latest_by.is_some()
+            || self.has_aggregates(&stmt.columns)
+            || stmt
+                .columns
+                .iter()
+                .any(|c| matches!(c, SelectColumn::Expr(e, _) if Self::expr_contains_window(e)));
+        if has_general_clauses {
+            return Ok(None);
+        }
 
         // LIMIT 1 from SELECT * or table from FROM clause.
         let table_name = match stmt.from.as_ref() {
@@ -23587,46 +25465,9 @@ impl QueryExecutor {
         query_vector: &[f32],
         k: usize,
     ) -> Result<Option<QueryResult>> {
-        // Resolve the (possibly user-named) vector index for this column.
-        let index_name = match self.db.index_registry.find_by_column(
-            table_name,
-            column,
-            crate::database::index_metadata::IndexType::Vector,
-        ) {
-            Some(name) => name,
-            None => return Ok(None), // No index → fall back to default path.
-        };
-
-        if !self.db.has_vector_index(&index_name) {
-            return Ok(None);
-        }
-
-        // 🔴 维度校验: 此前维错查询静默返回空（search() 对不匹配维度产出
-        // 零结果），而 `ORDER BY emb <->` 路径会明确报维错——同一错误两种
-        // 提示，且静默空结果是最恶劣的失败形态。统一报 InvalidArgument。
-        if let Some(dim) = self.db.vector_index_dim(&index_name) {
-            if query_vector.len() != dim {
-                return Err(MoteDBError::InvalidArgument(format!(
-                    "Vector dimension mismatch: query has {} dims, column '{}' declares {}",
-                    query_vector.len(),
-                    column,
-                    dim
-                )));
-            }
-        }
-
-        debug_log!(
-            "[Executor] ✅ vector KNN fast path: index={}, k={}, dims={}",
-            index_name,
-            k,
-            query_vector.len()
-        );
-
-        // Single index lookup → sorted (row_id, distance) pairs.
-        let results = match self.db.vector_search(&index_name, query_vector, k) {
-            Ok(r) => r,
-            Err(_) => return Ok(None),
-        };
+        // 有可用的向量索引就走索引，否则全表精确近邻 —— 与有索引时同一个出序
+        //（由近到远），`LIMIT` 取的就是最近的那些。
+        let results = self.vector_knn_lookup(table_name, column, query_vector, k)?;
 
         if results.is_empty() {
             let schema = self.db.get_table_schema(table_name)?;
@@ -23694,26 +25535,19 @@ impl QueryExecutor {
         z: f64,
         k: usize,
     ) -> Result<Option<QueryResult>> {
-        let index_name = match self.db.index_registry.find_by_column(
+        let index_name = self.db.index_registry.find_by_column(
             table_name,
             column,
             crate::database::index_metadata::IndexType::Octree,
-        ) {
-            Some(name) => name,
-            None => return Ok(None),
-        };
-
-        if !self.db.ioctree_indexes.contains_key(&index_name) {
-            return Ok(None);
-        }
-
-        let point = crate::types::Point3D::new(x, y, z);
-        let results = match self.db.ioctree_knn_query(&index_name, &point, k) {
-            Ok(r) => r,
-            Err(_) => return Ok(None),
-        };
-
-        let row_ids: Vec<RowId> = results.iter().map(|(id, _)| *id).collect();
+        );
+        // 🔴 没有空间索引时也在这里精确算（段 + 写缓冲），不再落回通用路径: 那条
+        // 路径按扫描序出行，`WHERE ST_KNN_3D(…, 3) LIMIT 2` 取到的是 id 最小的两行
+        // 而不是最近的两行 —— 有索引的表由近到远出，没索引的表却是另一个结果。
+        let row_ids =
+            match self.spatial_knn_row_ids(table_name, column, x, y, z, k, index_name.as_deref()) {
+                Ok(ids) => ids,
+                Err(_) => return Ok(None),
+            };
         self.load_and_project_spatial_rows(stmt, table_name, &row_ids)
     }
 
@@ -24531,6 +26365,9 @@ impl QueryExecutor {
                 if col_pos >= seg.sst.column_tags.len() {
                     continue;
                 }
+                // row_map.key() 只有在段的 key 数组载入之后才准（此前回退到
+                // fence 估计 —— 同一块里每一行都算成块首行的 key）。
+                let _ = seg.sst.load_full_keys();
                 if let Ok(ts) = seg.sst.read_text(col_pos) {
                     for i in 0..seg.sst.num_rows {
                         if let Some(text) = ts.get_str(i) {
@@ -24601,9 +26438,13 @@ impl QueryExecutor {
                     offer(&mut dists, row_id, &g);
                 }
             }
-            for (row_id, v) in store.buffered_column_values(col_pos) {
+            // 写缓冲里的行带的是完整存储 key，段里的行是 key 的低 32 位 —— 成员
+            // 判定按后者比（行上的 `__row_id__`），这里也要截成低 32 位。此前带
+            // 完整 key 的缓冲行永远匹配不上。（缓冲行的几何体现在能解出来了，见
+            // decode_buffered_value 的 Spatial 分支，这个错位才开始显形。）
+            for (key, v) in store.buffered_column_values(col_pos) {
                 if let crate::types::Value::Spatial(g) = v {
-                    offer(&mut dists, row_id, &g);
+                    offer(&mut dists, key as u32 as u64, &g);
                 }
             }
         } else {
@@ -25620,14 +27461,8 @@ impl QueryExecutor {
             } else {
                 stmt.columns
                     .iter()
-                    .map(|col| match col {
-                        SelectColumn::Star => "*".to_string(),
-                        SelectColumn::Column(name) | SelectColumn::ColumnWithAlias(name, _) => {
-                            name.clone()
-                        }
-                        SelectColumn::Expr(_, Some(alias)) => alias.clone(),
-                        SelectColumn::Expr(expr, None) => format!("{:?}", expr),
-                    })
+                    .enumerate()
+                    .map(|(idx, col)| Self::default_select_column_name(col, idx))
                     .collect()
             };
 
@@ -25654,7 +27489,7 @@ impl QueryExecutor {
                                     // ⚠️ 只对简单表达式求值，避免递归
                                     self.evaluator.eval(expr, row).unwrap_or(Value::Null)
                                 }
-                                SelectColumn::Star => Value::Null,
+                                SelectColumn::Star | SelectColumn::QualifiedStar(_) => Value::Null,
                             }
                         })
                         .collect()

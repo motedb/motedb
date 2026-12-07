@@ -687,8 +687,15 @@ impl QueryExecutor {
                     }
                 }
 
-                let projected =
-                    Self::project_row_static(&sql_row, &select_cols, &columns_clone, &schema_clone);
+                let projected = match Self::project_row_static(
+                    &sql_row,
+                    &select_cols,
+                    &columns_clone,
+                    &schema_clone,
+                ) {
+                    Ok(projected) => projected,
+                    Err(e) => return Some(Err(e)),
+                };
                 Some(Ok(projected))
             }
             Err(e) => Some(Err(e)),
@@ -704,6 +711,46 @@ impl QueryExecutor {
             max_result_rows: None,
             size_hint: None,
         })
+    }
+
+    /// 事务里一张表"当前可见"的行集（按行号升序）：段扫描的结果去掉本事务
+    /// 缓冲的 DELETE，写集里的行（未提交的 INSERT、UPDATE 的新版本）按行号覆盖
+    /// 段里的旧版本，缓冲的 UPDATE 再覆盖一次（段里还是事务开始前的版本）。
+    /// 合并扫描（行级查询）与事务内的聚合 / 分组路径共用这一套规则。
+    pub(super) fn txn_overlaid_rows(
+        store: &crate::storage::col_segment::ColSegmentStore,
+        ws_rows: &[(RowId, Row)],
+        deleted: &std::collections::HashSet<RowId>,
+        pending: &[(RowId, Row)],
+    ) -> Vec<(RowId, Row)> {
+        let mut all_rows: Vec<(RowId, Row)> = Vec::new();
+        for (composite_key, _ts, row) in store.scan() {
+            let rid = composite_key as u32 as RowId;
+            if deleted.contains(&rid) {
+                continue;
+            }
+            all_rows.push((rid, row));
+        }
+        let ws_ids: std::collections::HashSet<RowId> =
+            ws_rows.iter().map(|(rid, _)| *rid).collect();
+        all_rows.retain(|(rid, _)| !ws_ids.contains(rid));
+        all_rows.extend_from_slice(ws_rows);
+        let pending_ids: std::collections::HashSet<RowId> =
+            pending.iter().map(|(rid, _)| *rid).collect();
+        all_rows.retain(|(rid, _)| !pending_ids.contains(rid));
+        all_rows.extend_from_slice(pending);
+        all_rows.sort_by_key(|(rid, _)| *rid);
+        all_rows
+    }
+
+    /// 把"按模式位置解码出的可见列值"还原成可用模式位置索引的整行（dropped 列
+    /// 留 NULL），供 `project_row_direct_checked` 求值 SELECT 里的表达式。
+    fn full_row_from_visible(values: Vec<Value>, schema: &TableSchema) -> Row {
+        let mut row = vec![Value::Null; schema.columns.len()];
+        for (v, col) in values.into_iter().zip(schema.visible_columns()) {
+            row[col.position] = v;
+        }
+        row
     }
 
     /// S7: full-table scan via the multi-segment ColSegmentStore.
@@ -722,7 +769,8 @@ impl QueryExecutor {
             let ws_rows = self.txn_write_set_rows(table);
             let deleted = self.txn_deleted_row_ids(table);
             let pending = self.txn_pending_rows(table);
-            if !ws_rows.is_empty() || !deleted.is_empty() {
+            // 缓冲的 UPDATE 同样要叠加: 段里还是事务开始前的版本。
+            if !ws_rows.is_empty() || !deleted.is_empty() || !pending.is_empty() {
                 return self.execute_full_scan_txn_merge(
                     stmt, table, schema, store, ws_rows, deleted, pending,
                 );
@@ -879,6 +927,8 @@ impl QueryExecutor {
             }
         }
 
+        let has_computed_sel = Self::select_has_computed_expression(&stmt.columns);
+
         // Resolve output column positions (needed by several fast paths below).
         // 🔖 B2: 星号展开 = 可见列位置（dropped 列不输出）。
         let out_positions: Vec<usize> = Self::resolve_select_positions(&stmt.columns, schema)
@@ -963,57 +1013,7 @@ impl QueryExecutor {
                             let mut col_data: Vec<Vec<Option<Value>>> =
                                 Vec::with_capacity(out_positions.len());
                             for &pc in out_positions.iter() {
-                                let decoded: Vec<Option<Value>> = if pc < seg.sst.column_tags.len()
-                                    && seg.sst.column_tags[pc].is_fixed()
-                                {
-                                    match seg.sst.read_fixed_i64(pc) {
-                                        Ok(f) => match col_types.get(pc) {
-                                            Some(ColumnType::Float) => (0..seg.sst.num_rows)
-                                                .map(|i| f.get_f64(i).map(Value::Float))
-                                                .collect(),
-                                            // 🔑 Calendar types must decode as
-                                            // their Value variant — the old
-                                            // Integer fallback read TIMESTAMP
-                                            // micros (and DATE days) back as
-                                            // plain integers on this plain-scan
-                                            // path.
-                                            Some(ColumnType::Timestamp) => (0..seg.sst.num_rows)
-                                                .map(|i| {
-                                                    f.get_i64(i).map(|m| {
-                                                        Value::Timestamp(
-                                                            crate::types::Timestamp::from_micros(m),
-                                                        )
-                                                    })
-                                                })
-                                                .collect(),
-                                            Some(ColumnType::Date) => (0..seg.sst.num_rows)
-                                                .map(|i| {
-                                                    f.get_i64(i).map(|d| {
-                                                        Value::Date(crate::types::Date::from_days(
-                                                            d as i32,
-                                                        ))
-                                                    })
-                                                })
-                                                .collect(),
-                                            // 🔴 BOOLEAN 列是 1 字节布局 —— get_i64
-                                            // 会越界 panic（同 0.18.3 修过的四处）。
-                                            Some(ColumnType::Boolean) => (0..seg.sst.num_rows)
-                                                .map(|i| f.get_bool(i).map(Value::Bool))
-                                                .collect(),
-                                            _ => (0..seg.sst.num_rows)
-                                                .map(|i| f.get_i64(i).map(Value::Integer))
-                                                .collect(),
-                                        },
-                                        Err(_) => vec![None; seg.sst.num_rows],
-                                    }
-                                } else {
-                                    match seg.sst.read_text(pc) {
-                                        Ok(t) => (0..seg.sst.num_rows)
-                                            .map(|i| t.get_str(i).map(|s| Value::Text(s.into())))
-                                            .collect(),
-                                        Err(_) => vec![None; seg.sst.num_rows],
-                                    }
-                                };
+                                let decoded = decode_segment_column(seg, pc, &store.col_types());
                                 col_data.push(decoded);
                             }
                             // Materialize matched rows from pre-decoded data.
@@ -1031,13 +1031,31 @@ impl QueryExecutor {
                                 }
                             }
                         }
+                        let mut page_rows: Vec<Vec<Value>> = if segment_major {
+                            appended
+                        } else {
+                            rows_out.into_iter().flatten().collect()
+                        };
+                        // 🔴 同 top-k 路径：SELECT 含计算表达式时 out_positions 是
+                        // "全部可见列"，这里解码出的是整行，要按 SELECT 列表投影
+                        // （此前 `SELECT id, UPPER(s) FROM t WHERE s IN (SELECT …)
+                        // LIMIT 3` 返回整行）。
+                        if has_computed_sel {
+                            page_rows = page_rows
+                                .into_iter()
+                                .map(|row| {
+                                    Self::project_row_direct_checked(
+                                        &Self::full_row_from_visible(row, schema),
+                                        &stmt.columns,
+                                        &columns,
+                                        schema,
+                                    )
+                                })
+                                .collect::<Result<_>>()?;
+                        }
                         return Ok(StreamingQueryResult::SelectReady {
                             columns,
-                            rows: if segment_major {
-                                appended
-                            } else {
-                                rows_out.into_iter().flatten().collect()
-                            },
+                            rows: page_rows,
                         });
                     }
                 }
@@ -1051,7 +1069,7 @@ impl QueryExecutor {
         // Computed SELECT expressions (a+b, CONCAT(...), -v, …) cannot be served
         // by the zero-copy SelectColumnar path (raw columns only); they're
         // evaluated later in the projected-scan fallback via eval_expr_on_row.
-        let has_computed_sel = Self::select_has_computed_expression(&stmt.columns);
+        // (`has_computed_sel` is computed above, before the IN-set fast path.)
 
         // Full scan (no WHERE): SelectColumnar with bounded compaction.
         // Compacts to single segment (first query ~32ms), then zero-copy scan.
@@ -1298,7 +1316,18 @@ impl QueryExecutor {
                             // 🔑 剥限定名前缀 (`e.ts`) — get_column_position
                             // 不认带表名前缀的键, 限定名会静默 decline 到全排序。
                             let cn_bare = cn.rsplit('.').next().unwrap_or(cn);
-                            if let Some(order_col) = schema.get_column_position(cn_bare) {
+                            // 🔴 ORDER BY <名字> 先按输出列名解析：`SELECT g AS id
+                            // FROM t ORDER BY id` 排的是输出列（g），不是同名的表列。
+                            // 这里只认"与 SELECT 里那一项是同一个表列"的情况；别名指向
+                            // 别的列或表达式时交给通用路径按输出列排序（此前按表列 id
+                            // 取前 k 行 —— 带 LIMIT 与不带 LIMIT 结果不同）。
+                            // 🔴 显式 NULLS FIRST/LAST 同理：堆排序按默认的 NULL 位置取前 k。
+                            if let Some(order_col) =
+                                schema.get_column_position(cn_bare).filter(|_| {
+                                    Self::order_by_names_output_column(stmt, cn)
+                                        && first_ob.nulls_first.is_none()
+                                })
+                            {
                                 let is_numeric = matches!(
                                     schema.col_types().get(order_col),
                                     Some(crate::types::ColumnType::Integer)
@@ -1356,6 +1385,7 @@ impl QueryExecutor {
                                     };
                                     enum Col {
                                         Text(TextSegment),
+                                        Blob(TextSegment),
                                         Fixed(FixedSegment),
                                         /// Vector / Spatial — no column-level
                                         /// decode; read per row below.
@@ -1388,6 +1418,17 @@ impl QueryExecutor {
                                                         }
                                                     } else if matches!(
                                                         col_types.get(pc),
+                                                        Some(crate::types::ColumnType::Blob)
+                                                    ) {
+                                                        // 🔴 BLOB fell into read_fixed_i64 →
+                                                        // Err → NULL: `SELECT id, body FROM t
+                                                        // ORDER BY id LIMIT k` blanked the column.
+                                                        match seg.sst.read_binary(pc) {
+                                                            Ok(t) => Col::Blob(t),
+                                                            Err(_) => Col::None,
+                                                        }
+                                                    } else if matches!(
+                                                        col_types.get(pc),
                                                         Some(crate::types::ColumnType::Tensor(_))
                                                             | Some(
                                                                 crate::types::ColumnType::Spatial
@@ -1409,6 +1450,14 @@ impl QueryExecutor {
                                                 Col::Text(t) => t
                                                     .get_str(local_row)
                                                     .map(|s| Value::Text(s.into()))
+                                                    .unwrap_or(Value::Null),
+                                                Col::Blob(t) => t
+                                                    .get_bytes(local_row)
+                                                    .map(|b| {
+                                                        Value::Blob(crate::types::ArcBytes::new(
+                                                            b.to_vec(),
+                                                        ))
+                                                    })
                                                     .unwrap_or(Value::Null),
                                                 Col::Fixed(f) => {
                                                     match col_types.get(pc) {
@@ -1464,6 +1513,22 @@ impl QueryExecutor {
                                             };
                                             row.push(v);
                                         }
+                                        // 🔴 SELECT 里有计算表达式（`UPPER(s)`、`v * 2`）时
+                                        // out_positions 回退成了"全部可见列"——此处解码出
+                                        // 的是整行，还没按 SELECT 列表求值。此前整行原样
+                                        // 返回：`SELECT id, UPPER(s) FROM t ORDER BY id
+                                        // LIMIT 3` 每行 4 个值、列名只有 2 个。只对最终的
+                                        // k 行拼整行 + 投影。
+                                        let row = if has_computed_sel {
+                                            Self::project_row_direct_checked(
+                                                &Self::full_row_from_visible(row, schema),
+                                                &stmt.columns,
+                                                &columns,
+                                                schema,
+                                            )?
+                                        } else {
+                                            row
+                                        };
                                         result_rows.push(row);
                                     }
                                     return Ok(StreamingQueryResult::SelectReady {
@@ -1878,43 +1943,6 @@ impl QueryExecutor {
         if let Some(ref ob) = stmt.order_by {
             if !ob.is_empty() {
                 let ncol = schema.columns.len();
-                // 🚨 Build SELECT-alias → schema-column-position map so that
-                // `SELECT v AS val ... ORDER BY val` resolves `val` to the
-                // underlying `v` column. Without this, the ORDER BY column
-                // lookup fails (val isn't a schema column) and the sort silently
-                // does nothing (rows returned in scan/insertion order).
-                let alias_to_col: std::collections::HashMap<&str, usize> = stmt
-                    .columns
-                    .iter()
-                    .filter_map(|c| match c {
-                        SelectColumn::ColumnWithAlias(name, alias)
-                        | SelectColumn::Expr(crate::sql::ast::Expr::Column(name), Some(alias)) => {
-                            let bare = name.rsplit('.').next().unwrap_or(name);
-                            schema
-                                .get_column_position(bare)
-                                .map(|p| (alias.as_str(), p))
-                        }
-                        _ => None,
-                    })
-                    .collect();
-                // 🔑 SELECT-alias → aliased EXPRESSION for computed select
-                // columns (`SELECT emb <-> [...] AS d ... ORDER BY d`).
-                // alias_to_col only maps plain-column aliases; a computed
-                // alias must be evaluated per row as the sort key. Without
-                // this, ORDER BY d produced all-Null keys → arbitrary order
-                // (an all-Equal comparator also made select_nth_unstable
-                // return a scrambled permutation of the scan head).
-                let alias_to_expr: std::collections::HashMap<&str, Expr> = stmt
-                    .columns
-                    .iter()
-                    .filter_map(|c| match c {
-                        SelectColumn::Expr(e, Some(alias)) => Some((alias.as_str(), e.clone())),
-                        SelectColumn::ColumnWithAlias(name, alias) => {
-                            Some((alias.as_str(), crate::sql::ast::Expr::Column(name.clone())))
-                        }
-                        _ => None,
-                    })
-                    .collect();
                 enum SortKey {
                     Col(usize),
                     Expr(Expr),
@@ -1922,6 +1950,45 @@ impl QueryExecutor {
                 // 🔴 round-22: nulls_first was dropped here — explicit
                 // NULLS FIRST/LAST on this (primary) scan sort path was
                 // silently ignored. Carry it into the plan and comparator.
+                //
+                // 🔴 `ORDER BY <名字>` / `ORDER BY <序号>` 先按输出列解析（SQL 的
+                // 解析顺序，也与 apply_order_by / try_sort_projected 一致）：
+                // `SELECT g AS id FROM t ORDER BY id` 排的是输出列 g。此前先查
+                // 表列、后查别名 —— 同名表列 id 抢先命中。序号在 SELECT 含计算
+                // 表达式时同样错位（out_positions 此时是"全部可见列"，`ORDER BY 2`
+                // 指到了第 2 个表列而不是第 2 个输出列）。
+                // 每个输出列的排序键，顺序与 build_select_columns 的输出列一致。
+                // `SELECT *` / `t.*` 展开成各个可见列 —— 此前星号一律给常量
+                // NULL 键: `SELECT * FROM t ORDER BY id DESC LIMIT 7` 的键全部
+                // 相等，等于没排序，LIMIT 取到的是任意 7 行。
+                #[derive(Clone)]
+                enum OutKey {
+                    Col(usize),
+                    Expr(Expr),
+                }
+                let mut out_keys: Vec<OutKey> = Vec::with_capacity(columns.len());
+                for sc in &stmt.columns {
+                    match sc {
+                        SelectColumn::Column(name) | SelectColumn::ColumnWithAlias(name, _) => {
+                            let bare = name.rsplit('.').next().unwrap_or(name);
+                            out_keys
+                                .push(OutKey::Col(schema.get_column_position(bare).unwrap_or(0)));
+                        }
+                        SelectColumn::Expr(e, _) => out_keys.push(OutKey::Expr(e.clone())),
+                        SelectColumn::Star | SelectColumn::QualifiedStar(_) => {
+                            // 单表 FROM: 星号 = 全部可见列（B2）
+                            out_keys
+                                .extend(schema.visible_columns().map(|c| OutKey::Col(c.position)));
+                        }
+                    }
+                }
+                let key_for_output_index = |i: usize| -> SortKey {
+                    match out_keys.get(i) {
+                        Some(OutKey::Col(p)) => SortKey::Col(*p),
+                        Some(OutKey::Expr(e)) => SortKey::Expr(e.clone()),
+                        None => SortKey::Expr(Expr::Literal(Value::Null)),
+                    }
+                };
                 let sort_plan: Vec<(SortKey, bool, Option<bool>)> = ob
                     .iter()
                     .map(|oe| {
@@ -1929,30 +1996,28 @@ impl QueryExecutor {
                         match &oe.expr {
                             crate::sql::ast::Expr::Column(cn) => {
                                 let b = cn.rsplit('.').next().unwrap_or(cn);
-                                // 1. Direct schema column.
-                                if let Some(p) = schema.get_column_position(b) {
-                                    return (SortKey::Col(p), oe.asc, nf);
+                                // 1. 输出列名（别名或照书写的列名）。带表名限定的
+                                //    `t.g` 指表列，不参与这一步。
+                                if !cn.contains('.') {
+                                    if let Some(i) = columns.iter().position(|c| {
+                                        c == cn || c.rsplit('.').next().unwrap_or(c) == b
+                                    }) {
+                                        return (key_for_output_index(i), oe.asc, nf);
+                                    }
                                 }
-                                // 2. SELECT alias of a plain column.
-                                if let Some(&p) = alias_to_col.get(b) {
-                                    return (SortKey::Col(p), oe.asc, nf);
-                                }
-                                // 3. SELECT alias of a computed expression —
-                                //    evaluate that expression as the sort key.
-                                match alias_to_expr.get(b) {
-                                    Some(e) => (SortKey::Expr(e.clone()), oe.asc, nf),
+                                // 2. 不在输出里的表列；其余按表达式在整行上求值。
+                                match schema.get_column_position(b) {
+                                    Some(p) => (SortKey::Col(p), oe.asc, nf),
                                     None => (SortKey::Expr(oe.expr.clone()), oe.asc, nf),
                                 }
                             }
-                            // ORDER BY column position (1-based, references
-                            // SELECT output columns). Resolve to schema position
-                            // via the select positions map.
+                            // ORDER BY 列序号（1 起，指 SELECT 输出列）。
                             crate::sql::ast::Expr::Literal(Value::Integer(n)) => {
                                 let pos_1based = *n as usize;
-                                if pos_1based == 0 || pos_1based > out_positions.len() {
+                                if pos_1based == 0 || pos_1based > stmt.columns.len() {
                                     (SortKey::Expr(oe.expr.clone()), oe.asc, nf)
                                 } else {
-                                    (SortKey::Col(out_positions[pos_1based - 1]), oe.asc, nf)
+                                    (key_for_output_index(pos_1based - 1), oe.asc, nf)
                                 }
                             }
                             _ => (SortKey::Expr(oe.expr.clone()), oe.asc, nf),
@@ -2108,7 +2173,7 @@ impl QueryExecutor {
             let out_plan: Vec<OutCol> = stmt_columns
                 .iter()
                 .map(|c| match c {
-                    SelectColumn::Star => OutCol::CopySchema(0), // rare; expanded below
+                    SelectColumn::Star | SelectColumn::QualifiedStar(_) => OutCol::CopySchema(0), // rare; expanded below
                     SelectColumn::Column(name) | SelectColumn::ColumnWithAlias(name, _) => {
                         let bare = name.rsplit('.').next().unwrap_or(name);
                         OutCol::CopySchema(schema.get_column_position(bare).unwrap_or(0))
@@ -2125,7 +2190,9 @@ impl QueryExecutor {
                     }
                 })
                 .collect();
-            let star_expanded = stmt_columns.iter().any(|c| matches!(c, SelectColumn::Star));
+            let star_expanded = stmt_columns
+                .iter()
+                .any(|c| matches!(c, SelectColumn::Star | SelectColumn::QualifiedStar(_)));
 
             // 🔑 Propagate hard evaluation errors that indicate a real query
             // fault (e.g. DivisionByZero on `SELECT 1/0`) instead of masking
@@ -2166,18 +2233,17 @@ impl QueryExecutor {
                                     self.eval_correlated_expr(&bound, &full, schema)
                                         .unwrap_or(Value::Null)
                                 } else {
-                                    match Self::eval_expr_on_row(e, &full, schema) {
+                                    // 🔴 求值出错（除零、类型错误、列不存在）必须上浮;
+                                    // 此前只有除零上浮，其余一律掩成 NULL ——
+                                    // 位置求值器不认识的形状（一元加号）与
+                                    // `-text_col` 这样的类型错误都成了整列 NULL。
+                                    // 不认识的形状现在交给完整求值器
+                                    // （eval_projected_expr）。
+                                    match self.eval_projected_expr(e, &full, schema) {
                                         Ok(v) => v,
                                         Err(err) => {
-                                            // Hard errors (DivisionByZero, type
-                                            // errors) must surface; other failures
-                                            // (e.g. unsupported spatial expr) are
-                                            // masked to NULL to preserve behavior.
-                                            if matches!(err, MoteDBError::DivisionByZero) {
-                                                eval_err = Some(err);
-                                                break;
-                                            }
-                                            Value::Null
+                                            eval_err = Some(err);
+                                            break;
                                         }
                                     }
                                 }
@@ -2237,14 +2303,22 @@ impl QueryExecutor {
     /// when a transaction has buffered writes for this table.
     ///
     /// This is the simple/obvious path — materialize all rows, merge, filter,
-    /// apply WHERE/LIMIT/OFFSET/project. Correctness over speed: transactions
-    /// are not the hot path for full scans.
-    #[allow(clippy::too_many_arguments)]
+    /// project, sort. Correctness over speed: transactions are not the hot path
+    /// for full scans.
+    ///
+    /// 🔴 这条路径此前自己就把 OFFSET / LIMIT 截断好、以 `SelectReady` 返回:
+    /// ORDER BY 与 DISTINCT 没有任何地方应用（`SelectReady` 在 materialize()
+    /// 里原样通过），而 LIMIT 已经作用在 key 序的前几行上 —— 事务里对一张
+    /// 写缓冲里的表做过写入之后，`SELECT … WHERE … ORDER BY v LIMIT 4` 返回的
+    /// 是 key 序的前 4 行再排一下序，`SELECT DISTINCT g FROM t ORDER BY g`
+    /// 返回全部行。现在: WHERE / 投影 / 排序在这里做（排序键在整行上求值，
+    /// 作为隐藏列跟在投影后面，排完即去掉），DISTINCT / OFFSET / LIMIT 留在
+    /// 结果变体上交给 materialize() —— 与其他扫描路径同一个约定。
     #[allow(clippy::too_many_arguments)]
     pub(super) fn execute_full_scan_txn_merge(
         &self,
         stmt: &SelectStmt,
-        table: &str,
+        _table: &str,
         schema: &TableSchema,
         store: &crate::storage::col_segment::ColSegmentStore,
         ws_rows: Vec<(RowId, Row)>,
@@ -2255,41 +2329,75 @@ impl QueryExecutor {
         let columns: Vec<String> = self.build_select_columns(&stmt.columns, schema)?;
         let is_star = stmt.columns.iter().any(|c| matches!(c, SelectColumn::Star));
         let where_clause = stmt.where_clause.clone();
-        let limit = stmt.limit.unwrap_or(usize::MAX);
-        let offset = stmt.offset.unwrap_or(0);
 
-        // Collect (row_id, row) pairs from segment scan, filtering deleted.
-        let table_id = self.db.table_registry.get_table_id(table).unwrap_or(0) as u64;
-        let mut all_rows: Vec<(RowId, Row)> = Vec::new();
-        for (composite_key, _ts, row) in store.scan() {
-            let rid = composite_key as u32 as RowId;
-            if deleted.contains(&rid) {
-                continue;
-            }
-            all_rows.push((rid, row));
-        }
-        // Merge write_set rows (newer versions override segment rows by row_id).
-        let ws_ids: std::collections::HashSet<RowId> =
-            ws_rows.iter().map(|(rid, _)| *rid).collect();
-        all_rows.retain(|(rid, _)| !ws_ids.contains(rid));
-        all_rows.extend(ws_rows);
-        // 🔒 M1: buffered pending UPDATEs — their new value overrides the
-        // segment row (the segment still holds the pre-txn version).
-        let pending_ids: std::collections::HashSet<RowId> =
-            pending.iter().map(|(rid, _)| *rid).collect();
-        all_rows.retain(|(rid, _)| !pending_ids.contains(rid));
-        all_rows.extend(pending);
-        all_rows.sort_by_key(|(rid, _)| *rid);
+        let all_rows = Self::txn_overlaid_rows(store, &ws_rows, &deleted, &pending);
 
-        // Apply WHERE filter + projection.
+        // WHERE filter + projection.
         // 🚨 Subqueries in WHERE (incl. correlated EXISTS) need binding +
         // per-row execution — the static evaluator cannot run them (errors
         // were silently skipped, yielding 0 rows).
         let where_has_subquery = where_clause
             .as_ref()
             .is_some_and(Self::expr_contains_subquery);
-        let mut result_rows: Vec<Vec<Value>> = Vec::new();
-        let mut skipped = 0usize;
+
+        // 🔴 ORDER BY 的键在整行上求值（键可以是没有被 SELECT 的列、表达式、
+        // 序号或 SELECT 别名），作为隐藏列跟在每一行的投影后面; 排完序即去掉。
+        // 显式 NULLS FIRST / LAST 照写，否则升序 NULL 在前、降序 NULL 在后
+        // （方言默认）。
+        let select_item_expr = |i: usize| -> Option<Expr> {
+            match stmt.columns.get(i)? {
+                SelectColumn::Column(name) | SelectColumn::ColumnWithAlias(name, _) => {
+                    Some(Expr::Column(name.clone()))
+                }
+                SelectColumn::Expr(e, _) => Some(e.clone()),
+                _ => None,
+            }
+        };
+        let alias_expr = |name: &str| -> Option<Expr> {
+            stmt.columns.iter().find_map(|c| match c {
+                SelectColumn::ColumnWithAlias(col, alias) if alias == name => {
+                    Some(Expr::Column(col.clone()))
+                }
+                SelectColumn::Expr(e, Some(alias)) if alias == name => Some(e.clone()),
+                _ => None,
+            })
+        };
+        let mut sort_specs: Vec<(Expr, bool, Option<bool>)> = Vec::new();
+        for ob in stmt.order_by.iter().flatten() {
+            let expr = match &ob.expr {
+                Expr::Literal(Value::Integer(n)) => {
+                    let Some(n) = usize::try_from(*n).ok().and_then(|n| n.checked_sub(1)) else {
+                        return Err(MoteDBError::Query(format!(
+                            "ORDER BY {}: positions start at 1",
+                            n
+                        )));
+                    };
+                    // `SELECT *` 的第 n 项是表的第 n 列
+                    let resolved = if is_star {
+                        schema
+                            .visible_columns()
+                            .nth(n)
+                            .map(|c| Expr::Column(c.name.clone()))
+                    } else {
+                        select_item_expr(n)
+                    };
+                    resolved.ok_or_else(|| {
+                        MoteDBError::Query(format!(
+                            "ORDER BY {}: the SELECT list has {} item(s)",
+                            n + 1,
+                            stmt.columns.len()
+                        ))
+                    })?
+                }
+                // 名字先对 SELECT 别名
+                Expr::Column(name) => alias_expr(name).unwrap_or_else(|| ob.expr.clone()),
+                _ => ob.expr.clone(),
+            };
+            sort_specs.push((expr, ob.asc, ob.nulls_first));
+        }
+        let n_keys = sort_specs.len();
+
+        let mut keyed_rows: Vec<Vec<Value>> = Vec::new();
         for (_, row) in all_rows {
             // WHERE filter.
             if let Some(ref wc) = where_clause {
@@ -2300,36 +2408,67 @@ impl QueryExecutor {
                         Err(_) => continue,
                     }
                 } else {
-                    match Self::eval_expr_on_row(wc, &row, schema) {
-                        Ok(v) => v,
-                        Err(_) => continue,
-                    }
+                    // 求值出错（除零、类型错误、列不存在）照常返回错误，与
+                    // 非事务的全扫描路径一致
+                    Self::eval_expr_on_row(wc, &row, schema)?
                 };
                 if !Self::is_truthy(&v) {
                     continue;
                 }
             }
-            // OFFSET.
-            if skipped < offset {
-                skipped += 1;
-                continue;
-            }
-            // LIMIT.
-            if result_rows.len() >= limit {
-                break;
-            }
-            // Project.
-            let projected = if is_star {
+            // Project. 投影里求值出错同样返回错误（此前掩成整行 NULL）。
+            let mut projected = if is_star {
                 row.clone()
             } else {
-                Self::project_row_direct(&row, &stmt.columns, &columns, schema)
+                Self::project_row_direct_checked(&row, &stmt.columns, &columns, schema)?
             };
-            result_rows.push(projected);
+            for (e, _, _) in &sort_specs {
+                projected.push(Self::eval_expr_on_row(e, &row, schema)?);
+            }
+            keyed_rows.push(projected);
         }
-        let _ = table_id; // (table_id reserved for future composite_key reconstruction)
-        Ok(StreamingQueryResult::SelectReady {
+        if n_keys > 0 {
+            let is_null = |v: &Value| matches!(v, Value::Null);
+            keyed_rows.sort_by(|a, b| {
+                let (wa, wb) = (a.len() - n_keys, b.len() - n_keys);
+                for (k, (_, asc, nulls_first)) in sort_specs.iter().enumerate() {
+                    let (x, y) = (&a[wa + k], &b[wb + k]);
+                    match (is_null(x), is_null(y)) {
+                        (true, true) => continue,
+                        (true, false) | (false, true) => {
+                            let nulls_first = nulls_first.unwrap_or(*asc);
+                            return if is_null(x) == nulls_first {
+                                std::cmp::Ordering::Less
+                            } else {
+                                std::cmp::Ordering::Greater
+                            };
+                        }
+                        _ => {}
+                    }
+                    let c = order_by_cmp(x, y);
+                    if c != std::cmp::Ordering::Equal {
+                        return if *asc { c } else { c.reverse() };
+                    }
+                }
+                std::cmp::Ordering::Equal
+            });
+            // 去掉隐藏的排序键
+            for r in &mut keyed_rows {
+                let width = r.len() - n_keys;
+                r.truncate(width);
+            }
+        }
+        // DISTINCT / OFFSET / LIMIT 由 materialize() 应用（DISTINCT 在
+        // OFFSET / LIMIT 之前）
+        Ok(StreamingQueryResult::SelectStreaming {
             columns,
-            rows: result_rows,
+            rows: Box::new(keyed_rows.into_iter().map(Ok)),
+            order_by: None,
+            limit: stmt.limit,
+            offset: stmt.offset,
+            distinct: stmt.distinct,
+            max_result_rows: None,
+            size_hint: None,
         })
     }
 
@@ -2608,6 +2747,9 @@ impl QueryExecutor {
                     let prefix = pat[..pat.len() - 1].to_string();
                     if let Some(fc) = schema.get_column_position(cn) {
                         if matches!(col_types.get(fc), Some(ColumnType::Text)) {
+                            // 🔴 前缀扫描只读段: 先把写缓冲刷成段，刚 INSERT /
+                            // 刚提交的行才可见（另一条 LIKE 路径本来就有这一步）。
+                            let _ = store.flush_buffer();
                             if let Some(indices) = store.scan_row_indices_prefix(
                                 fc,
                                 prefix.as_bytes(),
@@ -2635,7 +2777,11 @@ impl QueryExecutor {
                                 use crate::storage::lsm::columnar::{FixedSegment, TextSegment};
                                 enum Col {
                                     Text(TextSegment),
+                                    Blob(TextSegment),
                                     Fixed(FixedSegment),
+                                    /// VECTOR / SPATIAL: no whole-column decode
+                                    /// for a point path — read per row.
+                                    Var,
                                     None,
                                 }
                                 // For single-segment tables (the bench/common case),
@@ -2645,19 +2791,28 @@ impl QueryExecutor {
                                     let mut columns_decoded: Vec<Col> =
                                         Vec::with_capacity(out_positions.len());
                                     for &pc in out_positions {
-                                        let c = if matches!(
-                                            col_types.get(pc),
-                                            Some(ColumnType::Text)
-                                        ) {
-                                            match seg.sst.read_text(pc) {
+                                        let c = match col_types.get(pc) {
+                                            Some(ColumnType::Text) => match seg.sst.read_text(pc) {
                                                 Ok(t) => Col::Text(t),
                                                 Err(_) => Col::None,
+                                            },
+                                            // 🔴 BLOB / VECTOR / SPATIAL fell into
+                                            // `read_fixed_i64` → Err → NULL: `SELECT
+                                            // id, emb, loc, body FROM t WHERE name
+                                            // LIKE 'x%'` returned NULL for every
+                                            // variable-width column.
+                                            Some(ColumnType::Blob) => match seg.sst.read_binary(pc)
+                                            {
+                                                Ok(t) => Col::Blob(t),
+                                                Err(_) => Col::None,
+                                            },
+                                            Some(ColumnType::Tensor(_) | ColumnType::Spatial) => {
+                                                Col::Var
                                             }
-                                        } else {
-                                            match seg.sst.read_fixed_i64(pc) {
+                                            _ => match seg.sst.read_fixed_i64(pc) {
                                                 Ok(f) => Col::Fixed(f),
                                                 Err(_) => Col::None,
-                                            }
+                                            },
                                         };
                                         columns_decoded.push(c);
                                     }
@@ -2671,6 +2826,15 @@ impl QueryExecutor {
                                                     .get_str(row_idx)
                                                     .map(|s| Value::Text(s.into()))
                                                     .unwrap_or(Value::Null),
+                                                Col::Blob(t) => t
+                                                    .get_bytes(row_idx)
+                                                    .map(|b| {
+                                                        Value::Blob(crate::types::ArcBytes::new(
+                                                            b.to_vec(),
+                                                        ))
+                                                    })
+                                                    .unwrap_or(Value::Null),
+                                                Col::Var => seg.read_var_value_at(pc, row_idx),
                                                 Col::Fixed(f) => match col_types.get(pc) {
                                                     Some(ColumnType::Float) => f
                                                         .get_f64(row_idx)
@@ -2725,19 +2889,26 @@ impl QueryExecutor {
                                     for &pc in out_positions {
                                         let col =
                                             col_cache.entry((*seg_idx, pc)).or_insert_with(|| {
-                                                if matches!(
-                                                    col_types.get(pc),
-                                                    Some(ColumnType::Text)
-                                                ) {
-                                                    match seg.sst.read_text(pc) {
-                                                        Ok(t) => Col::Text(t),
-                                                        Err(_) => Col::None,
+                                                match col_types.get(pc) {
+                                                    Some(ColumnType::Text) => {
+                                                        match seg.sst.read_text(pc) {
+                                                            Ok(t) => Col::Text(t),
+                                                            Err(_) => Col::None,
+                                                        }
                                                     }
-                                                } else {
-                                                    match seg.sst.read_fixed_i64(pc) {
+                                                    Some(ColumnType::Blob) => {
+                                                        match seg.sst.read_binary(pc) {
+                                                            Ok(t) => Col::Blob(t),
+                                                            Err(_) => Col::None,
+                                                        }
+                                                    }
+                                                    Some(
+                                                        ColumnType::Tensor(_) | ColumnType::Spatial,
+                                                    ) => Col::Var,
+                                                    _ => match seg.sst.read_fixed_i64(pc) {
                                                         Ok(f) => Col::Fixed(f),
                                                         Err(_) => Col::None,
-                                                    }
+                                                    },
                                                 }
                                             });
                                         let v = match col {
@@ -2745,6 +2916,15 @@ impl QueryExecutor {
                                                 .get_str(*local_row)
                                                 .map(|s| Value::Text(s.into()))
                                                 .unwrap_or(Value::Null),
+                                            Col::Blob(t) => t
+                                                .get_bytes(*local_row)
+                                                .map(|b| {
+                                                    Value::Blob(crate::types::ArcBytes::new(
+                                                        b.to_vec(),
+                                                    ))
+                                                })
+                                                .unwrap_or(Value::Null),
+                                            Col::Var => seg.read_var_value_at(pc, *local_row),
                                             Col::Fixed(f) => match col_types.get(pc) {
                                                 // 🔴 修复: Float 列此前用 `i as f64` 把
                                                 // f64 位模式当整数再数值转换 —— 1.5 会变成
@@ -2918,6 +3098,79 @@ impl QueryExecutor {
 /// Wrap a text-layout segment for a column whose SEGMENT TAG decides its
 /// value type: BLOB-tagged columns wrap as Blob (verbatim bytes on
 /// materialize), everything else as Text.
+/// Decode one projected column of one segment into per-row `Option<Value>`s
+/// for every column kind — fixed (incl. the calendar and BOOLEAN layouts),
+/// TEXT, BLOB, VECTOR and SPATIAL. The hand-rolled per-path decoders in this
+/// file each grew their own subset: one read every non-fixed column as TEXT
+/// (`s IN (…)` returned a BLOB as a lossy string and a VECTOR / GEOMETRY as
+/// NULL), another sent BLOB through the fixed-width reader. Paths that decode
+/// a whole column go through here so the subsets cannot drift again.
+/// A column the segment predates (ALTER TABLE ADD COLUMN) decodes as NULL.
+fn decode_segment_column(
+    seg: &crate::storage::col_segment::Segment,
+    pc: usize,
+    col_types: &[ColumnType],
+) -> Vec<Option<Value>> {
+    use crate::storage::lsm::columnar::ColumnTypeTag;
+    let n = seg.sst.num_rows;
+    if pc >= seg.sst.column_tags.len() {
+        return vec![None; n];
+    }
+    let all_none = || vec![None; n];
+    match col_types.get(pc) {
+        Some(ColumnType::Tensor(_)) if matches!(seg.sst.column_tags[pc], ColumnTypeTag::Vector) => {
+            let decoded = seg.sst.read_vectors(pc).unwrap_or_default();
+            seg.sst
+                .scatter_by_row_id(&decoded)
+                .into_iter()
+                .map(|v| v.map(|v| Value::Vector(crate::types::ArcVec::new(v))))
+                .collect()
+        }
+        Some(ColumnType::Spatial) if matches!(seg.sst.column_tags[pc], ColumnTypeTag::Spatial) => {
+            let decoded = seg.sst.read_spatial(pc).unwrap_or_default();
+            seg.sst
+                .scatter_by_row_id(&decoded)
+                .into_iter()
+                .map(|g| g.map(|g| Value::Spatial(std::boxed::Box::new(g))))
+                .collect()
+        }
+        Some(ColumnType::Blob) if matches!(seg.sst.column_tags[pc], ColumnTypeTag::Blob) => {
+            match seg.sst.read_binary(pc) {
+                Ok(t) => (0..n)
+                    .map(|i| {
+                        t.get_bytes(i)
+                            .map(|b| Value::Blob(crate::types::ArcBytes::new(b.to_vec())))
+                    })
+                    .collect(),
+                Err(_) => all_none(),
+            }
+        }
+        Some(ColumnType::Text) => match seg.sst.read_text(pc) {
+            Ok(t) => (0..n)
+                .map(|i| t.get_str(i).map(|s| Value::Text(s.into())))
+                .collect(),
+            Err(_) => all_none(),
+        },
+        Some(ct) if seg.sst.column_tags[pc].is_fixed() => match seg.sst.read_fixed_i64(pc) {
+            Ok(f) => (0..n)
+                .map(|i| match ct {
+                    ColumnType::Float => f.get_f64(i).map(Value::Float),
+                    ColumnType::Boolean => f.get_bool(i).map(Value::Bool),
+                    ColumnType::Timestamp => f
+                        .get_i64(i)
+                        .map(|m| Value::Timestamp(crate::types::Timestamp::from_micros(m))),
+                    ColumnType::Date => f
+                        .get_i64(i)
+                        .map(|d| Value::Date(crate::types::Date::from_days(d as i32))),
+                    _ => f.get_i64(i).map(Value::Integer),
+                })
+                .collect(),
+            Err(_) => all_none(),
+        },
+        _ => all_none(),
+    }
+}
+
 fn text_or_blob_seg(
     tags: &[crate::storage::lsm::columnar::ColumnTypeTag],
     ci: usize,

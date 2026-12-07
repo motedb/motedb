@@ -209,10 +209,14 @@ pub enum JoinType {
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
 pub enum SelectColumn {
-    Star,                            // *
-    Column(String),                  // column_name
+    Star, // *
+    /// `tbl.*` — every column of that table or alias. Expanded to plain
+    /// `Column` items before execution (`QueryExecutor::expand_stars`), the
+    /// same as a `*` that shares the SELECT list with other items.
+    QualifiedStar(String), // tbl.*
+    Column(String), // column_name
     ColumnWithAlias(String, String), // column_name AS alias
-    Expr(Expr, Option<String>),      // expression [AS alias]
+    Expr(Expr, Option<String>), // expression [AS alias]
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]

@@ -221,6 +221,124 @@ fn grouped_sums_over_non_numeric_columns() {
     );
 }
 
+/// 分组键是表达式（`GROUP BY k % 2`）时是另一条逐行路径，它此前自带一份
+/// 累加器（`MOTE_VEC=off`）: 整数和用回绕加法，BOOLEAN / DATE / TIMESTAMP 不
+/// 参与 SUM / AVG（`SUM(ts)` 恒为 0）。期望值与上一条同一套规则，由 Rust 侧
+/// 算出; 聚合列里的 NULL 同样跳过。
+#[test]
+fn expression_group_keys_aggregate_like_column_keys() {
+    let (_dir, db) = setup();
+
+    // 桶 k % 2: k = 0、2 → 0，k = 1 → 1
+    let mut per_p: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+    for i in 0..12 {
+        per_p.entry(i % 3 % 2).or_default().push(i);
+    }
+    let expect: Vec<String> = per_p
+        .iter()
+        .map(|(p, ids)| {
+            let n = ids.len() as f64;
+            let trues = ids.iter().filter(|&&i| row(i).1).count();
+            let micros: i64 = ids.iter().map(|&i| row(i).3.as_micros()).sum();
+            let first = ids.iter().map(|&i| row(i).3).min().unwrap();
+            let last = ids.iter().map(|&i| row(i).3).max().unwrap();
+            format!(
+                "Integer({p}), Integer({trues}), Integer({micros}), Float({:?}), Timestamp({first:?}), Timestamp({last:?})"
+            ,
+                micros as f64 / n
+            )
+        })
+        .collect();
+    assert_eq!(
+        canon_rows(&q(
+            &db,
+            "SELECT k % 2 AS p, SUM(b), SUM(ts), AVG(ts), MIN(ts), MAX(ts) FROM t GROUP BY k % 2 ORDER BY p"
+        )),
+        expect,
+        "expression key k % 2"
+    );
+
+    // 带 WHERE（布尔列对布尔字面量）: 只剩 id 为偶数的 6 行
+    let mut filtered: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+    for i in (0..12).step_by(2) {
+        filtered.entry(i % 3 % 2).or_default().push(i);
+    }
+    let expect: Vec<String> = filtered
+        .iter()
+        .map(|(p, ids)| {
+            let micros: i64 = ids.iter().map(|&i| row(i).3.as_micros()).sum();
+            format!("Integer({p}), Integer({}), Integer({micros})", ids.len())
+        })
+        .collect();
+    assert_eq!(
+        canon_rows(&q(
+            &db,
+            "SELECT k % 2 AS p, SUM(b), SUM(ts) FROM t WHERE b = TRUE GROUP BY k % 2 ORDER BY p"
+        )),
+        expect,
+        "expression key with WHERE"
+    );
+
+    // 聚合列带 NULL（跳过）、全空的组（SUM / AVG / MIN / MAX 为 NULL、COUNT(*) 仍计数）
+    db.execute("CREATE TABLE e (id INT PRIMARY KEY, v INT, ts TIMESTAMP)")
+        .unwrap();
+    db.execute(
+        "INSERT INTO e VALUES \
+         (0, 10, '2026-01-01 05:00:00'), (1, NULL, '2026-01-02 05:00:00'), \
+         (2, 5, NULL), (3, NULL, NULL)",
+    )
+    .unwrap();
+    let at = |y: i64, m: u32, d: u32| {
+        Timestamp::from_micros(days(y, m, d) * 86_400_000_000 + 5 * 3_600_000_000)
+    };
+    assert_eq!(
+        canon_rows(&q(
+            &db,
+            "SELECT id % 2 AS p, COUNT(*), COUNT(v), SUM(v), AVG(v), MIN(v), MAX(v), \
+             COUNT(ts), MIN(ts), MAX(ts) FROM e GROUP BY id % 2 ORDER BY p"
+        )),
+        vec![
+            // id 0、2: v = 10、5; ts = 1 月 1 日、NULL
+            format!(
+                "Integer(0), Integer(2), Integer(2), Integer(15), Float(7.5), Integer(5), Integer(10), \
+                 Integer(1), Timestamp({:?}), Timestamp({:?})",
+                at(2026, 1, 1),
+                at(2026, 1, 1)
+            ),
+            // id 1、3: v 全空; ts = 1 月 2 日、NULL
+            format!(
+                "Integer(1), Integer(2), Integer(0), Null, Null, Null, Null, \
+                 Integer(1), Timestamp({:?}), Timestamp({:?})",
+                at(2026, 1, 2),
+                at(2026, 1, 2)
+            ),
+        ],
+        "expression key with NULL aggregates"
+    );
+
+    // 整数和溢出 i64: 与不分组的聚合一致，落到 f64 而不是回绕成负数（三行同在
+    // 一组: id 都是偶数）
+    db.execute("CREATE TABLE big (id INT PRIMARY KEY, v INT)")
+        .unwrap();
+    db.execute(
+        "INSERT INTO big VALUES (0, 4000000000000000000), (2, 4000000000000000000), (4, 4000000000000000000)",
+    )
+    .unwrap();
+    let total = format!("Float({:?})", 3.0 * 4e18);
+    assert_eq!(
+        canon_rows(&q(&db, "SELECT SUM(v) FROM big")),
+        vec![total.clone()]
+    );
+    assert_eq!(
+        canon_rows(&q(
+            &db,
+            "SELECT id % 2 AS p, SUM(v) FROM big GROUP BY id % 2 ORDER BY p"
+        )),
+        vec![format!("Integer(0), {total}")],
+        "integer overflow under an expression key"
+    );
+}
+
 /// JOIN 分组的输出列名不带表前缀 —— 与普通 JOIN 投影、向量化 JOIN 分组
 /// 路径一致（此前关闭模式下是 `g.label`）。`ORDER BY g.label` 仍按 SELECT
 /// 列表里书写的名字解析，结果必须真的排好序。

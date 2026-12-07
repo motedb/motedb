@@ -1,41 +1,51 @@
 //! JOIN 执行簇：multi-way/positional/hash/expr-key join + 左右全外连接。
 use super::*;
 
+/// 两表 JOIN 快路径的 ORDER BY 键 —— 都在合并行（两表全列、列名带表前缀）上取值。
+#[derive(Clone)]
+enum JoinOrderKey {
+    /// 合并行的列下标（表列；`SELECT *` 时是第 i 个输出列）
+    Combined(usize),
+    /// SELECT 列表第 i 项是表达式，键取它的值（被输出列名 / 别名 / 序号引用）
+    ItemExpr(usize),
+    /// 在合并行上求值的 ORDER BY 表达式
+    Expr(Expr),
+}
+
 impl QueryExecutor {
-    /// Positional INNER JOIN fast path: scans both tables as Vec<Value> rows,
-    /// builds a hash table on the join column, probes, and concatenates — all
-    /// without converting to SqlRow(HashMap). Returns None if the query is too
-    /// complex for this path (e.g. column not found).
-    /// Shared JOIN result finalization: WHERE filter + projection + ORDER BY + LIMIT.
+    /// Shared JOIN result finalization: WHERE filter + ORDER BY + projection +
+    /// DISTINCT + OFFSET/LIMIT.
     /// Used by both the hash-join and PK-index-join paths to avoid code duplication.
-    pub(super) fn finalize_join_result(
+    fn finalize_join_result(
         &self,
         stmt: &SelectStmt,
         joined: Vec<Vec<Value>>,
         combined_cols: &[String],
+        order_keys: &[(JoinOrderKey, bool, Option<bool>)],
         lschema: &TableSchema,
         rschema: &TableSchema,
         lprefix: &str,
         rprefix: &str,
     ) -> Result<QueryResult> {
         use crate::sql::ast::SelectColumn;
+        let combined_schema = || {
+            let lncol = lschema.columns.len();
+            let mut s: TableSchema = (*lschema).clone();
+            for c in &mut s.columns {
+                c.name = format!("{}.{}", lprefix, c.name);
+            }
+            let mut rcols: Vec<_> = rschema.columns.clone();
+            for c in &mut rcols {
+                c.name = format!("{}.{}", rprefix, c.name);
+                c.position += lncol;
+            }
+            s.columns.extend(rcols);
+            s.rebuild_column_map();
+            s
+        };
         // Apply WHERE on the combined (pre-projection) rows if present.
         let filtered_joined = if let Some(ref wc) = stmt.where_clause {
-            let temp_schema = {
-                let lncol = lschema.columns.len();
-                let mut s: TableSchema = (*lschema).clone();
-                for c in &mut s.columns {
-                    c.name = format!("{}.{}", lprefix, c.name);
-                }
-                let mut rcols: Vec<_> = rschema.columns.clone();
-                for c in &mut rcols {
-                    c.name = format!("{}.{}", rprefix, c.name);
-                    c.position += lncol;
-                }
-                s.columns.extend(rcols);
-                s.rebuild_column_map();
-                s
-            };
+            let temp_schema = combined_schema();
             joined
                 .into_iter()
                 .filter(|row| {
@@ -49,56 +59,35 @@ impl QueryExecutor {
             joined
         };
 
-        // 🔑 ORDER BY 先于投影在 combined 全列行上解析: joined 行携带两表
-        // 全列 (combined_cols 含 "b.id" 等未投影列)。旧实现投影后才按输出
-        // 列名匹配, `ORDER BY a.id, b.id DESC` 的 b.id (未投影) 被裸名
-        // "id" 误匹配到 a.id — 第二排序键失效 (differential fuzz)。
-        // 限定名精确匹配 combined_cols; 裸名只允许唯一命中; 两者都失败的
-        // 键留给投影后按输出名 (别名) 二次解析。
-        let mut combined_specs: Vec<(usize, bool)> = Vec::new();
-        let mut unresolved_ob: Vec<&crate::sql::ast::OrderByExpr> = Vec::new();
-        if let Some(ref order_by) = stmt.order_by {
-            for ob in order_by {
-                let resolved = match &ob.expr {
-                    crate::sql::ast::Expr::Column(cn) => {
-                        if cn.contains('.') {
-                            combined_cols.iter().position(|c| c == cn)
-                        } else {
-                            let hits: Vec<usize> = combined_cols
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, c)| c.rsplit('.').next().unwrap_or(c) == cn)
-                                .map(|(i, _)| i)
-                                .collect();
-                            if hits.len() == 1 {
-                                Some(hits[0])
-                            } else {
-                                None
-                            }
-                        }
-                    }
-                    _ => None,
-                };
-                match resolved {
-                    Some(i) => combined_specs.push((i, ob.asc)),
-                    None => unresolved_ob.push(ob),
+        // 🔑 ORDER BY 在投影之前、合并行（两表全列）上求值：键可以是没投影的
+        // 表列（`ORDER BY b.id`）、表达式（`ORDER BY a.v + b.w`）、输出列名 /
+        // 别名 / 序号。键的解析见 `join_order_keys`；此前这条路径只认
+        // "合并行里唯一命中的列名"，其余键静默跳过 —— `ORDER BY a.v + b.w`、
+        // `ORDER BY 2` 的 JOIN 结果根本不排序，显式 NULLS FIRST/LAST 也被忽略。
+        let needs_schema = order_keys
+            .iter()
+            .any(|(k, _, _)| !matches!(k, JoinOrderKey::Combined(_)));
+        let schema = needs_schema.then(combined_schema);
+        let mut keyed: Vec<(Vec<Value>, Vec<Value>)> = filtered_joined
+            .into_iter()
+            .map(|row| {
+                let keys = order_keys
+                    .iter()
+                    .map(|(k, _, _)| self.join_order_key_value(k, &row, stmt, schema.as_ref()))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok((keys, row))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        keyed.sort_by(|a, b| {
+            for (i, (_, asc, nulls_first)) in order_keys.iter().enumerate() {
+                let cmp = order_key_cmp(&a.0[i], &b.0[i], *asc, *nulls_first);
+                if cmp != std::cmp::Ordering::Equal {
+                    return cmp;
                 }
             }
-        }
-        let mut filtered_joined = filtered_joined;
-        if !combined_specs.is_empty() {
-            filtered_joined.sort_by(|a, b| {
-                for &(idx, asc) in &combined_specs {
-                    let av = a.get(idx).cloned().unwrap_or(Value::Null);
-                    let bv = b.get(idx).cloned().unwrap_or(Value::Null);
-                    let cmp = order_by_cmp(&av, &bv);
-                    if cmp != std::cmp::Ordering::Equal {
-                        return if asc { cmp } else { cmp.reverse() };
-                    }
-                }
-                std::cmp::Ordering::Equal
-            });
-        }
+            std::cmp::Ordering::Equal
+        });
+        let filtered_joined: Vec<Vec<Value>> = keyed.into_iter().map(|(_, row)| row).collect();
 
         // Resolve output columns.
         let (column_names, projected_rows) = if stmt.columns.len() == 1
@@ -112,6 +101,8 @@ impl QueryExecutor {
         } else {
             let mut col_indices: Vec<Option<usize>> = Vec::new();
             let mut out_names: Vec<String> = Vec::new();
+            // (输出位置, 表达式) —— SELECT 列表里没起别名的表达式
+            let mut expr_cols: Vec<(usize, &crate::sql::ast::Expr)> = Vec::new();
             // Track which combined_cols indices have already been claimed by a
             // previous SELECT column. This prevents two SELECT columns from
             // matching the same combined_col when bare names are ambiguous
@@ -119,10 +110,17 @@ impl QueryExecutor {
             let mut claimed: std::collections::HashSet<usize> = std::collections::HashSet::new();
             for sc in &stmt.columns {
                 match sc {
+                    SelectColumn::QualifiedStar(q) => {
+                        return Err(MoteDBError::Query(format!(
+                            "SELECT {}.* is not supported on this join path",
+                            q
+                        )));
+                    }
                     SelectColumn::Star => {
                         for (i, name) in combined_cols.iter().enumerate() {
                             col_indices.push(Some(i));
-                            out_names.push(name.clone());
+                            // 与单个 `SELECT *` 一致: 不带表前缀
+                            out_names.push(name.rsplit('.').next().unwrap_or(name).to_string());
                         }
                     }
                     SelectColumn::Column(name) => {
@@ -148,10 +146,11 @@ impl QueryExecutor {
                         if let Some(p) = pos {
                             claimed.insert(p);
                             col_indices.push(Some(p));
+                            // JOIN 的约定: 列按列名输出、不带表前缀（`b.id` → `id`）
                             out_names.push(bare.to_string());
                         } else {
-                            col_indices.push(None);
-                            out_names.push(name.clone());
+                            // 两张表里都没有这一列: 是错误，不是一列 NULL
+                            return Err(MoteDBError::ColumnNotFound(name.clone()));
                         }
                     }
                     SelectColumn::ColumnWithAlias(name, alias) => {
@@ -176,73 +175,46 @@ impl QueryExecutor {
                             col_indices.push(Some(p));
                             out_names.push(alias.clone());
                         } else {
-                            col_indices.push(None);
-                            out_names.push(alias.clone());
+                            return Err(MoteDBError::ColumnNotFound(name.clone()));
                         }
                     }
-                    SelectColumn::Expr(_, alias) => {
+                    SelectColumn::Expr(expr, alias) => {
                         col_indices.push(None);
-                        out_names.push(alias.clone().unwrap_or_else(|| "expr".to_string()));
+                        out_names.push(
+                            alias
+                                .clone()
+                                .unwrap_or_else(|| format!("expr_{}", out_names.len())),
+                        );
+                        expr_cols.push((out_names.len() - 1, expr));
                     }
                 }
             }
-            let proj: Vec<Vec<Value>> = filtered_joined
+            // 🔴 SELECT 列表里的表达式在合并行（两表全列，列名带表前缀）上求值。
+            // 此前这一臂只登记"无来源列"，表达式一律输出 NULL、列名叫
+            // `expr` —— `SELECT a.x + b.y FROM a JOIN b …` 静默得到整列 NULL。
+            let expr_schema = (!expr_cols.is_empty()).then(combined_schema);
+            let proj = filtered_joined
                 .into_iter()
                 .map(|row| {
-                    col_indices
+                    let mut out: Vec<Value> = col_indices
                         .iter()
                         .map(|&oi| oi.and_then(|i| row.get(i)).cloned().unwrap_or(Value::Null))
-                        .collect()
+                        .collect();
+                    if let Some(schema) = &expr_schema {
+                        for (pos, expr) in &expr_cols {
+                            out[*pos] = self.eval_projected_expr(expr, &row, schema)?;
+                        }
+                    }
+                    Ok(out)
                 })
-                .collect();
+                .collect::<Result<Vec<_>>>()?;
             (out_names, proj)
         };
 
-        // 投影后二次解析: 只处理 combined 行上没命中的键 (别名/输出名)。
-        // 限定名精确匹配输出列; 裸名唯一命中; 未命中则跳过 (旧行为)。
-        let final_rows = if !unresolved_ob.is_empty() {
-            let sort_specs: Vec<(usize, bool)> = unresolved_ob
-                .iter()
-                .filter_map(|ob| {
-                    if let crate::sql::ast::Expr::Column(cn) = &ob.expr {
-                        if cn.contains('.') {
-                            column_names.iter().position(|c| c == cn)
-                        } else {
-                            let hits: Vec<usize> = column_names
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, c)| c.rsplit('.').next().unwrap_or(c) == cn)
-                                .map(|(i, _)| i)
-                                .collect();
-                            if hits.len() == 1 {
-                                Some(hits[0])
-                            } else {
-                                None
-                            }
-                        }
-                        .map(|idx| (idx, ob.asc))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            if sort_specs.is_empty() {
-                projected_rows
-            } else {
-                let mut rows = projected_rows;
-                rows.sort_by(|a, b| {
-                    for &(idx, asc) in &sort_specs {
-                        let av = a.get(idx).cloned().unwrap_or(Value::Null);
-                        let bv = b.get(idx).cloned().unwrap_or(Value::Null);
-                        let cmp = order_by_cmp(&av, &bv);
-                        if cmp != std::cmp::Ordering::Equal {
-                            return if asc { cmp } else { cmp.reverse() };
-                        }
-                    }
-                    std::cmp::Ordering::Equal
-                });
-                rows
-            }
+        // 🔴 DISTINCT 作用在投影后的输出行上。此前这条路径把 DISTINCT 整个
+        // 丢了：`SELECT DISTINCT t.g, u.g FROM t JOIN u ON …` 返回全部 join 行。
+        let final_rows = if stmt.distinct {
+            StreamingQueryResult::apply_distinct(projected_rows)
         } else {
             projected_rows
         };
@@ -262,6 +234,184 @@ impl QueryExecutor {
         })
     }
 
+    /// ORDER BY 键在一条合并行上的取值。
+    fn join_order_key_value(
+        &self,
+        key: &JoinOrderKey,
+        row: &[Value],
+        stmt: &SelectStmt,
+        schema: Option<&TableSchema>,
+    ) -> Result<Value> {
+        Ok(match key {
+            JoinOrderKey::Combined(i) => row.get(*i).cloned().unwrap_or(Value::Null),
+            JoinOrderKey::ItemExpr(i) => {
+                let schema = schema.expect("expression keys build the combined schema");
+                match stmt.columns.get(*i) {
+                    Some(crate::sql::ast::SelectColumn::Expr(e, _)) => {
+                        self.eval_projected_expr(e, row, schema)?
+                    }
+                    _ => Value::Null,
+                }
+            }
+            JoinOrderKey::Expr(e) => {
+                let schema = schema.expect("expression keys build the combined schema");
+                self.eval_projected_expr(e, row, schema)?
+            }
+        })
+    }
+
+    /// 把 `stmt.order_by` 的每个键解析成合并行上的取值方式。解析不了的键
+    /// （不存在的列、两表里都有的裸名、引用别名 / 子查询的表达式）返回 None
+    /// —— 调用方放弃快路径，交给通用路径。
+    fn join_order_keys(
+        stmt: &SelectStmt,
+        combined_cols: &[String],
+    ) -> Option<Vec<(JoinOrderKey, bool, Option<bool>)>> {
+        use crate::sql::ast::SelectColumn;
+        let order_by = stmt.order_by.as_ref()?;
+        fn bare(s: &str) -> &str {
+            s.rsplit('.').next().unwrap_or(s)
+        }
+        // 合并行里的列：限定名精确匹配，裸名只认唯一命中
+        let combined_pos = |name: &str| -> Option<usize> {
+            if let Some(i) = combined_cols.iter().position(|c| c == name) {
+                return Some(i);
+            }
+            let b = bare(name);
+            let mut hits = combined_cols
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| bare(c) == b)
+                .map(|(i, _)| i);
+            let first = hits.next()?;
+            if hits.next().is_some() {
+                None
+            } else {
+                Some(first)
+            }
+        };
+        let star_only = stmt.columns.len() == 1 && matches!(stmt.columns[0], SelectColumn::Star);
+        // 输出列名 —— 与 finalize_join_result 的投影规则一致：列按裸名、别名照写
+        let out_name = |i: usize| -> String {
+            if star_only {
+                return bare(&combined_cols[i]).to_string();
+            }
+            match &stmt.columns[i] {
+                SelectColumn::Column(n) => bare(n).to_string(),
+                SelectColumn::ColumnWithAlias(_, a) | SelectColumn::Expr(_, Some(a)) => a.clone(),
+                _ => String::new(),
+            }
+        };
+        // SELECT 列表第 i 项的取值方式
+        let item_key = |i: usize| -> Option<JoinOrderKey> {
+            if star_only {
+                return Some(JoinOrderKey::Combined(i));
+            }
+            match &stmt.columns[i] {
+                SelectColumn::Column(n) | SelectColumn::ColumnWithAlias(n, _) => {
+                    Some(JoinOrderKey::Combined(combined_pos(n)?))
+                }
+                SelectColumn::Expr(e, _) => {
+                    let mut names = Vec::new();
+                    if !Self::join_expr_columns(e, &mut names)
+                        || !names.iter().all(|n| combined_pos(n).is_some())
+                    {
+                        return None;
+                    }
+                    Some(JoinOrderKey::ItemExpr(i))
+                }
+                _ => None,
+            }
+        };
+        let n_out = if star_only {
+            combined_cols.len()
+        } else {
+            stmt.columns.len()
+        };
+        let mut keys = Vec::with_capacity(order_by.len());
+        for ob in order_by {
+            let key = match &ob.expr {
+                Expr::Column(cn) => {
+                    // 输出列名优先：别名（`SELECT b.w AS v … ORDER BY v` 排的是
+                    // b.w，不是表列 a.v / b.v）；两个输出列同名则是歧义
+                    let out_hits: Vec<usize> = (0..n_out).filter(|&i| out_name(i) == *cn).collect();
+                    match out_hits.as_slice() {
+                        [] => JoinOrderKey::Combined(combined_pos(cn)?),
+                        [i] => item_key(*i)?,
+                        _ => return None,
+                    }
+                }
+                // 序号
+                Expr::Literal(Value::Integer(n)) => {
+                    let i = usize::try_from(*n).ok()?.checked_sub(1)?;
+                    if i >= n_out {
+                        return None;
+                    }
+                    item_key(i)?
+                }
+                other => {
+                    if Self::is_aggregate_expr(other) || Self::expr_contains_window(other) {
+                        return None;
+                    }
+                    let mut names = Vec::new();
+                    if !Self::join_expr_columns(other, &mut names)
+                        || !names.iter().all(|n| combined_pos(n).is_some())
+                    {
+                        return None;
+                    }
+                    JoinOrderKey::Expr(other.clone())
+                }
+            };
+            keys.push((key, ob.asc, ob.nulls_first));
+        }
+        Some(keys)
+    }
+
+    /// 收集"纯"表达式（列、字面量、标量运算与函数）里引用的列名。遇到子查询、
+    /// 窗口、索引谓词这些不能在合并行上直接求值的节点返回 false。
+    fn join_expr_columns(expr: &Expr, out: &mut Vec<String>) -> bool {
+        match expr {
+            Expr::Column(n) => {
+                out.push(n.clone());
+                true
+            }
+            Expr::Literal(_) | Expr::Parameter(_) => true,
+            Expr::UnaryOp { expr, .. } => Self::join_expr_columns(expr, out),
+            Expr::BinaryOp { left, right, .. } => {
+                Self::join_expr_columns(left, out) && Self::join_expr_columns(right, out)
+            }
+            Expr::FunctionCall { args, .. } => args.iter().all(|a| Self::join_expr_columns(a, out)),
+            Expr::In { expr, list, .. } => {
+                Self::join_expr_columns(expr, out)
+                    && list.iter().all(|e| Self::join_expr_columns(e, out))
+            }
+            Expr::InHashset { expr, .. } => Self::join_expr_columns(expr, out),
+            Expr::Like { expr, pattern, .. } => {
+                Self::join_expr_columns(expr, out) && Self::join_expr_columns(pattern, out)
+            }
+            Expr::IsNull { expr, .. } => Self::join_expr_columns(expr, out),
+            Expr::Between {
+                expr, low, high, ..
+            } => {
+                Self::join_expr_columns(expr, out)
+                    && Self::join_expr_columns(low, out)
+                    && Self::join_expr_columns(high, out)
+            }
+            Expr::Case { whens, else_expr } => {
+                whens.iter().all(|(c, v)| {
+                    Self::join_expr_columns(c, out) && Self::join_expr_columns(v, out)
+                }) && else_expr
+                    .as_deref()
+                    .is_none_or(|e| Self::join_expr_columns(e, out))
+            }
+            _ => false,
+        }
+    }
+
+    /// Positional INNER JOIN fast path: scans both tables as Vec<Value> rows,
+    /// builds a hash table on the join column, probes, and concatenates — all
+    /// without converting to SqlRow(HashMap). Returns None if the query is too
+    /// complex for this path (e.g. column not found).
     pub(super) fn try_positional_inner_join(
         &self,
         stmt: &SelectStmt,
@@ -274,6 +424,23 @@ impl QueryExecutor {
     ) -> Result<Option<QueryResult>> {
         let lprefix = lalias.unwrap_or(ltable);
         let rprefix = ralias.unwrap_or(rtable);
+
+        // 这条路径只实现 "WHERE + 投影 + ORDER BY + DISTINCT + OFFSET/LIMIT"。
+        // LATEST BY、窗口函数、SELECT / WHERE 里的子查询交给通用路径 —— 此前
+        // LATEST BY 被静默丢掉，窗口 / 子查询按位置求值失败后被当成不匹配。
+        if stmt.latest_by.is_some()
+            || Self::stmt_has_window(stmt)
+            || stmt
+                .columns
+                .iter()
+                .any(|c| matches!(c, SelectColumn::Expr(e, _) if Self::expr_contains_subquery(e)))
+            || stmt
+                .where_clause
+                .as_ref()
+                .is_some_and(Self::expr_contains_subquery)
+        {
+            return Ok(None);
+        }
 
         // Resolve the bare join column names (strip table prefix).
         let lcol_bare = lcol_full.rsplit('.').next().unwrap_or(lcol_full);
@@ -297,6 +464,33 @@ impl QueryExecutor {
             None => return Ok(None),
         };
 
+        // Column names of the concatenated rows (left table's, then right table's).
+        let combined_cols: Vec<String> = lschema
+            .columns
+            .iter()
+            .map(|c| format!("{}.{}", lprefix, c.name))
+            .chain(
+                rschema
+                    .columns
+                    .iter()
+                    .map(|c| format!("{}.{}", rprefix, c.name)),
+            )
+            .collect();
+        // ORDER BY 的每个键都要能在合并行上取值，否则这条路径给不出正确的顺序
+        let order_keys = match Self::join_order_keys(stmt, &combined_cols) {
+            Some(k) => k,
+            None => return Ok(None),
+        };
+        // 🔑 早停只在 "纯 join + LIMIT" 时成立：WHERE / ORDER BY / DISTINCT 都要
+        // 先看到完整的 join 结果；带 OFFSET 时要凑够 OFFSET + LIMIT 行（此前
+        // 凑够 LIMIT 行就停，`LIMIT 5 OFFSET 3` 只剩 2 行）。
+        let early_break_ok =
+            stmt.where_clause.is_none() && stmt.order_by.is_none() && !stmt.distinct;
+        let needed = stmt
+            .offset
+            .unwrap_or(0)
+            .saturating_add(stmt.limit.unwrap_or(usize::MAX));
+
         // 🔑 PERF: PK-index nested-loop JOIN. When the right (inner) table's
         // join column is its PK and it uses ColSegmentStore, we can do O(K·log N)
         // PK lookups instead of scanning all N inner rows. For LIMIT 100 on a
@@ -314,20 +508,13 @@ impl QueryExecutor {
                 .get_or_create_col_segment_store(rtable, rschema.col_types())?;
             let _ = rstore.flush_buffer();
             let rtable_id = self.db.table_registry.get_table_id(rtable).unwrap_or(0) as u64;
-            let limit = stmt.limit.unwrap_or(usize::MAX);
-            // 🔑 Don't early-terminate when WHERE is present — finalize_join_result
-            // applies WHERE after the join, so we need all matching rows first,
-            // THEN take LIMIT. Early-break before WHERE gives too few results.
-            // 🔑 Same for ORDER BY (DESC especially: the top rows come LAST in
-            // scan order) and OFFSET (LIMIT+OFFSET rows needed after sorting).
-            let has_where =
-                stmt.where_clause.is_some() || stmt.order_by.is_some() || stmt.offset.is_some();
+            let capacity = stmt.limit.unwrap_or(lrows.len());
             let lncol = lschema.columns.len();
             let rncol = rschema.columns.len();
-            let mut joined: Vec<Vec<Value>> = Vec::with_capacity(lrows.len().min(limit));
+            let mut joined: Vec<Vec<Value>> = Vec::with_capacity(lrows.len().min(capacity));
 
             for (_, lrow) in &lrows {
-                if !has_where && joined.len() >= limit {
+                if early_break_ok && joined.len() >= needed {
                     break;
                 }
                 let lval = match lrow.get(lcol_pos) {
@@ -370,22 +557,11 @@ impl QueryExecutor {
                 }
             }
 
-            // Build column names + apply WHERE + project (shared with hash path).
-            let combined_cols: Vec<String> = lschema
-                .columns
-                .iter()
-                .map(|c| format!("{}.{}", lprefix, c.name))
-                .chain(
-                    rschema
-                        .columns
-                        .iter()
-                        .map(|c| format!("{}.{}", rprefix, c.name)),
-                )
-                .collect();
             return Ok(Some(self.finalize_join_result(
                 stmt,
                 joined,
                 &combined_cols,
+                &order_keys,
                 &lschema,
                 &rschema,
                 lprefix,
@@ -470,18 +646,17 @@ impl QueryExecutor {
         // 🔑 但 ORDER BY 存在时禁止早停: join 输出必须先收集全量再排序,
         // 截断 27 行再排序会让 LIMIT 边界取到错误的行 (differential fuzz:
         // ORDER BY i.id, t.id LIMIT 27 的最后一行与无 LIMIT 版本不一致)。
-        let limit = stmt.limit.unwrap_or(usize::MAX);
-        let early_break_ok = stmt.where_clause.is_none() && stmt.order_by.is_none();
+        let capacity = stmt.limit.unwrap_or(lrows.len());
         let lncol = lschema.columns.len();
-        let mut joined: Vec<Vec<Value>> = Vec::with_capacity(lrows.len().min(limit));
+        let mut joined: Vec<Vec<Value>> = Vec::with_capacity(lrows.len().min(capacity));
         for (_, lrow) in &lrows {
-            if early_break_ok && joined.len() >= limit {
+            if early_break_ok && joined.len() >= needed {
                 break;
             }
             if let Some(k) = lrow.get(lcol_pos).and_then(to_key) {
                 if let Some(matches) = hash.get(&k) {
                     for &ri in matches {
-                        if early_break_ok && joined.len() >= limit {
+                        if early_break_ok && joined.len() >= needed {
                             break;
                         }
                         let rrow = &rrows[ri].1;
@@ -494,22 +669,12 @@ impl QueryExecutor {
             }
         }
 
-        // Shared result finalization (WHERE + projection + ORDER BY + LIMIT).
-        let combined_cols: Vec<String> = lschema
-            .columns
-            .iter()
-            .map(|c| format!("{}.{}", lprefix, c.name))
-            .chain(
-                rschema
-                    .columns
-                    .iter()
-                    .map(|c| format!("{}.{}", rprefix, c.name)),
-            )
-            .collect();
+        // Shared result finalization (WHERE + ORDER BY + projection + DISTINCT + paging).
         Ok(Some(self.finalize_join_result(
             stmt,
             joined,
             &combined_cols,
+            &order_keys,
             &lschema,
             &rschema,
             lprefix,
@@ -1018,6 +1183,7 @@ impl QueryExecutor {
                         needed.insert(c.rsplit('.').next().unwrap_or(c).to_string());
                     }
                     SelectColumn::Expr(e, _) => collect_into(e, &mut needed, &mut prune_ok),
+                    SelectColumn::QualifiedStar(_) => prune_ok = false,
                     SelectColumn::Star => prune_ok = false,
                 }
             }
@@ -1611,6 +1777,7 @@ impl QueryExecutor {
                     });
                 }
             }
+            Self::sort_grouped_rows_before_paging(stmt, &out_names, &mut rows);
             let offset = stmt.offset.unwrap_or(0);
             if offset > 0 {
                 rows.drain(..offset.min(rows.len()));
@@ -1641,6 +1808,12 @@ impl QueryExecutor {
             let mut claimed: std::collections::HashSet<usize> = std::collections::HashSet::new();
             for sc in &stmt.columns {
                 match sc {
+                    SelectColumn::QualifiedStar(q) => {
+                        return Err(MoteDBError::Query(format!(
+                            "SELECT {}.* is not supported on this join path",
+                            q
+                        )));
+                    }
                     SelectColumn::Star => {
                         for (i, n) in acc_cols.iter().enumerate() {
                             idxs.push(i);
@@ -3125,6 +3298,13 @@ impl QueryExecutor {
             TableRef::Table { name, .. } => name,
             _ => return None,
         };
+        // 🔴 事务里对这张表有未提交写入: 这条路径直接扫存储，看不到本事务的
+        // INSERT / UPDATE / DELETE（`WHERE id IN (SELECT id FROM u WHERE w > 5)`
+        // 拿到的是事务开始前的集合）。让路给 execute_select_internal —— 它的
+        // 扫描会叠加事务写入。
+        if self.txn_has_uncommitted_writes(table_name) {
+            return None;
+        }
 
         // Get inner query's SELECT column — must be a single simple column
         let inner_col_name = match &subquery_stmt.columns[..] {

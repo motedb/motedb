@@ -4,6 +4,11 @@ use crate::types::{ColumnType, Row, SqlRow, TableSchema, Value};
 
 /// Convert storage Row (Vec<Value>) to SQL SqlRow (HashMap<String, Value>)
 pub fn row_to_sql_row(row: &Row, schema: &TableSchema) -> Result<SqlRow> {
+    row_values_to_sql_row(row, schema)
+}
+
+/// [`row_to_sql_row`] for a row that is only borrowed as a slice (位置行)
+pub(crate) fn row_values_to_sql_row(row: &[Value], schema: &TableSchema) -> Result<SqlRow> {
     let mut sql_row = SqlRow::with_capacity(schema.columns.len());
     for (i, col_def) in schema.columns.iter().enumerate() {
         let value = row.get(i).cloned().unwrap_or(Value::Null);

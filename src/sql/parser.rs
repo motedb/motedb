@@ -1044,6 +1044,20 @@ impl Parser {
             if matches!(self.current().token_type, TokenType::Star) {
                 self.advance();
                 columns.push(SelectColumn::Star);
+            } else if matches!(self.current().token_type, TokenType::Identifier(_))
+                && matches!(self.peek_token_type(), TokenType::Dot)
+                && self.position + 2 < self.tokens.len()
+                && matches!(self.tokens[self.position + 2].token_type, TokenType::Star)
+            {
+                // `tbl.*` — every column of that table / alias (the executor
+                // expands it, see `QueryExecutor::expand_stars`). Previously a
+                // parse error ("Expected identifier").
+                if let TokenType::Identifier(table) = &self.current().token_type {
+                    columns.push(SelectColumn::QualifiedStar(table.clone()));
+                }
+                self.advance();
+                self.advance();
+                self.advance();
             } else {
                 // Try to parse as expression
                 let expr = self.parse_expr(0)?;

@@ -240,39 +240,6 @@ impl ExprEvaluator {
         TLS_PARAMS.with(|p| *p.borrow_mut() = params);
     }
 
-    /// 🔑 Generate a column name for an expression, matching the executor's
-    /// expr_to_column_name format. Used for aggregate key construction so
-    /// SUM(q * p) builds the same key in both the executor and evaluator.
-    fn expr_to_name(expr: &Expr) -> String {
-        match expr {
-            Expr::Column(name) => name.clone(),
-            Expr::Literal(v) => format!("{:?}", v),
-            Expr::FunctionCall { name, args, .. } => {
-                let arg_str = if args.is_empty() {
-                    "*".to_string()
-                } else {
-                    args.iter()
-                        .map(Self::expr_to_name)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                };
-                format!("{}({})", name.to_uppercase(), arg_str)
-            }
-            Expr::BinaryOp { left, op, right } => {
-                format!(
-                    "{} {:?} {}",
-                    Self::expr_to_name(left),
-                    op,
-                    Self::expr_to_name(right)
-                )
-            }
-            Expr::UnaryOp { op, expr } => {
-                format!("{:?}{}", op, Self::expr_to_name(expr))
-            }
-            _ => format!("{:?}", expr),
-        }
-    }
-
     pub fn get_params(&self) -> Vec<Value> {
         TLS_PARAMS.with(|p| p.borrow().clone())
     }
@@ -909,6 +876,11 @@ impl ExprEvaluator {
             }
             UnaryOperator::Minus => {
                 match val {
+                    // 🔴 -NULL = NULL（SQL 的 NULL 传播）。此前落到下面的报错:
+                    // `-SUM(v)` 在 SUM 为 NULL 的组上整条查询报
+                    // "Cannot negate non-numeric value"，而位置求值器
+                    // （eval_expr_on_row）对同一个输入返回 NULL。
+                    Value::Null => Ok(Value::Null),
                     Value::Integer(i) => {
                         match i.checked_neg() {
                             Some(n) => Ok(Value::Integer(n)),
@@ -929,7 +901,7 @@ impl ExprEvaluator {
         &self,
         name: &str,
         args: &[Expr],
-        _distinct: bool,
+        distinct: bool,
         row: &SqlRow,
     ) -> Result<Value> {
         // Note: distinct parameter is only used for aggregate functions like COUNT(DISTINCT)
@@ -1014,20 +986,8 @@ impl ExprEvaluator {
                 // 🔑 Must match expr_to_column_name's format exactly. For
                 // expression args (e.g. q * p in SUM(q * p)), use the same
                 // format as expr_to_column_name: "q Mul p", not Debug format.
-                let arg_str = if args.is_empty() {
-                    "*".to_string()
-                } else {
-                    args.iter()
-                        .map(|a| match a {
-                            Expr::Column(c) => c.clone(),
-                            Expr::Literal(v) => format!("{:?}", v),
-                            // BinaryOp/other: match expr_to_column_name format
-                            _ => Self::expr_to_name(a),
-                        })
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                };
-                let key = format!("{}({})", name.to_uppercase(), arg_str);
+                let key =
+                    crate::sql::executor::QueryExecutor::function_call_name(name, distinct, args);
                 if let Some(val) = row.get(&key) {
                     Ok(val.clone())
                 } else {
@@ -1549,10 +1509,12 @@ impl ExprEvaluator {
                     ));
                 }
                 let val = self.to_float(&self.eval(&args[0], row)?)?;
+                // 🔑 负数不在定义域里 → NULL（SQLite / MySQL 的规则），不是报错。
+                // 此前这里报 InvalidArgument，而投影 / 派生表 / WHERE 各条路径把
+                // 这个错误吞成 NULL 或 NaN，`SELECT SQRT(-4)` 却报错 —— 同一个
+                // 函数四种结果。NULL 让 `WHERE SQRT(x) > 0` 过滤而不是整条查询失败。
                 if val < 0.0 {
-                    return Err(MoteDBError::InvalidArgument(
-                        "sqrt() of negative number".to_string(),
-                    ));
+                    return Ok(Value::Null);
                 }
                 Ok(Value::Float(val.sqrt()))
             }
@@ -1574,10 +1536,9 @@ impl ExprEvaluator {
                     ));
                 }
                 let val = self.to_float(&self.eval(&args[0], row)?)?;
+                // 非正数不在定义域里 → NULL（同 sqrt）
                 if val <= 0.0 {
-                    return Err(MoteDBError::InvalidArgument(
-                        "ln() of non-positive number".to_string(),
-                    ));
+                    return Ok(Value::Null);
                 }
                 Ok(Value::Float(val.ln()))
             }
@@ -1589,10 +1550,9 @@ impl ExprEvaluator {
                     ));
                 }
                 let val = self.to_float(&self.eval(&args[0], row)?)?;
+                // 非正数不在定义域里 → NULL（同 sqrt）
                 if val <= 0.0 {
-                    return Err(MoteDBError::InvalidArgument(
-                        "log() of non-positive number".to_string(),
-                    ));
+                    return Ok(Value::Null);
                 }
                 Ok(Value::Float(val.log10()))
             }
