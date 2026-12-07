@@ -32,6 +32,30 @@ active join that transaction** (standard SQL behavior):
 > (they survived rollback). That leak was fixed; the atomicity tests in
 > `tests/test_acid_comprehensive.rs` now lock this behavior down.
 
+### Reading your own writes
+
+A query inside the transaction sees the rows it has inserted and updated, and
+no longer sees the rows it has deleted. This holds for plain scans,
+aggregates, `GROUP BY` / `HAVING`, window functions, `DISTINCT`, `JOIN`,
+`LATEST BY`, subqueries, CTEs, derived tables, and every branch of `UNION` /
+`INTERSECT` / `EXCEPT` — the result is the same before and after `COMMIT`.
+
+`MATCH`, `KNN_SEARCH`, `ST_KNN_3D`, `ST_WITHIN_3D` and `ST_RADIUS_3D` in a
+`WHERE` clause see those writes too. Their row sets are computed exactly over
+"committed rows + this transaction's writes − its deletes", because the text,
+vector and spatial indexes only contain committed data.
+
+Two shapes still read committed storage only:
+
+- `ORDER BY emb <-> ?` takes its candidate rows from the vector index;
+  `ORDER BY loc <-> …` and `ORDER BY ST_DISTANCE_3D(…)` from the spatial
+  index or the committed segments.
+- A `JOIN` whose `WHERE` uses `MATCH`, `KNN_SEARCH` or a spatial predicate.
+
+While a table has uncommitted writes, queries on it run over the merged row
+set instead of the indexes, so they are slower than outside a transaction.
+After `COMMIT` or `ROLLBACK` they use the indexes again.
+
 ## API Reference
 
 | Feature | SQL | Rust API |

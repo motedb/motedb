@@ -153,6 +153,18 @@ GROUP BY day` 的第一列是 `Integer(20454)`，不是 `Date`; 时间戳列同�
   连同第一节里逐行聚合的 `MIN` / `MAX`，`src/sql` 里的裸值比较从 44 处降到
   40 处，棘轮上限一并调低。
 
+### 还在写缓冲里的行，与已经落盘的行用同一套过滤规则
+
+**默认配置下即可复现**。带 `WHERE col = 字面量` 的聚合在存储上折叠时，还没
+落盘的那部分行由 `buf_value_matches` 逐个判定，而它自带一套比较: 所有数字
+一律先转成 f64 —— 超过 2^53 的整数在那里丢精度（`WHERE big = 9007199254740993`
+会匹配上 9007199254740992 那一行），已经落盘的同一行却由段内的
+`cell_*_matches` 精确比较。一行能不能被选中，取决于它当时还在不在写缓冲里。
+
+现在缓冲里的值按它所在列的类型，直接走段内那组判定函数（整数 / 浮点 /
+布尔 / 文本 / BLOB 各一个），两边只有一套规则。单测把 2^53 附近的整数、
+NULL、各类型与不可比类型的组合在两侧逐一对拍。
+
 ### 通用路径: 过滤列上一有列索引，WHERE 就可能被整个忽略
 
 上一条修完后才暴露出来（两种模式下都有）。通用路径取数时，"索引查询没有
@@ -178,6 +190,164 @@ GROUP BY day` 的第一列是 `Integer(20454)`，不是 `Date`; 时间戳列同�
   0.05ms; `WHERE ival + 1 > 995 LIMIT 10` 53ms → 0.42ms;
   `LIMIT 10 OFFSET 100` 0.21ms。`… ORDER BY id LIMIT 10` 不变（约 61ms，
   仍是排序路径）; 无 LIMIT 的全扫描不变（约 49ms）
+
+### `GROUP BY` 没有 `ORDER BY`: 结果顺序每次执行都不同
+
+**默认配置下即可复现**，向量化执行器开 / 关都一样。分组是哈希表做的，输出
+顺序就是哈希表的遍历顺序，而 std 的 `HashMap` 每次执行都换一个随机哈希
+种子。600 行、201 个组的表上，18 种分组形状（单键 / 多键 / 文本 / 日期 /
+表达式键、带 WHERE、带 HAVING、带 LIMIT / OFFSET、连接后分组）每种执行
+100 次: 开启向量化时 16 种得到 100 种互不相同的行序，关闭时 14 种 ——
+不带 LIMIT 的查询值本身没错，但行序每次不同; 带 `LIMIT 5` 的每次取到的是
+不同的 5 个组，分页结果不可重现。
+
+- **现在**: 没有 ORDER BY 的分组结果按分组键升序返回（NULL 在最前，同升序
+  ORDER BY 的方言默认），与同一条查询显式写 `ORDER BY <分组键>` 的结果
+  逐行相同; 分组列不在 SELECT 列表里时（`SELECT COUNT(*) FROM t GROUP BY
+  g`）按全部输出列排序
+- 实现: 七条会在内部截断 OFFSET / LIMIT 的分组路径（向量化单表分组、向
+  量化连接分组、逐行表达式分组、位置分组、单遍分组、连接聚合、通用物化
+  路径）都在截断**之前**排好默认序 —— 只在最外层补排是不够的，那时取到的
+  已经是哈希序里碰巧靠前的组; 执行器出口处另统一排一次，覆盖子查询等入口
+- `DISTINCT` 与不带 ORDER BY 的 JOIN 不在此列，顺序仍未指定
+### GROUP BY 查询的 `ORDER BY <表达式>` 一律报错
+
+**默认配置下即可复现**，向量化执行器开 / 关都一样。分组结果上没有"原来的行"
+可供求值，排序键只能来自输出列; SELECT 列表里没有一字不差地出现同一个表达式
+时，`ORDER BY` 后面只要不是列名或序号就报 "ORDER BY expression … is not in the
+GROUP BY or SELECT list of the grouped result":
+
+- 对聚合再做运算: `ORDER BY SUM(v) * 2`、`ORDER BY MAX(v) - MIN(v)`
+- 标量函数包着聚合: `ORDER BY ROUND(AVG(v), 2)`、`ORDER BY LOWER(MAX(h))`
+- 对分组列做运算: `ORDER BY g * 2`、`ORDER BY -g`
+- 对 SELECT 别名做运算: `SELECT g, SUM(v) AS s … ORDER BY s * 2`
+- `ORDER BY SUM(v) IS NULL`、`ORDER BY CASE WHEN SUM(v) > … END`、`ORDER BY
+  SUM(v) BETWEEN …` / `IN (…)` / `LIKE …`
+- JOIN 后分组的查询上，不在 SELECT 列表里的单个聚合: `… FROM a JOIN b …
+  GROUP BY x ORDER BY SUM(v)`（单表上这一种有各自的快路径）
+
+同族的两处:
+
+- **SELECT 列表里聚合与分组列混在同一个表达式里报 "Column not found"**:
+  `SELECT g, COUNT(*) * 10 + g FROM t GROUP BY g`。复合聚合表达式先把聚合换成
+  算好的值，再对一个**空行**求值，剩下的 `g` 找不到
+- **分组键在 SELECT 里改了名，ORDER BY 写的是它原本的列名时排序键是错的**:
+  `SELECT g AS k FROM t GROUP BY g ORDER BY g` 的结果不有序; `SELECT g AS k,
+  COUNT(*) AS c FROM t GROUP BY g ORDER BY c DESC, g LIMIT 3` 的并列项每次取到
+  不同的组。这个名字对不上任何输出列，通用路径把它落到"配对的那一行输入"上
+  取值 —— 第 i 个输出组配的是第 i 行输入，属于别的组
+
+修复: 这样的 ORDER BY 项（表达式先换成它引用的 SELECT 别名所指的表达式）作为
+隐藏列追加到 SELECT 末尾一起求值，ORDER BY 改指隐藏列，排完序再摘掉 —— 结果的
+列名、列数与不写 ORDER BY 时相同。复合聚合表达式求值时剩下的列引用在组的
+代表行上取值（组内每行共享分组键）。
+
+### 结果列名随执行路径变
+
+**默认配置下即可复现**，向量化执行器开 / 关都有份:
+
+- **`COUNT(DISTINCT g)` 叫 `COUNT(g)`**: `SELECT COUNT(g), COUNT(DISTINCT g)
+  FROM t` 返回两个同名列（`SUM` / `AVG` / `MIN` / `MAX` 的 DISTINCT 同理）
+- **向量化分组路径丢了别名、剥了表前缀**: `SELECT t.g AS gg, COUNT(*) FROM t
+  GROUP BY t.g` 的第一列，开启向量化时叫 `g`，关闭时叫 `gg`。Python 绑定把
+  列名原样返回
+- **含聚合的复合表达式用 Debug 转储当列名**: `SUM(v) + 1` 叫
+  `SUM(v) Add Integer(1)`，`CASE … END` 叫
+  `Case { whens: [(BinaryOp { … })] … }`
+- **同一个表达式，三种名字**: 单表投影叫 `expr_0`; 无 FROM 的 SELECT、JOIN 的
+  通用投影、派生表上叫 Debug 转储（`BinaryOp { left: Column("t.id"), op: Add,
+  right: Column("u.amt") }`）; JOIN 快路径上叫 `expr`
+- **JOIN 的各条路径之间列名不一致**: 哈希连接 / 主键连接 / 向量化分组 / 逐行
+  聚合给的是不带表前缀的列名，通用路径（SELECT 里带表达式、计算键连接等形状
+  落在这里）留着表前缀 —— `SELECT t.g, d.label FROM t JOIN d ON t.g % 2 + 1 =
+  d.k` 是 `[t.g, d.label]`，把 ON 换成 `t.g = d.k` 就是 `[g, label]`
+- 单表分组路径与逐行路径对 `SELECT t.g, COUNT(*) … GROUP BY t.g` 的第一列也叫法
+  不同（`g` 与 `t.g`）
+- JOIN 的通用路径上，SELECT 里写错的列名不报错，而是给出一列 NULL
+
+现在只有一条约定（`default_select_column_name`）: 列照 SELECT 里书写的名字
+（起了别名就是别名）; FROM 是 JOIN 时列名不带表前缀（`SELECT t.id, d.label
+FROM t JOIN d …` → `id`, `label`，与 PostgreSQL / MySQL 相同，JOIN 的各条路径
+一致）; 含聚合的表达式用 SQL 文本，DISTINCT 照写; 其余表达式是
+`expr_<SELECT 序号>`。散在各处手写聚合列名的十几处代码（HAVING / ORDER BY
+按名字找回聚合值的键也在内）收敛到 `function_call_name` / `expr_to_column_name`;
+求值器里那份拷贝（`ExprEvaluator::expr_to_name`）一并删除。
+83 种查询形状 × 3 种布局（写缓冲 / CHECKPOINT 后 / 建了列索引），两种模式下
+列名逐项相同。
+
+### `SELECT *, col` 丢列、给错数据; `t.*` 是解析错误
+
+**默认配置下即可复现**，向量化执行器开 / 关都有份，已发布的 0.18.5 上同样
+复现。docs/06 里全文检索与空间索引的两个示例就是这个形状（`SELECT *,
+BM25_SCORE(…) AS score FROM … ORDER BY score DESC`）。
+
+- **与其他项并列的 `*` 没有哪条路径展开**: 结果的列名是 `["*", "n"]`，每行的
+  值只有星号覆盖的那几列 —— `SELECT *, id + 1 AS n FROM t` 的 `n` 整列丢失;
+  `SELECT *, 1 / 0 AS x FROM t` 里的表达式根本不求值
+- 当成派生表再取那一列（`SELECT n FROM (SELECT *, id + 1 AS n FROM t) x`），
+  取到的是第一列的值
+- JOIN 上 `SELECT *, d.label FROM t JOIN d …` 的 `*` 是一列 NULL
+- 关闭向量化执行器时 `SELECT id, * FROM t` 每行只有前 3 个值
+- `SELECT t.* FROM t` 报 "Expected identifier"
+
+现在 SELECT 的两个入口把与其他项并列的 `*`、以及每个 `t.*` 按 FROM 里的顺序
+换成具体的列（`expand_stars`），之后所有执行路径看到的都是普通的列项; 单独
+一个 `*` 保持原样。列名与 `SELECT *` 相同: FROM 只有一个数据源时不带前缀，
+JOIN 上不带表前缀; `a.*` / `b.*` 区分自连接的两侧; FROM 里没有那个表或别名
+时报错。`SELECT *, COUNT(*) … GROUP BY g` 保持报错。FROM 是派生表 / 表函数
+又带混合星号时，会多执行一次子查询来取列名（少见的形状，以正确优先）。
+
+### SELECT 列表里的表达式静默给出 NULL 或整行
+
+**默认配置下即可复现**，向量化执行器开 / 关都一样，已发布的 0.18.5 上同样
+复现。这一族是一处"把错误掩成 NULL"带出来的:
+
+- **一元加号**: `SELECT +g FROM t` 每一行都是 NULL。列段投影用位置求值器
+  求值，它没有一元加号这一臂，报"不认识的表达式"; 而投影循环把除零以外的
+  一切错误掩成 NULL
+- **同一次掩蔽吞掉了类型错误**: `SELECT -text_col FROM t` 本该报
+  "Cannot negate non-numeric value"，结果是整列 NULL
+- **JOIN 快路径上 SELECT 列表里的表达式一律是 NULL**、列名叫 `expr`:
+  `SELECT a.x + b.y FROM a JOIN b ON …`（自连接 `t JOIN t AS b`、`t AS a JOIN
+  t AS b`、`t, t AS b` 都走这里）; 不同表之间的连接走通用路径，值是对的
+- **非分组查询里引用 SELECT 别名、或写了不存在的列名**: `SELECT id, g AS w,
+  w * 2 AS d FROM t` 返回整行 —— 3 个列名、每行 5 个值; `SELECT id + 1 FROM t
+  WHERE s IN (SELECT s FROM t)` 在 1 个列名下每行 3 个值
+- **一元负号对 NULL 报错**: `-NULL`、`SELECT g, -SUM(v) FROM t GROUP BY g`
+  （SUM 为 NULL 的组）报 "Cannot negate non-numeric value"，而 SQL 里
+  -NULL = NULL; 位置求值器对同一个输入返回 NULL —— 同一个运算符两套规则
+
+修复: 位置求值器补上一元加号; 一元负号在 NULL 上返回 NULL（两个求值器一
+致）; 投影里求值出错（类型错误、列不存在）照常返回错误，位置求值器不认识的
+形状交给完整的 SqlRow 求值器（`eval_projected_expr`）; JOIN 快路径在合并行
+（两表全列，列名带表前缀）上求值 SELECT 表达式。SELECT 列表里引用别名仍是
+错误（`Column not found`）—— 现在两种查询里都是，不再返回整行。
+
+### 数学函数在定义域外: 报错、NaN 还是 NULL，取决于走哪条路径
+
+**默认配置下即可复现**，向量化执行器开 / 关都一样，已发布的 0.18.5 上同样
+复现。这一条是上一节去掉投影掩蔽之后露出来的: 掩蔽一去掉，
+`SELECT SQRT(v) FROM t` 对负数直接报错。
+
+- **`SQRT(负数)`、`LN(0)`、`LOG(负数)`**: 完整求值器报 InvalidArgument，投影
+  路径把这个错误吞成 NULL（test_sql_functions 里的既有约定），无 FROM 的
+  `SELECT SQRT(-4)` 报错，WHERE 用的简单求值器给 NaN / -inf ——
+  `WHERE SQRT(v) > 0` 靠"NaN 比较恒为假"才碰巧过滤对了
+- **同一个函数在 WHERE 与 SELECT 里是两种语义**（简单求值器自带一份实现）:
+  `FLOOR(f)` / `CEIL(f)` 在 WHERE 里是浮点、在 SELECT 里是整数; `WHERE
+  ROUND(f, 2) = …` 的第二个参数被丢掉; 文本参数在 WHERE 里是 NULL、在 SELECT
+  里是类型错误
+- **`ABS(text_col)`**: SELECT 里是 NULL，`SUM(ABS(text_col))` 报 "abs()
+  requires numeric argument"
+
+现在定义域外的输入给 NULL（SQLite / MySQL 的规则）: `SELECT SQRT(-4)`、
+`SELECT SQRT(v) FROM t`、`SUM(SQRT(v))`、`WHERE SQRT(v) > 0` 四处一致，WHERE
+是过滤而不是整条查询失败。简单求值器的数学函数交给完整求值器（每线程一个，
+不逐行分配），位置求值器的 ABS 对非数值同样报类型错误。
+
+未改动、需要知道的一点: WHERE 里**求值出错**的行（`WHERE v / 0 > 1`、`WHERE
+ABS(text_col) > 1`）仍然按"不匹配"处理而不是报错 —— 这是逐行过滤路径一贯的
+约定。
 
 ### `EXPLAIN` 对 JOIN 查询不再报错
 
@@ -208,18 +378,20 @@ GROUP BY day` 的第一列是 `Integer(20454)`，不是 `Date`; 时间戳列同�
 - **聚合的类型规则与默认模式不一致**: `SUM(text_col)` 是 `Float(-0.0)`、
   `AVG(text_col)` 是 NULL、`MIN` / `MAX` 对 BOOLEAN 列返回 Integer、`SUM`
   把 `i64::MIN` 当哨兵丢掉; 分组里对 BOOLEAN / DATE / TIMESTAMP 列求
-  `SUM` / `AVG` 恒为 0
+  `SUM` / `AVG` 恒为 0 —— 分组键是表达式时同样（`SELECT k % 2 AS p, SUM(ts)
+  FROM t GROUP BY k % 2` 的 `SUM(ts)` / `AVG(ts)` 是 0 / 0.0），那条路径的
+  整数和还会回绕成负数
 - **聚合列名**: `SELECT COUNT(*) FROM t` 的结果列叫 `expr_0`（开启时叫
   `COUNT(*)`）。Python 绑定把列名原样返回
 
 成因: 三份过滤聚合扫描（`count_filtered` / `aggregate_filtered` /
 `aggregate_multi_filtered`）各自手写一套"字面量怎么与单元格比较"，每套的
 缺口都不一样。现在收敛为一处 —— `FilterTarget`（字面量的类型视图）加
-每种列类型一个判定函数，三个扫描统一调用。逐行聚合那边同样有三份各自的
-值级累加器（单表物化聚合、通用分组、JOIN 聚合），规则互不相同; 现在共用
-一个 `ValueAgg`（与向量化累加器同一套规则），行级比较谓词改走语义层
-`semantics::eval_cmp`。`src/sql` 里的裸值比较由此从 49 处降到 45 处，棘轮
-上限一并调低。
+每种列类型一个判定函数，三个扫描统一调用。逐行聚合那边同样有四份各自的
+值级累加器（单表物化聚合、通用分组、表达式分组键的分组、JOIN 聚合），规则
+互不相同; 现在共用一个 `ValueAgg`（与向量化累加器同一套规则），行级比较
+谓词改走语义层 `semantics::eval_cmp`。`src/sql` 里的裸值比较由此从 49 处降到
+45 处，棘轮上限一并调低。
 
 列名: 通用路径给顶层聚合调用按 SQL 文本命名，与向量化路径、JOIN 路径、
 分组路径一致; 普通表达式列的 `expr_N` 约定不变。35 种查询形状的结果列名
@@ -244,6 +416,307 @@ GROUP BY day` 的第一列是 `Integer(20454)`，不是 `Date`; 时间戳列同�
   - key 区间交错的六段布局（归并分支）: 无 LIMIT 全扫描 14.3ms → 9.3ms，
     `LIMIT 10000 OFFSET 200000` 12.2ms → 8.7ms
 
+### 两表 INNER JOIN 快路径丢子句: DISTINCT、分页、ORDER BY、子查询、LATEST BY
+
+**默认配置下即可复现**，向量化执行器开 / 关都一样，已发布的 0.18.5 上同样
+复现。两表等值连接、不带 GROUP BY / HAVING / 聚合的查询（`FROM a JOIN b ON
+a.x = b.y`，含自连接与 `FROM a, b WHERE a.x = b.y`）有一条自己的执行路径，
+WHERE / 投影 / ORDER BY / DISTINCT / 分页都在这条路径里各自实现，不经通用路径
+的收尾逻辑。漏掉的形状不是报错，是直接给错数据:
+
+- **`DISTINCT` 整个子句被丢掉**: `SELECT DISTINCT t.g, u.g FROM t JOIN u ON
+  t.id = u.id` 返回全部 join 行（30 行表上是 30 行，其中只有 15 个不同的值对）
+- **`LIMIT n OFFSET m` 只剩 n - m 行**: join 结果凑够 n 行就早停，然后才跳过
+  m 行 —— `… LIMIT 5 OFFSET 3` 返回 2 行
+- **`DISTINCT … LIMIT n` 拿到重复行**: 同一个早停发生在去重之前，
+  `SELECT DISTINCT a.k FROM a JOIN b ON … LIMIT 3` 返回三个 0
+- **ORDER BY 只认一种键**: 合并行里"按名字唯一命中"的列。其余的键被静默
+  跳过，结果根本不排序 —— `ORDER BY a.v + b.w DESC`、`ORDER BY 2`（序号）
+- **别名与表列同名时按表列排**: `SELECT b.w AS v, a.k FROM a JOIN b ON …
+  ORDER BY v` 排的是 a.v
+- **显式 `NULLS FIRST / LAST` 被忽略**: 这条路径的比较器固定 NULL 在前
+- **`WHERE EXISTS (…)` / `WHERE a.v < (SELECT MAX(v) FROM c)` 返回空结果**:
+  按位置求值失败被当成"不匹配"
+- **`LATEST BY` 被丢掉**: `… FROM a JOIN b ON … LATEST BY a.k` 返回全部 join 行
+
+修复: ORDER BY 的每个键在投影之前、合并行（两表全列）上求值 —— 没投影的表列、
+表达式、输出列名 / 别名 / 序号都解析得到（输出列名优先于同名表列），NULL 的
+位置按子句来; DISTINCT 作用在投影后的输出行上; 早停只在"纯 join + LIMIT"时
+成立，阈值是 OFFSET + LIMIT。WHERE / SELECT 里带子查询、窗口函数、`LATEST
+BY`，或 ORDER BY 的键在这条路径上解析不了（引用了别名的表达式、两表里都有
+的裸名）时，放弃快路径交给通用路径，不再猜。
+
+同族的一处: 外层对显式 `NULLS FIRST / LAST` 的补排（`apply_order_by`）按输出
+列名解析 `ORDER BY`。JOIN 的输出列名不带表前缀，`SELECT c.id, c.k, b.id …
+ORDER BY c.k NULLS LAST, c.id, b.id` 里的 `c.id` 解析不到，落到按名字求值时
+撞上后插入的 `b.id` —— 按第二张表的列排了序。现在先照 SELECT 列表的书写
+形式定位输出列。
+
+### 事务里的读己之写: 聚合、分组、窗口、连接、子查询看不到未提交的写入
+
+**默认配置下即可复现**，向量化执行器开 / 关都一样，已发布的 0.18.5 上同样
+复现。同一事务里的 INSERT / UPDATE / DELETE 只对一部分查询可见。取行的扫描
+路径早就合并了事务的写入，但聚合 / GROUP BY / HAVING / 窗口 / DISTINCT / JOIN /
+MATCH / 子查询各自读存储，看到的是事务开始前的状态 —— 要到 COMMIT 之后结果
+才变:
+
+- `BEGIN; INSERT INTO t VALUES (100, 7, 3, …);` 之后 `SELECT SUM(v) + 1 FROM t`、
+  `SELECT COALESCE(SUM(v), 0) FROM t` 还是插入前的值（不带运算的
+  `SELECT SUM(v)` 是对的）
+- `DELETE FROM t WHERE id >= 35` 之后 `SELECT g, COUNT(*) FROM t GROUP BY g`
+  仍带着被删的行，`HAVING` 按旧行数筛
+- `SELECT SUM(v) + 1`、`COALESCE(SUM(v), 0)`、`SELECT id, (SELECT COUNT(*)
+  FROM t) AS n FROM t`、`SELECT id, SUM(v) OVER (PARTITION BY g)`、`SELECT t.g,
+  SUM(w) FROM t JOIN u ON t.id = u.id GROUP BY t.g`、CTE 与派生表里的分组
+- `SELECT id FROM t WHERE id IN (SELECT id FROM u WHERE w > 5)`: 事务里新插入
+  的 u 行不参与
+- `SELECT id FROM t WHERE MATCH(s, 'x1')` 看不到事务里改成 `'x1'` 的行;
+  `SELECT DISTINCT g FROM t ORDER BY g`、`SELECT id, v FROM t WHERE g = 1 ORDER
+  BY v DESC, id LIMIT 3` 停在写入之前
+- `SELECT id, g, ts, v FROM t LATEST BY g` 取的仍是写入之前每组的最旧 /
+  最新行
+- `SELECT g, COUNT(*) FROM t GROUP BY g UNION ALL SELECT g, COUNT(*) FROM u
+  GROUP BY g`、派生表里的 `… GROUP BY g UNION ALL …` 的分支照旧按已提交的
+  行算
+- `SELECT id, g FROM t WHERE KNN_SEARCH(emb, […], 3) AND g = 9`、`SELECT COUNT(*)
+  FROM t WHERE ST_RADIUS_3D(loc, 0, 0, 0, 1)` 看不到事务里新插入的行（见下面
+  两节）
+
+一组 84 条覆盖各条路径的查询上，0.18.5 里"混合写入"场景有 46 条的事务内结果
+与提交后不同（插入 37、更新 18、删除 45 条; 关闭向量化执行器时每种场景各多
+1 条）。
+
+修复: 语句的 FROM 表在本事务里有未提交写入时，把"已提交的行 + 事务写入 −
+事务删除"这份行集注册成内部的物化 CTE，语句改在它上面执行（`txn_overlay_
+select`）; 分组 / HAVING / 窗口 / DISTINCT / JOIN / LATEST BY / 带 MATCH 的
+WHERE、以及 CTE、派生表、`UNION` / `INTERSECT` / `EXCEPT` 的每个分支，都走
+各自原本的通用路径; 每种场景里每条查询单独作为写入之后的第一条语句时结果
+相同。全表聚合与分组另有直接在叠加行集上累加的路径
+（`txn_aggregate_overlaid`）; `WHERE col IN (SELECT …)` 的子查询在事务里不再
+走"流式读存储建集合"的快路径。ROLLBACK 之后行集的注册不残留，每条查询回到
+事务开始前的结果。
+
+未改动、需要知道的几点:
+- 事务里按距离排序的 `ORDER BY emb <-> […]`、`ORDER BY loc <-> POINT3D(…)`、
+  `ORDER BY ST_DISTANCE_3D(…)`，以及未入文档的旧写法 `VECTOR_SEARCH`，仍读
+  已提交的存储 —— 这类按索引取近邻行，叠加行集上没有索引。`KNN_SEARCH`、`MATCH`、`ST_KNN_3D` / `ST_WITHIN_3D` /
+  `ST_RADIUS_3D` 不在此列（见下面两节）
+- 同一条语句引用同一张有未提交写入的表几次（自连接、`UNION` 的几个分支），
+  叠加行集就物化几次 —— 事务里每个分支各扫一遍，正确但不是快路径
+- 带 `MATCH` / `KNN_SEARCH` / 空间谓词的 JOIN 不走叠加（列名限定只按单表
+  处理）—— 事务里的写入对这类 JOIN 不可见
+
+### `WHERE KNN_SEARCH(…)` 配其他子句: ORDER BY 被忽略、OFFSET 被忽略、聚合报错、与 AND 组合返回 0 行
+
+**默认配置下即可复现**，向量化执行器开 / 关都一样，已发布的 0.18.5 上同样
+复现。`WHERE KNN_SEARCH(col, […], k)` 有一条快路径: 查一次向量索引、批量取
+行、直接投影。它此前不看语句的形状，WHERE 恰好是一个裸 `KNN_SEARCH` 就接手:
+
+- `ORDER BY` 被忽略 —— `… WHERE KNN_SEARCH(…) ORDER BY id` 返回的仍是距离序
+- `OFFSET` 被忽略 —— `LIMIT 2 OFFSET 1` 返回的还是前 2 行
+- 聚合与 `GROUP BY` 报 "Aggregate function COUNT not yet implemented"; 窗口
+  函数返回空结果
+- 与 `AND` 组合（`KNN_SEARCH(…) AND g = 1`）在默认模式下返回 0 行，在事务里
+  报 "unsupported expression: KnnSearch" —— 谓词只能在带行号的物化行上求值，
+  这类语句却被送去了列存扫描
+- 没有向量索引、或图还没建好时，顶层路径上 `KNN_SEARCH` 静默返回 0 行; 带
+  `LIMIT` 时取到的是 id 最小的几行，不是最近的几行（全表近邻算出来的是存储
+  key，与行上的行号对不上）
+- `NOT KNN_SEARCH(…)`、`NOT ST_KNN_3D(…)` 恒为 0 行: 复合表达式里嵌着的这两个
+  谓词落到普通求值器上，求值器对它们只会报错，过滤时被当成"不匹配"
+- 事务里 `KNN_SEARCH` 读已提交的索引与已提交的行，本事务新插入的行、改过向量
+  的行不参与
+
+修复: `KNN_SEARCH` 与 `ST_KNN_3D` 一样按"近邻行号集合的成员判定"求值，集合
+每条语句只算一次; 快路径只接手"纯投影 + LIMIT"，其余形状交给物化路径 ——
+ORDER BY、OFFSET、DISTINCT、`AND` / `OR` / `NOT`、聚合、GROUP BY / HAVING、
+窗口函数、别名、派生表都照常生效。没有可用的向量索引时按全表精确近邻算，
+与有索引时同一个出序（由近到远）。事务里的近邻集合在叠加了本事务写入的行集
+上精确算，新插入的行、改过向量的行照常参与，删掉的行不参与。
+
+### 事务里的空间谓词: `ST_KNN_3D` / `ST_WITHIN_3D` / `ST_RADIUS_3D` 看不到未提交的写入
+
+**默认配置下即可复现**，向量化执行器开 / 关都一样，已发布的 0.18.5 上同样
+复现（有无空间索引都一样）。这类语句此前留在直接读存储 / 空间索引的路径上:
+事务里 `INSERT` 一个点之后，`SELECT COUNT(*) FROM t WHERE ST_RADIUS_3D(loc,
+0, 0, 0, 1)` 不计入它，`ST_KNN_3D` 的近邻里没有它，改过位置的点还按旧位置
+算，删掉的行还在。
+
+修复: WHERE 里带空间谓词的语句与 `KNN_SEARCH` 一样改在叠加行集上执行 —— 半径
+与包围盒按行值判定，近邻集合在叠加行集上精确算。不带 ORDER BY 时近邻行由近
+到远出，与有空间索引的表同一个出序。
+
+顺带修了没有空间索引的表: `WHERE ST_KNN_3D(…, 3) LIMIT 2` 此前取到的是 id 最小
+的两行（通用路径按扫描序出行），现在是最近的两行; 还在写缓冲里的行此前因为
+行号对不上，从不参与全表近邻。
+
+### GEOMETRY / VECTOR / BLOB 列读回 NULL、别的行的值，或被 UPDATE 抹掉
+
+**默认配置下即可复现**，向量化执行器开 / 关都一样，已发布的 0.18.5 上同样
+复现。这一类是存储层读路径的缺口，不限于空间查询:
+
+- **写缓冲里的行点查为 NULL**: `INSERT` 之后立刻 `SELECT … FROM t WHERE id =
+  k`，GEOMETRY 列是 NULL（整表扫描是对的）。UPDATE / DELETE 重写前也走这条
+  读路径 —— 给一个还没刷盘的行改任何别的列，它的几何体就被永久写成 NULL
+- **UPDATE 之后几何体换成别的行的**: 行已刷盘、段的 key 数组尚未载入时点查，
+  SPATIAL 点读取行号用的是块首行的 key，`WHERE id = 2` 读到第 1 行的点; UPDATE
+  把这个点写了回去。CHECKPOINT、合并、重开数据库之后依然是错的
+- **墓碑行之后的所有行顺移一位**: 段里删掉一行之后再插入的行，几何体逐行后移
+  —— 第 1 行读到 NULL、第 2 行读到第 1 行的点。段读取器对墓碑行直接跳过、不跨
+  过它的字节; 合并重写走同一个读取器，合并之后错值被写回段文件（空间索引的
+  构建用的也是它）
+- **按文本过滤时变长列全是 NULL 或换了类型**: `WHERE s = 'x1'` 把 GEOMETRY 投影
+  成 NULL、把 BLOB 读成 TEXT; `WHERE s LIKE 'x1%'` 把 VECTOR / BLOB / GEOMETRY 全部
+  投影成 NULL; `ORDER BY … LIMIT` 的 top-k 路径把 BLOB 投影成 NULL; `WHERE s IN
+  (SELECT …)` 把 BLOB 读成 TEXT、把 VECTOR / GEOMETRY 读成空的 TEXT 或 NULL。
+  BLOB 的字节多半不是合法的 UTF-8，被读成 TEXT 的那些值落在 `String` 里就是
+  未定义行为（打印它们会 panic）
+
+修复: 缓冲行解码器补上 SPATIAL 分支; SPATIAL 点读先载入段的 key 数组; 段读取
+器对墓碑行同样跨过它的字节; 文本等值、LIKE 前缀、top-k、IN-set 四条路径的
+变长列按各自的类型解码（IN-set 路径改用一份覆盖全部列类型的整列解码器）。
+另外，段读取器读 BLOB 列时不再按"已经是合法 UTF-8"跳过校验 —— 这类列的字节是
+任意的，此前经文本访问器读出来的 `String` 可能不是合法的 UTF-8。
+已经在 0.18.5 上被写坏的几何体不会自己恢复 —— 那是落盘时的错值。
+
+### `LATEST BY`: 时间戳列里有 NULL 就整条查询报错
+
+**默认配置下即可复现**，向量化执行器开 / 关都一样，已发布的 0.18.5 上同样
+复现。表的时间戳列只要有一个 NULL，所有 `LATEST BY` 查询都报 "Timestamp
+column 't.ts' must be TIMESTAMP or INTEGER type" —— 时间戳列没被选出来
+（`SELECT host, v FROM t LATEST BY host`）、NULL 所在的行会被 WHERE 滤掉时也
+一样。传感器偶发缺时间戳、事件回填了一半的表很常见。
+
+现在: 时间戳为 NULL 的行不会成为"最新" —— 组里有时间戳非空的行时取其中最新
+的一行，并列保留先出现的; 整组都没有时间戳时退回行号、取最后插入的一行
+（同没有 TIMESTAMP 列的表）。每组仍然恰好一行。事务里的 `LATEST BY` 同样
+看到未提交的写入（上一节）。
+
+### `WHERE s LIKE 'x%'`: 返回更新前的行、复活已删除的行
+
+**默认配置下即可复现**，向量化执行器开 / 关都一样，已发布的 0.18.5 上同样
+复现。TEXT 列的前缀匹配（`LIKE 'x%'`）走列存段上的前缀下推扫描，不经过通用
+路径的逐行过滤。两种布局下结果是错的:
+
+- **两个以上的段**: 按"旧段 → 新段"的顺序扫描、先见者胜 —— UPDATE 之后返回
+  命中行的旧版本（新版本被当成重复跳过），DELETE 的行只有墓碑、不被记入，
+  旧段里的活版本原样复活
+- **写缓冲非空**: 扫描只看已有的段，缓冲里的新版本 / 墓碑不可见 —— UPDATE /
+  DELETE / INSERT 之后（含事务 COMMIT 之后）结果停在写入之前
+
+`SELECT COUNT(*) FROM t WHERE s LIKE 'x%'` 另有一份自己的计数
+（`count_prefix_matches`），同样的先见者胜。
+
+修复: 前缀扫描与计数都改走与等值、IN-set 扫描相同的位置选择器（key 序、
+同 key 取最新、墓碑压制、取满即停）; 调用前先刷写缓冲。
+
+### 扫描快路径的投影: ORDER BY + LIMIT、TEXT IN 子查询、聚合
+
+**默认配置下即可复现**，向量化执行器开 / 关都一样，已发布的 0.18.5 上同样
+复现。几条扫描快路径各自解析 SELECT / ORDER BY / WHERE，漏掉的形状不报错:
+
+- **ORDER BY 列 + LIMIT 的 top-k 路径、TEXT 列 `IN (子查询)` 路径**: SELECT
+  里有计算表达式（`UPPER(s)`、`v * 2`）时返回整行 —— 列名 2 个、每行 4 个值，
+  表达式根本没求值
+- **聚合 + ORDER BY + LIMIT**: `SELECT g, COUNT(*) FROM t ORDER BY id LIMIT 3`
+  落进聚合下推路径里一段不检查语句形状的"ORDER BY + LIMIT"分支，返回 3 行
+  原始数据，WHERE 也被忽略
+- **`WHERE col IN (SELECT …)`**: 子查询物化成集合之后，"需要解码的列"清单
+  不再包含 IN 左侧的列 —— 该列恒为 NULL，聚合返回 NULL / 0 行
+- **`ORDER BY <别名>`**: top-k 路径按同名的表列取前 k 行，`SELECT g AS id
+  FROM t ORDER BY id LIMIT 3` 与不带 LIMIT 的结果不同; 带表名限定的
+  `ORDER BY t.g` 被同名别名顶掉
+
+修复: 这些路径按 SELECT 列表投影，不认识的形状让给通用路径; ORDER BY 的名字
+先按输出列解析，带表名限定的名字指表列。
+
+### `GROUP BY` 的分组键不在 SELECT 列表里; `GROUP BY 1`
+
+**默认配置下即可复现**，向量化执行器开 / 关都一样，已发布的 0.18.5 上同样复现。
+
+- **不是列的表达式直接报错**: `SELECT COUNT(*) FROM t GROUP BY g % 2` →
+  "Column not found"。分组项只按文本去对 SELECT 里的表达式，对不上就当成列名
+  去找 —— 按桶计数（`GROUP BY ts / 86400`、`GROUP BY UPPER(name)`）用不了
+- **是列但不输出**（`SELECT COUNT(*) FROM t GROUP BY g`）时，没有 ORDER BY 的
+  默认顺序退化成按全部输出列排，输出列有并列时并列项之间还是哈希序
+- **`GROUP BY 1` 被当成常量 1**: `SELECT g, COUNT(*) FROM t GROUP BY 1` 把整张
+  表合成一组（SQL 里 `1` 指第 1 个 SELECT 项）
+
+修复: 不在 SELECT 列表里的分组键（列、表达式、序号）作为隐藏列参与执行
+（`hoist_group_by_keys`），返回前去掉; 结果按分组键升序，与 `SELECT k,
+COUNT(*) … GROUP BY k` 同一套路径。`GROUP BY <序号>` 指向聚合、`*` 或超出
+范围时报错，信息里写明是哪一项。带 ORDER BY 时排序值并列的组按分组键升序
+（此前并列项之间是哈希序，`ORDER BY COUNT(*) DESC, g` 这种带第二键的写法
+不受影响）。
+
+### 文本分组键的 GROUP BY 下推: 列名、整数精度、NULL 判定、其他 SELECT 项
+
+**默认配置下即可复现**，向量化执行器开 / 关都一样，已发布的 0.18.5 上同样复现。
+`SELECT g, COUNT(*) [, SUM(v) …] FROM t GROUP BY g`（g 是 TEXT 列，没有 WHERE /
+HAVING / ORDER BY / LIMIT）有一条排在最前面的列存下推路径，值与列名都有一批错:
+
+- **列名是函数名，别名被丢掉**: `SELECT g, COUNT(*) AS n FROM t GROUP BY g` 的第二
+  列叫 `COUNT`；不带别名时 `COUNT(*)` / `SUM(v)` 也只叫 `COUNT` / `SUM`，两个聚合
+  并列就是两个同名列。按列名取值的查询随之报错（`… HAVING COUNT(*) > 2` →
+  "Column not found: COUNT(*)"）
+- **整数先转成 f64 再累加**: 和超过 2^53 就丢精度 —— 3 × 9007199254740993 得
+  …976，精确值是 …979；`AVG` 跟着错
+- **`MIN(ts)` / `MAX(ts)` 返回 Integer**，不是 Timestamp
+- **按原始值里的 `i64::MIN` 判断 NULL**: 真实的 `i64::MIN` 被当成 NULL，从 `SUM` /
+  `COUNT` / `MIN` 里丢掉
+- **SELECT 里的其他项静默给错**: 别的列被填上分组键的值（`SELECT g, h, COUNT(*)
+  … GROUP BY g` 的 h 是 g 的值；`SELECT g, id, COUNT(*)` 的 id 是一段文本）；
+  标量函数与这条路径不认识的聚合输出 NULL（`ABS(-1)`、`FIRST(v, id)`），列名
+  同样只是函数名
+- **起别名的分组键行序每次执行都不同**: `SELECT g AS k, SUM(v) FROM t GROUP BY g`
+  的默认分组序只按名字去找分组列，`k` 对不上 —— 不排序，行序就是哈希序（上面
+  "GROUP BY 没有 ORDER BY" 一节漏掉的形状）
+
+修复: 累加器按类型做（`GbAcc`，规则同 `VecAcc` / `ValueAgg`）—— 整数按 i64 精确
+累加、溢出才落到 f64，MIN / MAX 保留列的值类型，NULL 以空值位图为准; 列名走同一
+个约定; 这条路径只认"分组列本身（可起别名）+ COUNT(*) + INT / FLOAT / TIMESTAMP
+列上的 COUNT / SUM / AVG / MIN / MAX"，其余形状让给后面的路径。默认分组序按
+分组项对应的输出列找（列名、别名、表达式的 SQL 文本、序号）。30 万行 100 组的
+表上耗时不变（`COUNT(*)` 约 1.3ms，`COUNT(*) + SUM/AVG/MIN/MAX` 约 2ms）。
+
+### 相关子查询按主键点查，不再对外表的每一行扫一遍内表
+
+- `WHERE EXISTS (SELECT 1 FROM t AS x WHERE x.id = t.id + 1 AND x.a > 500)`
+  这类相关子查询，内层每执行一次是一次全表扫描: 主键点查快路径此前只认
+  "整个 WHERE 恰好是 `pk = 字面量`"，而相关子查询绑定外层值之后是 AND 链、
+  列名带表别名、等式另一侧是常量表达式（`x.id = 5 + 1`），甚至 `SELECT 1`
+- 2400 行的表自连接做 `EXISTS`，对外层每一行都扫一遍内表，O(N²)
+- 现在: WHERE 是 AND 链时，其中一项是 `pk = <常量>` 就按主键取出这一行，
+  其余条件在这一行上求值; 列名可以带 FROM 的别名或表名; SELECT 里的表达式
+  在取出的这一行上求值
+- 正确性守卫 `test_limit_pushdown_paths` 在 debug 构建下此前跑不完（> 150 秒，
+  中止），现在 5 ~ 7 秒
+
+### 复合聚合: `COALESCE(SUM(x), 0)`、`SUM(a) + 1`、`SUM(a) * 2` 不再整条走通用路径
+
+上一轮让这类形状（聚合外面还包着运算）能算对了，但它们整条走通用路径 —— 把
+全部输入行物化再逐组累加，比普通聚合慢两个数量级。现在把语句拆成两层: 底层聚合
+（`SUM(a)`、`COUNT(*)` …）作为隐藏列照常执行、走各条快路径，表达式 / HAVING /
+ORDER BY / LIMIT 在聚合结果上做（`executor::compound`）。
+
+- 性能（24 万行，release，单机，新旧二进制交替运行取中位数）:
+
+  | 查询 | 此前 | 现在 |
+  |---|---|---|
+  | `SELECT SUM(a) + 1 FROM t` | 164ms | 0.12ms |
+  | `SELECT COALESCE(SUM(a), 0) FROM t` | 168ms | 0.11ms |
+  | `SELECT SUM(a) + 1 FROM t WHERE a > 90` | 164ms | 0.24ms |
+  | `SELECT k, SUM(a) * 2 FROM t GROUP BY k` | 276ms | 10.9ms |
+  | `SELECT k, SUM(a) * 2 AS s FROM t GROUP BY k ORDER BY s DESC LIMIT 5` | — | 11ms |
+  | `SELECT k, COUNT(*) FROM t GROUP BY k`（对照） | 10.2ms | 10.5ms |
+  | `SELECT SUM(a) FROM t`（对照） | 0.10ms | 0.09ms |
+
+  分组后配复合聚合的耗时与配 `COUNT(*)` 持平; `ORDER BY … LIMIT 5` 与 `HAVING`
+  的两行在 0.18.5 上测不出稳定值（见下一条）。
+- **`ORDER BY` 并列项的次序**: 分组结果上排序值并列的组（`SUM(a) * 2` 相同的
+  2000 个组里的前 5 个）此前是哈希序 —— 同一条查询两次执行取到不同的组。现在
+  内层按分组键升序出结果，外层稳定排序，并列项按分组键升序
+
 ### 依赖与供应链审计闸门
 
 - **`parquet` / `arrow-*` 59.3.1 → 59.3.3**。RUSTSEC-2026-0595（11-23 发布，
@@ -266,6 +739,12 @@ GROUP BY day` 的第一列是 `Integer(20454)`，不是 `Date`; 时间戳列同�
 - 新增 1 条留痕豁免: chrono 停止维护（RUSTSEC-2026-0543，非漏洞，无修复
   版本）。MoteDB 自身代码不使用 chrono; 它只经可选的 `parquet` 特性被
   arrow-array / parquet 带入，关闭默认特性后不在依赖图中
+- **`serde_json` → 1.0.157**（RUSTSEC-2026-0649、RUSTSEC-2026-0650，vulnerability
+  类）: 用 `"$serde_json::private::RawValue"` 特制的输入解析成 `Value` 时绕过
+  128 层的嵌套深度限制，可以撑爆栈; 由 `Map<String, Value>` 反序列化
+  `RawValue` 时不再校验。后者 MoteDB 不受影响（不使用 `RawValue`）; 前者影响
+  解析外来 JSON 的入口 —— C ABI 的 `params_json`（宿主程序传入的绑定参数）。
+  只动三个 crate 的锁文件，声明版本 `1.0` 不变
 
 ### 测试
 
@@ -283,25 +762,119 @@ GROUP BY day` 的第一列是 `Integer(20454)`，不是 `Date`; 时间戳列同�
   布尔列对数值字面量、BLOB 过滤、不可比类型、聚合列名、非数值聚合列的
   类型规则（oracle 是同一条件下取行的路径）
 - `test_group_by_semantics`: 日期 / 时间戳分组键的类型（单表分组三条子路径
-  + JOIN 分组两侧）、分组里对 BOOLEAN / DATE / TIMESTAMP 列的 SUM / AVG
+  + JOIN 分组两侧）、分组里对 BOOLEAN / DATE / TIMESTAMP 列的 SUM / AVG ——
+  分组键是表达式时（`GROUP BY k % 2`）的同一组规则、聚合列里的 NULL、整数
+  和溢出; 新增的这个测试在已发布的 0.18.5 上关闭模式失败（`SUM(ts)` 恒为
+  0）
 - `test_aggregate_inside_scalar_function`: 标量函数包着聚合、聚合藏在
   IS NULL / IN / BETWEEN 里、`WHERE col = 字面量` 下的复合聚合（写缓冲里、
   CHECKPOINT 后、重开之后、过滤列上建了列索引）、HAVING 里的聚合; 单表与
   JOIN。6 个测试在已发布的 0.18.5 上两种模式全部失败
+- `test_compound_aggregate_split`: 复合聚合拆成两层执行之后的正确性守卫 ——
+  整表聚合与分组聚合、WHERE、HAVING 里的复合聚合、HAVING / ORDER BY 引用 SELECT
+  别名、序号 ORDER BY、显式 NULLS FIRST / LAST、排序值并列的组的次序、
+  LIMIT / OFFSET、带表前缀的列、表达式分组键、DISTINCT 聚合、同一个复合表达式
+  出现两次、空结果集、绑定参数; 期望值由测试里的 Rust 代码从原始行算出，
+  写缓冲 / CHECKPOINT 后 / 建了列索引三种布局结果相同。对 oracle 的那一个在
+  已发布的 0.18.5 上失败（两种模式）; 带绑定参数的那一个在 0.18.5 上本来就
+  对，留作不许退化的守卫
 - `test_limit_pushdown_paths`: 19 种表达式谓词 × 3 种投影 × 5 组分页，逐行
   等于"同一查询不带 LIMIT/OFFSET 的结果再切片"（两套实现互为对照）;
   新建与重开 + CHECKPOINT 两种布局。正确性守卫 —— 结果在 0.18.5 上本来就
   对，差别在耗时: 同一个文件 0.18.5 的源码跑 85 秒，现在 32 秒
+- `test_group_by_default_order`: 18 种分组形状在写缓冲里、CHECKPOINT 后、建了
+  列索引、重新打开、事务内的结果，逐行等于同一查询显式 `ORDER BY <分组键>`
+  的结果; 带 LIMIT / OFFSET 的形状重复执行 200 次结果不变。三个测试在
+  已发布的 0.18.5 上两种模式全部失败
+- `test_grouped_order_by_expression`: 分组查询上 31 种 `ORDER BY` 形状（对
+  聚合 / 分组列 / SELECT 别名再做运算、标量函数包着聚合、`IS NULL` / `BETWEEN`
+  / `IN` / `LIKE` / `CASE`、JOIN 后分组、HAVING 里的复合聚合、分页、改名后的
+  分组键），期望顺序由测试里的 Rust 代码从原始行算出（每组的 SUM / AVG /
+  MIN / MAX / COUNT），不依赖引擎; 写缓冲 / CHECKPOINT / 列索引 / 事务内 /
+  重开。在已发布的 0.18.5 上两种模式都失败
+- `test_group_by_key_not_selected`: 分组键不在 SELECT 列表里（列、表达式、多列、
+  序号）的取值、列名与默认顺序，输出列上并列的组次序固定，`GROUP BY <序号>`
+  指向聚合、`*` 或超出范围时报错; 期望值由测试里的 Rust 代码从原始行算出，
+  写缓冲 / CHECKPOINT 后 / 建了列索引三种布局结果相同。四个测试在已发布的
+  0.18.5 上两种模式全部失败
+- `test_result_column_names`: 83 种查询形状 × 3 种布局的结果列名逐项断言，
+  另断言每行的值个数等于列数。在已发布的 0.18.5 上两种模式都失败
+- `test_projection_expression_semantics`: 一元加号 / 负号与 NULL、对文本取负
+  报错、JOIN（自连接 / 不同表 / 左连接）SELECT 列表里的表达式、引用别名与
+  写错的列名报错、IN 子查询过滤下的投影、投影里的除零。7 个测试里 6 个在
+  已发布的 0.18.5 上两种模式失败
+- `test_select_star_expansion`: 与其他项并列的 `*`（单表、表别名、派生表、
+  CTE、UNION、窗口函数、序号 ORDER BY、`INSERT INTO … SELECT`）与 `t.*`（单表、
+  别名、JOIN、自连接），逐项断言列名与行; docs/06 里的 BM25 / ST_DISTANCE
+  示例原样跑一遍; 仍然是错误的形状（星号后跟不存在的列、GROUP BY、FROM 里
+  没有的别名）
+- `test_math_function_semantics`: SQRT / LN / LOG / LOG10 对负数、零、NULL 给
+  NULL，FLOOR / CEIL / ROUND / ABS 的类型，WHERE 与 SELECT 同义（含 `ROUND(f, 1)`
+  的第二个参数），聚合与派生表里的嵌套，非数值参数报类型错误。本文件与
+  `test_select_star_expansion` 共 6 个测试在已发布的 0.18.5 上两种模式全部失败
 - `test_explain_join`: 12 种 JOIN 形状的 EXPLAIN（含三表、外连接、连接 +
   聚合）、哈希连接与嵌套循环之别、实录为空的形状。三个测试里两个在
   0.18.5 上失败（两种模式）; 第三个（FROM 是子查询）在 0.18.5 上本来就不
   报错，留作不许退化的守卫
+- `test_join_fast_path_semantics`: 两表 INNER JOIN 快路径上的 DISTINCT、
+  `LIMIT n OFFSET m`、表达式 / 序号 ORDER BY、显式 NULLS FIRST / LAST、与表列
+  同名的别名、SELECT 与 WHERE 里的子查询、LATEST BY、输出列名; 期望值由
+  Rust 侧手写的连接算出，哈希路径与主键点查路径都要走到。9 个测试在已发布
+  的 0.18.5 上两种模式全部失败
+- `test_text_prefix_scan_after_writes`: `WHERE s LIKE 'x%'` 在每一步 INSERT /
+  UPDATE / DELETE 之后与测试里维护的行模型逐行比对 —— 只进缓冲 / 写前刷盘 /
+  写后刷盘三种布局，加事务 COMMIT / ROLLBACK。4 个测试在 0.18.5 上两种模式
+  全部失败
+- `test_scan_fast_path_projection`: top-k、TEXT `IN (子查询)`、聚合下推几条
+  路径上的投影（计算表达式、别名、带表前缀的 ORDER BY 名字、`SELECT *` /
+  `t.*` 配 ORDER BY + LIMIT）。6 个测试在已发布的 0.18.5 上两种模式全部失败
+  —— 裸 `*` 配 ORDER BY + LIMIT 在 0.18.5 上本来就对，但同一个测试里的
+  `SELECT t.* …` 在 0.18.5 上是解析错误
+- `test_text_group_by_pushdown_semantics`: 文本分组键 GROUP BY 下推的值与列
+  名，期望值由 Rust 代码从原始行算出，并逐条对比同一查询不带 `COUNT(*)`
+  （走其余路径）的结果; 写缓冲 / CHECKPOINT / 多段且有 UPDATE、DELETE /
+  十万行以上（并行内核）四种布局。4 个测试在 0.18.5 上两种模式全部失败
+- `test_txn_read_your_writes_matrix`: 84 条覆盖各条路径的查询（普通扫描、
+  DISTINCT、聚合、分组、HAVING、子查询、窗口、JOIN、LATEST BY、MATCH、主键
+  点查、CTE、派生表、集合运算的分支）× 4 种写入场景 × 2 种布局，断言"事务
+  内的结果 == 提交之后的结果"，并确认确实有别于事务开始前; 每条查询再单独
+  作为"写入之后的第一条语句"比一遍（新库，712 次比对）; 另有 ROLLBACK
+  之后逐条回到从前、提交之后重开不变。已发布的 0.18.5 上 5 个测试里 4 个
+  失败（两种模式; 通过的是 ROLLBACK 那一个）。这个套件在本轮最后一步改动后
+  抓到一次回退（事务
+  叠加的判定条件漏了 MATCH，事务里 `MATCH` 又读回了已提交的行）—— 已修
+- `test_knn_search_clause_semantics`: `WHERE KNN_SEARCH(…)` 之上叠 ORDER BY、
+  LIMIT / OFFSET、DISTINCT、`AND` / `OR` / `NOT`、COUNT / SUM / MIN / MAX、
+  GROUP BY / HAVING、窗口函数、SELECT 里的表达式、表别名、派生表; 带向量
+  索引与不带索引两种表、写缓冲与 CHECKPOINT 两种布局结果相同。事务里的
+  读己之写（新插入的行、改过向量的行、删掉的行）与 COMMIT 之后一致。两个
+  测试在已发布的 0.18.5 上两种模式全部失败
+- `test_spatial_predicate_txn_semantics`: 事务里 `ST_KNN_3D` / `ST_WITHIN_3D` /
+  `ST_RADIUS_3D` 的取行、与 `AND` / `NOT` 组合、`ORDER BY`、分页、聚合与分组，
+  期望值由测试自己维护的行模型算出; 有空间索引与没有索引、刷盘前后、还没
+  刷盘就开始的事务、ROLLBACK。两个测试在 0.18.5 上两种模式全部失败
+- `test_varwidth_column_reads`: 一张带 VECTOR / BLOB / GEOMETRY 三列的表上，
+  90 余种读路径（主键点查、范围、ORDER BY + LIMIT、文本等值、LIKE 前缀、
+  IN 列表与 IN 子查询、空间谓词、派生表、分组），以及 BLOB 经过连接、子查询、
+  集合运算、窗口函数、与 `X'…'` 比较的几条路径，在插入 / UPDATE / DELETE /
+  CHECKPOINT / 事务写入的每一步之后逐行等于期望值; UPDATE 不动变长列（刷盘
+  前后、事务里、多次合并之后、重开之后）; 墓碑之后的行各是自己的值; 没有文本
+  索引时重开后的第一条 `MATCH`。5 个测试里 4 个在 0.18.5 上两种模式全部失败;
+  `MATCH` 那一个在 0.18.5 上本来就对，留作不许退化的守卫
+- `test_latest_by_null_timestamp`: 时间戳列带 NULL 的表上 `LATEST BY` 的取行
+  （Rust 侧从原始行算出）、时间戳列不在 SELECT 里、带 WHERE、派生表与聚合、
+  分组键带表前缀; 写缓冲 / CHECKPOINT / 多段三种布局，加事务内的写入与
+  ROLLBACK。两个测试在 0.18.5 上两种模式全部失败
+- 以上 17 个新套件共 63 个测试，在已发布的 0.18.5 的源码上按两种模式各重跑
+  一遍，各失败 59 个（两种模式的失败数相同）; 通过的 4 个是留作不许退化的
+  守卫（没有文本索引时重开后的第一条 `MATCH`、带绑定参数的复合聚合、投影里
+  的求值出错不被掩成 NULL）与 ROLLBACK 之后逐条回到从前
 - 另写了一个不入库的对比工具: 同一批 1256 条查询在向量化执行器开 / 关
   两种模式下各跑一遍（含关闭重开之后），逐条比较列名与行。首轮 365 条
   不一致，其中真错值 / 类型变体 88 条; 全部修完后只剩无 ORDER BY 的
   GROUP BY / DISTINCT 结果顺序不同
 - 上述测试在向量化执行器开 / 关两种模式下均通过。CI 另在 ubuntu 的集成
-  测试 job 里增加一步: 关闭向量化执行器重跑 20 个回归套件（二进制复用，
+  测试 job 里增加一步: 关闭向量化执行器重跑 37 个回归套件（二进制复用，
   约 2 分钟）; 完整套件在该模式下仍只在本机跑
 
 ### 文档
@@ -310,9 +883,21 @@ GROUP BY day` 的第一列是 `Integer(20454)`，不是 `Date`; 时间戳列同�
   语料的测量条件（默认门槛下走精确扫描; 测量时把路由门槛调低到 100）、
   25k 合成数据的构造方式与"查询向量即已存向量"的前提; 删去未经核实的
   说法
-- FAQ 新增: 无 ORDER BY 时的行序约定
+- FAQ 新增: 无 ORDER BY 时的行序约定（含分组查询按分组键升序）
 - docs/03 EXPLAIN 一节: 写明 JOIN 查询在两种执行器模式下都有计划，以及
   计划里连接算法的措辞
+- docs/03 新增 "Result Column Names" 一节（列名约定; JOIN 的列名不带表前缀）
+  与 "Selecting with `*`" 一节（与其他项并列的 `*`、`t.*`）; ORDER BY 注记里
+  写明分组查询的 `ORDER BY` 可以是任何建立在聚合与分组列上的表达式
+- docs/03 新增 "`LATEST BY` — one row per group" 一节: 每组恰好一行、时间戳
+  为 NULL 的行不会成为"最新"、`WHERE` 先于 `LATEST BY`、事务里的写入可见
+- docs/05 新增 "Reading your own writes" 一节: 事务里的查询看到本事务的写入，
+  `MATCH` / `KNN_SEARCH` / 空间谓词也是; 仍然只读已提交存储的两种形状
+  （`ORDER BY emb <-> ?`、WHERE 里带这些谓词的 JOIN）
+- docs/08: `KNN_SEARCH` 的路由一行写明没有可用索引时走精确扫描; 新增它的
+  三条规则（没有索引时的出序、与其他子句组合、事务里）
+- docs/10: `ST_KNN_3D` 的出序（有无索引都是由近到远）、与其他子句的组合、
+  事务里的读己之写
 
 ## [0.18.5] — 2026-11-23
 

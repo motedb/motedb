@@ -96,7 +96,7 @@ Two SQL spellings reach the vector index:
 | Spelling | Path | Guard rails |
 |---|---|---|
 | `ORDER BY emb <-> ?` | graph candidates, then an exact re-rank of them | row floor and freshness fallback (below) |
-| `WHERE KNN_SEARCH(emb, ?, k)` | a single index lookup, no re-rank | none — it always reads the graph |
+| `WHERE KNN_SEARCH(emb, ?, k)` | a single index lookup, no re-rank; an exact scan when the table has no usable index | none on the graph — it always reads the graph when there is one |
 
 Routing rules for `ORDER BY emb <-> ?`:
 
@@ -114,6 +114,17 @@ Routing rules for `ORDER BY emb <-> ?`:
 - The query vector may be written quoted (`'[1.0, 2.0]'`) or bare
   (`[1.0, 2.0]`) in either spelling. A wrong-dimension vector raises
   `Invalid argument: Vector dimension mismatch`.
+
+Rules for `WHERE KNN_SEARCH(emb, ?, k)`:
+
+- Without a usable index (none created, or the graph is not built yet) it
+  runs an exact scan, nearest first — the same row order as the index path.
+- Combined with other clauses it is a filter over the k nearest rows, and
+  those clauses apply on top of it: `ORDER BY` sorts the k rows, `LIMIT …
+  OFFSET …` pages them, `AND` / `OR` / `NOT` combine with other conditions,
+  and aggregates, `GROUP BY` and window functions consume them.
+- Inside a transaction the k nearest rows are computed over committed rows
+  plus the transaction's own writes (see docs/05); the graph is not used.
 
 ### Measured recall@10
 

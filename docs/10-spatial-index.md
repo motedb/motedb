@@ -65,6 +65,12 @@ let bbox = BoundingBox::new(116.0, 39.0, 117.0, 40.0);
 let ids = db.spatial_search("locations_coords", &bbox)?;
 ```
 
+`ST_KNN_3D(pt, x, y, z, k)` keeps the k nearest rows. Without `ORDER BY` the
+rows come out nearest first, with or without a spatial index; `ORDER BY`,
+`LIMIT … OFFSET`, `AND` / `OR` / `NOT`, aggregates and `GROUP BY` apply on top
+of the k rows. Inside a transaction the predicate sees the transaction's own
+writes (see docs/05).
+
 ## Distance Semantics
 
 - `ST_WITHIN(pt, x0, y0, x1, y1)` is **2D** (x/y only). Use the `_3D`

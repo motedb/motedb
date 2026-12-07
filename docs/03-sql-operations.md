@@ -290,6 +290,44 @@ Aliases can be referenced in `ORDER BY` / `GROUP BY` / `HAVING` (as with
 `WHERE` raises `ColumnNotFound` — standard SQL semantics (WHERE is
 evaluated before the projection).
 
+### Selecting with `*`
+
+`*` on its own selects every column of the FROM clause, in FROM order. It
+can also sit next to other select items, and it can be qualified with a
+table name or alias:
+
+```sql
+SELECT *, id + 1 AS next_id FROM users;             -- all columns, then next_id
+SELECT *, ROW_NUMBER() OVER (ORDER BY ts) AS rn FROM events;
+SELECT t.*, d.label FROM tree t JOIN deps d ON d.id = t.id;
+SELECT a.*, b.id AS other FROM users a JOIN users b ON b.dept = a.dept;
+```
+
+A `*` next to other items (and every `t.*`) is expanded to the columns it
+covers before the query runs, so the result has one column per expanded
+column — the same names a bare `SELECT *` gives. On a JOIN the names carry
+no table qualifier (see below), and `a.*` / `b.*` tell the two sides of a
+self join apart.
+
+### Result Column Names
+
+A result column takes the name it is given in the SELECT list — an alias
+replaces the column name. An unaliased expression is named by convention:
+
+| SELECT item | Result column |
+|-----|-----|
+| `g` | `g` |
+| `t.g` from a single table | `t.g` (as written) |
+| `t.g`, `d.label` from a JOIN | `g`, `label` (the column name without its table qualifier, on every join path) |
+| `g AS bucket` | `bucket` |
+| `COUNT(*)`, `SUM(v) + 1`, `COUNT(DISTINCT g)` | the SQL text, `DISTINCT` included |
+| `v * 2`, `UPPER(name)`, `1 + 1` | `expr_<SELECT position>` (`expr_0` is the first item) |
+
+The name does not depend on which execution path ran, and `COUNT(g)` and
+`COUNT(DISTINCT g)` never share a name. Reference a value by an alias when
+you need a stable name — one SELECT item cannot refer to another item's
+alias (`SELECT g AS w, w * 2 AS d` raises `ColumnNotFound`).
+
 ### WHERE Conditions
 
 Supported operators:
@@ -312,6 +350,12 @@ Supported operators:
 >   are case-insensitive. Quote table names exactly as created.
 > * `ORDER BY ... NULLS FIRST/LAST` is honored on every sort path
 >   (default: NULLs first on ASC, last on DESC).
+> * On a `GROUP BY` query, `ORDER BY` may be any expression over the
+>   aggregates or the grouping columns, whether or not it is in the SELECT
+>   list: `ORDER BY SUM(v) * 2 DESC`, `ORDER BY ROUND(AVG(v), 2)`,
+>   `ORDER BY c * 10 + g` (`c` being a SELECT alias). A grouping column
+>   sorts correctly under its own name even when the SELECT list renamed
+>   it (`SELECT g AS k … GROUP BY g ORDER BY g`).
 > * Division by zero raises `DivisionByZero` for integer **and** float
 >   divisors (PostgreSQL semantics — not SQLite's NULL, not IEEE ±inf).
 >   `%` behaves the same. Known asymmetry: the error surfaces from
@@ -409,6 +453,21 @@ to the subquery's own FROM table/alias is an inner reference; any other
 prefix (resolvable in the outer scope) binds to the outer row, per row.
 Unqualified columns take the **innermost** scope (in `b.k = k`, `k` is
 `b.k`). Regression: `tests/test_correlated_subquery.rs`.
+
+#### `LATEST BY` — one row per group
+
+```sql
+-- The most recent row per host
+SELECT host, ts, v FROM metrics LATEST BY host ORDER BY host;
+```
+
+`LATEST BY` keeps one row per group of the listed columns. Recency is the
+table's first `TIMESTAMP` column; on a table without one, the last-inserted
+row of each group is kept. A row whose timestamp is NULL never displaces a
+row that has one, and a group whose timestamps are all NULL falls back to
+insertion order; ties keep the first row seen. `WHERE` is applied before
+`LATEST BY`, and rows written inside the current transaction are visible to
+it. Regression: `tests/test_latest_by_null_timestamp.rs`.
 
 ---
 

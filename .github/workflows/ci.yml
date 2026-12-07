@@ -285,8 +285,25 @@ jobs:
             --test test_explain_join \
             --test test_blob_type \
             --test test_bug_hunt_v106 \
+            --test test_group_by_default_order \
+            --test test_grouped_order_by_expression \
+            --test test_result_column_names \
+            --test test_projection_expression_semantics \
+            --test test_select_star_expansion \
+            --test test_math_function_semantics \
+            --test test_compound_aggregate_split \
+            --test test_group_by_key_not_selected \
             --test test_cmp_differential \
             --test test_file_layout \
+            --test test_join_fast_path_semantics \
+            --test test_txn_read_your_writes_matrix \
+            --test test_text_prefix_scan_after_writes \
+            --test test_scan_fast_path_projection \
+            --test test_text_group_by_pushdown_semantics \
+            --test test_latest_by_null_timestamp \
+            --test test_knn_search_clause_semantics \
+            --test test_spatial_predicate_txn_semantics \
+            --test test_varwidth_column_reads \
             -- --test-threads=1
       - name: diagnostics (per-binary pass → step summary + annotations)
         if: failure()
