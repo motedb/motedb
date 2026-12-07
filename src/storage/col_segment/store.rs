@@ -227,6 +227,15 @@ fn cell_text_matches(t: &TextSegment, i: usize, op: &BinaryOperator, ft: &Filter
     ft.incomparable(!t.is_null(i), op)
 }
 
+/// `cell_text_matches` for a value that is not in a segment (a buffered row).
+#[inline]
+fn text_value_matches(v: Option<&str>, op: &BinaryOperator, ft: &FilterTarget) -> bool {
+    match ft.s {
+        Some(ts) => cmp_str(v, Some(ts), op),
+        None => ft.incomparable(v.is_some(), op),
+    }
+}
+
 /// A BLOB cell comes from a Text-layout column and must not go through its
 /// `&str` accessors — the bytes are not UTF-8. Compared bytewise, in the same
 /// order as `Value`.
@@ -238,8 +247,15 @@ fn cell_blob_matches(t: &TextSegment, i: usize, op: &BinaryOperator, ft: &Filter
     let Some(target) = ft.bytes else {
         return ft.incomparable(true, op);
     };
+    bytes_order_matches(v.cmp(target), op)
+}
+
+/// Bytewise order → predicate, shared by `cell_blob_matches` and the buffered
+/// twin below.
+#[inline]
+fn bytes_order_matches(ord: std::cmp::Ordering, op: &BinaryOperator) -> bool {
     use std::cmp::Ordering;
-    match v.cmp(target) {
+    match ord {
         Ordering::Less => matches!(
             op,
             BinaryOperator::Lt | BinaryOperator::Le | BinaryOperator::Ne
@@ -255,6 +271,18 @@ fn cell_blob_matches(t: &TextSegment, i: usize, op: &BinaryOperator, ft: &Filter
             BinaryOperator::Eq | BinaryOperator::Le | BinaryOperator::Ge
         ),
     }
+}
+
+/// `cell_blob_matches` for a value that is not in a segment (a buffered row).
+#[inline]
+fn bytes_value_matches(v: Option<&[u8]>, op: &BinaryOperator, ft: &FilterTarget) -> bool {
+    let Some(v) = v else {
+        return false;
+    };
+    let Some(target) = ft.bytes else {
+        return ft.incomparable(true, op);
+    };
+    bytes_order_matches(v.cmp(target), op)
 }
 
 /// Decode a single value from a ColumnarSSTableBuilder's raw column buffer.
@@ -573,6 +601,38 @@ fn decode_buffered_value(
                     return Value::Vector(crate::types::ArcVec::new(out));
                 }
                 pos += dim * 4;
+                r += 1;
+            }
+            Value::Null
+        }
+        Some(ColumnTypeTag::Spatial) => {
+            // 🔴 Spatial rows are variable-length too: [len-prefix][bincode
+            // Geometry], concatenated (same layout as add_values). The arm was
+            // missing, so every buffered row read its GEOMETRY column back as
+            // NULL — a PK point lookup of an unflushed row, and worse the
+            // row UPDATE / DELETE read before rewriting it: updating any other
+            // column of a not-yet-flushed row blanked its geometry for good.
+            let mut pos = 0usize;
+            let mut r = 0usize;
+            while pos < raw.len() {
+                let Some((len, width)) =
+                    crate::storage::lsm::columnar::ColumnarSSTable::spatial_prefix_read(raw, pos)
+                else {
+                    break;
+                };
+                if r == row_idx {
+                    pos += width;
+                    if len == 0 || pos + len > raw.len() {
+                        return Value::Null;
+                    }
+                    return match bincode::deserialize::<crate::types::Geometry>(
+                        &raw[pos..pos + len],
+                    ) {
+                        Ok(g) => Value::Spatial(std::boxed::Box::new(g)),
+                        Err(_) => Value::Null,
+                    };
+                }
+                pos += width + len;
                 r += 1;
             }
             Value::Null
@@ -2033,42 +2093,36 @@ impl ColSegmentStore {
     /// matched-index Vec just to read .len().
     pub fn count_prefix_matches(&self, filter_col: usize, prefix: &[u8]) -> usize {
         let segs = self.segments_snapshot();
-        let single_seg = segs.len() <= 1;
-        let mut total = 0usize;
-        // Only need dedup tracking for multi-segment.
-        let mut seen: Option<std::collections::HashSet<u64>> = if single_seg {
-            None
-        } else {
-            Some(std::collections::HashSet::with_capacity(
-                segs.iter().map(|s| s.sst.num_rows).sum(),
-            ))
-        };
-        for seg in segs.iter() {
-            let ftext = match seg.read_text_cached(filter_col) {
-                Some(t) => t,
-                None => continue,
-            };
-            let has_deletions = seg.sst.row_map.has_any_deleted();
-            if single_seg && !has_deletions {
-                // Fastest path: count directly, no dedup, no deletions.
-                total += ftext.prefix_count_matches(prefix);
-            } else {
-                let matched = ftext.prefix_match_indices(prefix);
-                for &i in &matched {
-                    if let Some(ref mut seen) = seen {
-                        let _ = seg.sst.load_full_keys();
-                        let key = seg.sst.row_map.key(i);
-                        if !seen.insert(key) {
-                            continue;
-                        }
-                    }
-                    if has_deletions && seg.sst.row_map.is_deleted(i) {
-                        continue;
-                    }
-                    total += 1;
-                }
-            }
+        let plen = prefix.len();
+        // 单段且没有墓碑: 批量计数（flush 会按 key 去重、新版本胜出，段内不会
+        // 同时留着同一个 key 的新旧版本）。
+        if segs.len() == 1 && !segs[0].sst.row_map.has_any_deleted() {
+            return segs[0]
+                .read_text_cached(filter_col)
+                .map_or(0, |t| t.prefix_count_matches(prefix));
         }
+        // 🔴 其余情形（多段、或单段带墓碑）: key 序 + newest-wins 选择器。此前这里
+        // 按"旧段 → 新段"遍历、先见者胜: UPDATE 之后命中行的旧版本先被记下、新版本
+        // 被当成重复跳过（`COUNT(*) … LIKE 'x%'` 停在更新前），DELETE 的行只有
+        // 墓碑、不被记入，旧段里的活版本原样复活。与 scan_row_indices_prefix
+        // 同一个选择器。
+        let mut total = 0usize;
+        let mut cur: Option<(usize, Option<crate::storage::lsm::columnar::TextSegment>)> = None;
+        self.for_each_key_order_row(&segs, usize::MAX, &mut |s, i| {
+            let seg = &segs[s];
+            if cur.as_ref().is_none_or(|(cs, _)| *cs != s) {
+                cur = Some((s, seg.read_text_cached(filter_col)));
+            }
+            let hit = cur
+                .as_ref()
+                .and_then(|(_, t)| t.as_ref())
+                .and_then(|t| t.get_str(i))
+                .is_some_and(|v| v.len() >= plen && &v.as_bytes()[..plen] == prefix);
+            if hit {
+                total += 1;
+            }
+            false
+        });
         total
     }
 
@@ -2079,66 +2133,67 @@ impl ColSegmentStore {
         limit: usize,
     ) -> Option<Vec<(usize, usize)>> {
         // Returns (segment_idx, local_row_idx) pairs for rows whose text column
-        // starts with the given prefix. Multi-segment safe (dedup by key).
+        // starts with the given prefix: key order, newest version of each key
+        // only, tombstones suppressed.
         let segs = self.segments_snapshot();
-        let single_seg = segs.len() <= 1;
-        let cap = if limit == usize::MAX { 65536 } else { limit };
-        let mut indices: Vec<(usize, usize)> = Vec::with_capacity(cap.min(65536));
-        let mut seen: std::collections::HashSet<u64> = if single_seg {
-            std::collections::HashSet::new()
-        } else {
-            std::collections::HashSet::with_capacity(segs.iter().map(|s| s.sst.num_rows).sum())
-        };
         let plen = prefix.len();
-        for (sidx, seg) in segs.iter().enumerate() {
+        // 单段、且段里不会有同一个 key 的多个版本: 批量前缀匹配（零逐行开销）。
+        // 写缓冲非空时 may_have_duplicate_keys() 为真 —— 缓冲里的新版本在段里
+        // 看不到，交给下面的选择器之前调用方应先 flush。
+        if segs.len() == 1 && !self.may_have_duplicate_keys() {
+            let seg = &segs[0];
             let n = seg.sst.num_rows;
-            let _ = seg.sst.load_full_keys();
+            let cap = if limit == usize::MAX { n } else { limit };
+            let mut indices: Vec<(usize, usize)> = Vec::with_capacity(cap.min(65536));
             let ftext = match seg.read_text_cached(filter_col) {
                 Some(t) => t,
-                None => continue,
+                None => return Some(indices),
             };
             let has_nulls = ftext.has_any_null();
             let has_deletions = seg.sst.row_map.has_any_deleted();
             if !has_nulls && !has_deletions {
-                // 🔑 Fast path (single OR multi segment): use the batch
-                // prefix_match_indices which walks raw offsets in one pass
-                // (no per-row slice() calls). Works for any segment count.
-                let matched = ftext.prefix_match_indices(prefix);
-                for &i in &matched {
-                    if !single_seg {
-                        let key = seg.sst.row_map.key(i);
-                        if !seen.insert(key) {
-                            continue;
-                        }
-                    }
-                    indices.push((sidx, i));
+                for &i in &ftext.prefix_match_indices(prefix) {
+                    indices.push((0, i));
                     if indices.len() >= limit {
-                        return Some(indices);
+                        break;
                     }
                 }
             } else {
                 for i in 0..n {
-                    if !single_seg {
-                        let key = seg.sst.row_map.key(i);
-                        if !seen.insert(key) {
-                            continue;
-                        }
-                    }
                     if has_deletions && seg.sst.row_map.is_deleted(i) {
                         continue;
                     }
                     if let Some(s) = ftext.get_str(i) {
                         if s.len() >= plen && &s.as_bytes()[..plen] == prefix {
-                            indices.push((sidx, i));
+                            indices.push((0, i));
                             if indices.len() >= limit {
-                                return Some(indices);
+                                break;
                             }
                         }
                     }
                 }
             }
+            return Some(indices);
         }
-        Some(indices)
+        // 🔴 多段（或段里可能有多版本）: key 序 + newest-wins 选择器。此前这里按
+        // "旧段 → 新段" 顺序扫描、先见者胜: UPDATE 之后命中行的旧版本先被记下、新
+        // 版本被当成重复跳过（返回更新前的值），DELETE 的行只有墓碑、不被记入，
+        // 旧段里的活版本原样复活 —— 表一旦有两个以上的段，`WHERE s LIKE 'x%'`
+        // 就返回过期 / 已删除的行。等值与 IN-set 路径早已改用同一个选择器。
+        let mut cur: Option<(usize, Option<crate::storage::lsm::columnar::TextSegment>)> = None;
+        Some(self.select_doc_order_positions(&segs, limit, &mut |s, i| {
+            let seg = &segs[s];
+            if cur.as_ref().is_none_or(|(cs, _)| *cs != s) {
+                cur = Some((s, seg.read_text_cached(filter_col)));
+            }
+            if seg.sst.row_map.is_deleted(i) {
+                return false;
+            }
+            cur.as_ref()
+                .and_then(|(_, t)| t.as_ref())
+                .and_then(|t| t.get_str(i))
+                .is_some_and(|v| v.len() >= plen && &v.as_bytes()[..plen] == prefix)
+        }))
     }
 
     /// Scan for rows where a TEXT column exactly equals `target`. Returns
@@ -2632,6 +2687,27 @@ impl ColSegmentStore {
                 })
                 .collect();
 
+            // 🔴 Spatial 列同样要预解码。此前这个分支把 GEOMETRY 一律投影成
+            // NULL —— `SELECT id, loc FROM t WHERE name = '…'` / `… LIKE 'x%'`
+            // （等值文本过滤的路径）读出的几何体全是 NULL，而带 ORDER BY …
+            // LIMIT 的同一查询走了别的解码器，看起来正常。
+            let pspatial: Vec<Vec<Option<crate::types::Geometry>>> = project_cols
+                .iter()
+                .map(|&pc| {
+                    if pc < seg.sst.column_tags.len()
+                        && matches!(
+                            seg.sst.column_tags[pc],
+                            crate::storage::lsm::columnar::ColumnTypeTag::Spatial
+                        )
+                    {
+                        let decoded = seg.sst.read_spatial(pc).unwrap_or_default();
+                        seg.sst.scatter_by_row_id(&decoded)
+                    } else {
+                        Vec::new()
+                    }
+                })
+                .collect();
+
             // Inner row-processing macro — shared between natural & sorted order.
             macro_rules! process_row {
                 ($slot:expr, $i:expr) => {{
@@ -2655,7 +2731,12 @@ impl ColSegmentStore {
                     for (pi, &pc) in project_cols.iter().enumerate() {
                         let v = if pc < col_types.len() {
                             if matches!(col_types[pc], ColumnType::Spatial) {
-                                Some(Value::Null)
+                                pspatial
+                                    .get(pi)
+                                    .and_then(|p| p.get(i))
+                                    .cloned()
+                                    .flatten()
+                                    .map(|g| Value::Spatial(std::boxed::Box::new(g)))
                             } else if matches!(col_types[pc], ColumnType::Tensor(_)) {
                                 // Pre-decoded vector column (pvector above);
                                 // Vec::new() for non-vector positions → Null.
@@ -2686,7 +2767,16 @@ impl ColSegmentStore {
                                     _ => None,
                                 }
                             } else if let Some(Some(ref t)) = ptext_cols.get(pi) {
-                                t.get_str(i).map(|s| Value::Text(s.into()))
+                                // 🔴 BLOB rides the text layout: verbatim bytes.
+                                // get_str lossy-NULLs non-UTF-8 data (and typed
+                                // the column back as TEXT).
+                                if matches!(col_types[pc], ColumnType::Blob) {
+                                    t.get_bytes(i).map(|b| {
+                                        Value::Blob(crate::types::ArcBytes::new(b.to_vec()))
+                                    })
+                                } else {
+                                    t.get_str(i).map(|s| Value::Text(s.into()))
+                                }
                             } else {
                                 None
                             }
@@ -3424,71 +3514,33 @@ impl ColSegmentStore {
     }
 
     /// Value-level predicate for buffered rows in the aggregate fast paths
-    /// (round-10). Mirrors the segment-side typed comparisons: NULL filter
-    /// values never match (SQL three-valued logic), integers and floats
-    /// compare numerically across types, text compares as strings.
+    /// (round-10). The buffered cell is viewed exactly like a segment cell of
+    /// its column kind and goes through the same `cell_*_matches` functions —
+    /// one set of rules for both sides.
+    ///
+    /// 🔴 It used to carry its own comparison with every number converted to
+    /// f64: integers beyond 2^53 lost precision there (`big = 2^53 + 1`
+    /// matched the 2^53 row) while the segment side compared them exactly, so
+    /// a row's fate depended on whether it was still in the write buffer.
     fn buf_value_matches(
         v: Option<&Value>,
         op: &crate::sql::ast::BinaryOperator,
         target: &Value,
     ) -> bool {
-        use crate::sql::ast::BinaryOperator as B;
-        let Some(v) = v else { return false };
-        if matches!(v, Value::Null) || matches!(target, Value::Null) {
+        let Some(v) = v else {
             return false;
-        }
-        // Numeric comparison across Integer/Float. 🔑 Timestamp compares as
-        // its micros and Date as its day-count (round-11): the segment side
-        // compares both as raw i64 — without this, buffered rows of a
-        // Timestamp filter column (the core `WHERE ts >= a AND ts <= b`
-        // shape) silently failed every predicate, and since their keys are
-        // pre-inserted into the dedup set, the rows vanished from the
-        // aggregate entirely (concurrent undercount).
-        let num = |x: &Value| -> Option<f64> {
-            match x {
-                Value::Integer(i) => Some(*i as f64),
-                Value::Float(f) => Some(*f),
-                Value::Bool(b) => Some(*b as i64 as f64),
-                Value::Timestamp(ts) => Some(ts.as_micros() as f64),
-                Value::Date(d) => Some(d.days() as i64 as f64),
-                _ => None,
-            }
         };
-        if let (Some(a), Some(b)) = (num(v), num(target)) {
-            return match op {
-                B::Eq => a == b,
-                B::Ne => a != b,
-                B::Lt => a < b,
-                B::Le => a <= b,
-                B::Gt => a > b,
-                B::Ge => a >= b,
-                _ => false,
-            };
-        }
-        match (v, target) {
-            (Value::Text(a), Value::Text(b)) => match op {
-                B::Eq => a.as_str() == b.as_str(),
-                B::Ne => a.as_str() != b.as_str(),
-                B::Lt => a.as_str() < b.as_str(),
-                B::Le => a.as_str() <= b.as_str(),
-                B::Gt => a.as_str() > b.as_str(),
-                B::Ge => a.as_str() >= b.as_str(),
-                _ => false,
-            },
-            // BLOB: bytewise, same order as Value (buffered twin of
-            // cell_blob_matches).
-            (Value::Blob(a), Value::Blob(b)) => {
-                use std::cmp::Ordering;
-                match a.as_slice().cmp(b.as_slice()) {
-                    Ordering::Less => matches!(op, B::Lt | B::Le | B::Ne),
-                    Ordering::Greater => matches!(op, B::Gt | B::Ge | B::Ne),
-                    Ordering::Equal => matches!(op, B::Eq | B::Le | B::Ge),
-                }
-            }
-            // Any other pairing of non-NULL values is incomparable (TEXT vs
-            // a number, …): `<>` holds, nothing else does — the segment side's
-            // rule (FilterTarget::incomparable).
-            _ => matches!(op, B::Ne),
+        let ft = FilterTarget::new(target);
+        match v {
+            Value::Null => false,
+            Value::Integer(i) => cell_i64_matches(Some(*i), op, &ft),
+            Value::Timestamp(ts) => cell_i64_matches(Some(ts.as_micros()), op, &ft),
+            Value::Date(d) => cell_i64_matches(Some(d.days() as i64), op, &ft),
+            Value::Float(f) => cell_f64_matches(Some(*f), op, &ft),
+            Value::Bool(b) => cell_bool_matches(Some(*b), op, &ft),
+            Value::Text(s) => text_value_matches(Some(s.as_str()), op, &ft),
+            Value::Blob(b) => bytes_value_matches(Some(b.as_slice()), op, &ft),
+            _ => ft.incomparable(true, op),
         }
     }
 
@@ -6685,5 +6737,91 @@ mod blob_gap_tests {
         if let Value::Blob(b) = &row[2] {
             assert_eq!(b.as_slice(), &[0x0a, 0x0b, 0x0c, 0x0d]);
         }
+    }
+}
+
+#[cfg(test)]
+mod buffer_filter_tests {
+    use super::*;
+    use crate::sql::ast::BinaryOperator as B;
+
+    fn matches(v: &Value, op: B, t: &Value) -> bool {
+        ColSegmentStore::buf_value_matches(Some(v), &op, t)
+    }
+
+    /// The buffered-row predicate must agree with the segment side for every
+    /// cell kind. Integers beyond 2^53 are the regression: as f64, 2^53 + 1
+    /// and 2^53 + 2 are indistinguishable from 2^53.
+    #[test]
+    fn buffered_rows_compare_integers_exactly_like_segments() {
+        let p = 1i64 << 53;
+        for (v, t, op, want) in [
+            (p, p, B::Eq, true),
+            (p + 1, p, B::Eq, false),
+            (p, p + 1, B::Eq, false),
+            (p + 2, p, B::Eq, false),
+            (p + 2, p, B::Gt, true),
+            (p + 2, p, B::Ge, true),
+            (p + 1, p + 2, B::Lt, true),
+            (p + 1, p + 1, B::Ne, false),
+            (-(p + 1), -p, B::Eq, false),
+            (-(p + 1), -(p + 1), B::Eq, true),
+            (i64::MAX, i64::MAX - 1, B::Gt, true),
+            (i64::MIN, i64::MIN + 1, B::Lt, true),
+        ] {
+            assert_eq!(
+                matches(&Value::Integer(v), op.clone(), &Value::Integer(t)),
+                want,
+                "{v} {op:?} {t}"
+            );
+        }
+    }
+
+    /// Every other cell kind: buffered value against the typed literal,
+    /// including the engine rule for types that cannot be compared (`<>`
+    /// holds, nothing else does) and NULL never matching on either side.
+    #[test]
+    fn buffered_rows_follow_the_cell_rules_for_every_kind() {
+        let ts = |micros: i64| Value::Timestamp(crate::types::Timestamp::from_micros(micros));
+        let blob = |b: &[u8]| Value::Blob(crate::types::ArcBytes(std::sync::Arc::from(b.to_vec())));
+        let big = 1i64 << 53;
+        for (v, t, op, want) in [
+            // TIMESTAMP: micros compared exactly, against a timestamp or an
+            // integer literal
+            (ts(big + 1), ts(big), B::Eq, false),
+            (ts(big + 1), ts(big), B::Gt, true),
+            (ts(7), Value::Integer(7), B::Eq, true),
+            (ts(7), Value::Integer(8), B::Lt, true),
+            // FLOAT column
+            (Value::Float(1.5), Value::Integer(2), B::Lt, true),
+            (Value::Float(2.0), Value::Integer(2), B::Eq, true),
+            (Value::Float(f64::NAN), Value::Float(0.0), B::Eq, false),
+            // BOOLEAN column against numeric literals (TRUE = 1 / FALSE = 0)
+            (Value::Bool(true), Value::Integer(1), B::Eq, true),
+            (Value::Bool(false), Value::Integer(1), B::Eq, false),
+            (Value::Bool(false), Value::Float(0.0), B::Eq, true),
+            (Value::Bool(true), Value::Bool(true), B::Eq, true),
+            // TEXT / BLOB
+            (Value::text_from("b"), Value::text_from("a"), B::Gt, true),
+            (Value::text_from("a"), Value::text_from("a"), B::Eq, true),
+            (blob(&[1, 2]), blob(&[1, 3]), B::Lt, true),
+            (blob(&[1, 2]), blob(&[1, 2]), B::Eq, true),
+            // Types that cannot be compared
+            (Value::text_from("a"), Value::Integer(1), B::Ne, true),
+            (Value::text_from("a"), Value::Integer(1), B::Eq, false),
+            (Value::Integer(1), Value::text_from("1"), B::Ne, true),
+            (Value::Integer(1), Value::text_from("1"), B::Lt, false),
+            // NULL never matches, on either side
+            (Value::Integer(1), Value::Null, B::Ne, false),
+            (Value::Null, Value::Integer(1), B::Ne, false),
+        ] {
+            assert_eq!(matches(&v, op.clone(), &t), want, "{v:?} {op:?} {t:?}");
+        }
+        // A missing cell (column absent from the row) never matches either.
+        assert!(!ColSegmentStore::buf_value_matches(
+            None,
+            &B::Ne,
+            &Value::Integer(1)
+        ));
     }
 }

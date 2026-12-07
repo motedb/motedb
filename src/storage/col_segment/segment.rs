@@ -789,6 +789,13 @@ impl Segment {
                     .unwrap_or(Value::Null),
             },
             Some(ColumnTypeTag::Spatial) => {
+                // 🔴 row_map.key() falls back to the fence estimate until the
+                // segment's key array is loaded — the first key of the row's
+                // fence block, i.e. ANOTHER row's key. A point read right
+                // after a flush / reopen then looked up that row's geometry
+                // instead: `WHERE id = 2` returned row 1's point, and an
+                // UPDATE of any other column wrote that point back for good.
+                let _ = self.sst.load_full_keys();
                 let row_id = (self.sst.row_map.key(row_idx) & 0xFFFF_FFFF) as crate::types::RowId;
                 self.read_spatial_cached(ci)
                     .and_then(|gs| {

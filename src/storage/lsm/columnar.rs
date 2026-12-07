@@ -872,7 +872,9 @@ pub struct TextSegment {
     null_bitmap: SegData,
     offsets_data: SegData,
     string_data: SegData,
-    /// Skip UTF-8 validation — safe because data was encoded by our builder.
+    /// Skip UTF-8 validation — safe because data was encoded by our builder
+    /// AND the column is TEXT. A BLOB column rides the same layout with
+    /// arbitrary bytes; `read_text` turns the shortcut off for those.
     pub trust_utf8: bool,
     #[allow(dead_code)]
     offsets_start: usize,
@@ -2407,7 +2409,17 @@ impl ColumnarSSTable {
         let start = entry.offset as usize;
         let end = start + entry.size as usize;
         let raw = self.read_segment_payload_owned(start, end)?;
-        TextSegment::from_owned(raw, self.num_rows)
+        let mut seg = TextSegment::from_owned(raw, self.num_rows)?;
+        // 🔴 BLOB 列与 TEXT 同一个布局，字节却是任意的: "builder 已经校验过 UTF-8"
+        // 的捷径对它不成立 —— get_str() 会把一段不是 UTF-8 的字节当成 `&str` 交给
+        // 调用方（未定义行为）。凡是经由文本访问器读 BLOB 列的路径都踩在这上面
+        // （0.18.5 上 `WHERE s IN (SELECT …)` 把 BLOB 列读成 TEXT，拿到的 String
+        // 里就不是合法的 UTF-8）。按 tag 关掉捷径: get_str 逐次校验（不是 UTF-8
+        // 的值返回 None），get_bytes 照旧给原始字节。
+        if matches!(self.column_tags.get(col_idx), Some(ColumnTypeTag::Blob)) {
+            seg.trust_utf8 = false;
+        }
+        Ok(seg)
     }
 
     /// Read a BLOB column — identical on-disk layout to text; the bytes are
@@ -2674,27 +2686,22 @@ impl ColumnarSSTable {
         let mut pos = null_bytes;
         let _ = self.load_full_keys();
         for i in 0..self.num_rows {
-            if (data[i / 8] >> (i % 8)) & 1 != 0 {
-                // Null — skip to next row (read len to skip its bytes).
-                if let Some((len, width)) = Self::spatial_prefix_read(data, pos) {
-                    pos += width + len;
-                }
-                continue;
-            }
-            if self.row_map.is_deleted(i) {
-                continue;
-            }
             let Some((len, width)) = Self::spatial_prefix_read(data, pos) else {
                 break;
             };
+            // 🔴 每一行都要走过自己的字节 —— 包括墓碑行。此前墓碑行直接
+            // `continue`、不前进 pos，段里第一个被删行之后的每个几何体都
+            // 顺移到下一行（`SELECT id, loc …` 读到上一行的点）; 走这条路的
+            // 还有合并重写（错值被永久写回）与空间索引的构建。
             pos += width;
-            if len == 0 || pos + len > data.len() {
-                continue;
-            }
-            if let Ok(geom) = bincode::deserialize::<crate::types::Geometry>(&data[pos..pos + len])
-            {
-                let row_id = (self.row_map.key(i) & 0xFFFFFFFF) as RowId;
-                result.push((row_id, geom));
+            let is_null = (data[i / 8] >> (i % 8)) & 1 != 0;
+            if !is_null && len > 0 && pos + len <= data.len() && !self.row_map.is_deleted(i) {
+                if let Ok(geom) =
+                    bincode::deserialize::<crate::types::Geometry>(&data[pos..pos + len])
+                {
+                    let row_id = (self.row_map.key(i) & 0xFFFFFFFF) as RowId;
+                    result.push((row_id, geom));
+                }
             }
             pos += len;
         }
