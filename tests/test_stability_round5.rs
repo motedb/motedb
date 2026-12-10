@@ -161,6 +161,24 @@ fn read_journal(path: &Path) -> Vec<String> {
         .collect()
 }
 
+/// kill -9 可以在 writeln 的底层 write 之间留下半截的最后一行。`read_journal` 读的
+/// 时候丢弃它，但文件里它还在: 下一条追加的记录（父进程补记的那条、或下一轮子进程
+/// 的第一条）会直接接在它后面，拼成 `I 12I 13` 这样一行完整的、解析不了的记录。
+/// 子进程退出之后把残尾截掉 —— 那一条没有被确认过，按"至多丢一条 ack"的模型由
+/// 候选状态覆盖。
+fn truncate_torn_tail(path: &Path) {
+    let Ok(s) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let keep = match s.rfind('\n') {
+        Some(i) => i + 1,
+        None => 0,
+    };
+    if keep < s.len() {
+        let _ = std::fs::write(path, &s[..keep]);
+    }
+}
+
 fn simulate(journal: &[String]) -> Sim {
     let mut sim = Sim::new();
     for op in journal {
@@ -446,6 +464,7 @@ fn test_kill9_with_indexes_and_repeated_cycles() {
             .unwrap_or(0);
         let delay = next_delay_ms(&mut rng_state);
         let killed = spawn_kill_child(&db_path, &journal_path, start, delay);
+        truncate_torn_tail(&journal_path);
         eprintln!(
             "[stab] cycle {cycle}: killed={killed} start={start} delay={delay}ms journal_lines={}",
             read_journal(&journal_path).len()

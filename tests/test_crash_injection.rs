@@ -275,6 +275,15 @@ fn crash_child_mode() {
 
 // ── Parent: the kill loop ─────────────────────────────────────────────────
 
+/// 子进程在建立起数据库目录之前就被杀掉（进程启动本身就要几毫秒，机器忙时更久）:
+/// 目录不存在、日志里什么都没有 —— 没有被确认过的写入，也就没有东西可恢复。
+fn killed_before_the_database_existed(
+    db_path: &std::path::Path,
+    journal_path: &std::path::Path,
+) -> bool {
+    !db_path.exists() && read_journal(journal_path).is_empty()
+}
+
 fn expected_val(i: i64) -> i64 {
     i * 7 + 3
 }
@@ -324,6 +333,9 @@ fn test_kill9_mid_write_recovers_with_prefix_and_durability() {
         // ── Reopen and verify ────────────────────────────────────────────
         let db = match Database::open(&db_path) {
             Ok(db) => db,
+            Err(_) if killed_before_the_database_existed(&db_path, &journal_path) => {
+                continue;
+            }
             Err(e) => panic!("iter {}: reopen after crash failed: {}", iter, e),
         };
 
@@ -482,6 +494,9 @@ fn test_kill9_update_delete_recovers_exactly() {
         let journal = read_journal_lines(&journal_path);
         let db = match Database::open(&db_path) {
             Ok(db) => db,
+            Err(_) if killed_before_the_database_existed(&db_path, &journal_path) => {
+                continue;
+            }
             Err(e) => panic!("iter {}: reopen failed: {}", iter, e),
         };
         // Kill may precede CREATE TABLE — fine iff nothing was acked.
@@ -579,6 +594,9 @@ fn test_kill9_txn_atomicity_and_prefix() {
         let journal = read_journal_lines(&journal_path);
         let db = match Database::open(&db_path) {
             Ok(db) => db,
+            Err(_) if killed_before_the_database_existed(&db_path, &journal_path) => {
+                continue;
+            }
             Err(e) => panic!("iter {}: reopen failed: {}", iter, e),
         };
         let rows = match db.query("SELECT txn FROM crash_txn") {
@@ -774,6 +792,9 @@ fn test_kill9_concurrent_writers_prefix_per_thread() {
 
         let db = match Database::open(&db_path) {
             Ok(db) => db,
+            Err(_) if killed_before_the_database_existed(&db_path, &journal_path) => {
+                continue;
+            }
             Err(e) => panic!("iter {}: reopen failed: {}", iter, e),
         };
         let rs = match db.query("SELECT id, w, val FROM cw") {
@@ -860,8 +881,13 @@ fn test_kill9_upsert_recovers_exactly() {
         }
 
         let journal = read_journal_lines(&journal_path);
-        let db =
-            Database::open(&db_path).unwrap_or_else(|e| panic!("iter {}: reopen: {}", iter, e));
+        let db = match Database::open(&db_path) {
+            Ok(db) => db,
+            Err(_) if killed_before_the_database_existed(&db_path, &journal_path) => {
+                continue;
+            }
+            Err(e) => panic!("iter {}: reopen: {}", iter, e),
+        };
         let rs = match db.query("SELECT id, val FROM u") {
             Ok(rs) => rs,
             Err(e) if e.to_string().contains("not found") && journal.is_empty() => {
