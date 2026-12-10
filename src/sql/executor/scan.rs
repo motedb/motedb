@@ -800,12 +800,22 @@ impl QueryExecutor {
         let limit = stmt.limit.unwrap_or(usize::MAX);
         let offset = stmt.offset.unwrap_or(0);
 
+        // 🔴 SELECT 里的子查询（相关标量子查询、EXISTS、IN 子查询）只有下面的通用
+        // 扫描路径会执行（`eval_correlated_expr`）; 中间几条按位置投影的快路径不认
+        // 它们 —— `SELECT id, (SELECT …) AS l FROM t ORDER BY id LIMIT 1` 报
+        // "unsupported expression: Subquery"，而不带 LIMIT 的同一个查询是对的。
+        let select_has_subquery = stmt.columns.iter().any(|c| match c {
+            SelectColumn::Expr(e, _) => Self::expr_contains_subquery(e),
+            _ => false,
+        });
+
         // 🚀 VEC M4: 批投影 — 纯列 SELECT [WHERE] [LIMIT/OFFSET]，列批直读
         // + 边界一次行拼装 + LIMIT 前置截断。返回 None → 原路径回退。
         if stmt.group_by.is_none()
             && stmt.order_by.is_none()
             && !stmt.distinct
             && stmt.latest_by.is_none()
+            && !select_has_subquery
         {
             if let Some(rows) = crate::sql::vector_exec::try_vec_projection(
                 store,
@@ -1255,7 +1265,11 @@ impl QueryExecutor {
         // 🚀 VEC M4b: 批过滤 top-k — WHERE（批谓词）+ ORDER BY 单数值/Timestamp
         // 键 + LIMIT/OFFSET：命中行只提排序键，select_nth 取前 k，只对最终
         // 页行做投影解码（旧路径解码全部命中行的全部投影列再全排序）。
-        if where_clause.is_some() && stmt.order_by.is_some() && stmt.limit.is_some() {
+        if where_clause.is_some()
+            && stmt.order_by.is_some()
+            && stmt.limit.is_some()
+            && !select_has_subquery
+        {
             if let Some(rows) = crate::sql::vector_exec::try_vec_filter_topk(store, schema, stmt)? {
                 crate::trace_plan!(
                     "knn",
@@ -1294,7 +1308,8 @@ impl QueryExecutor {
             },
             _ => None,
         };
-        if (where_clause.is_none() || text_eq_filter.is_some())
+        if !select_has_subquery
+            && (where_clause.is_none() || text_eq_filter.is_some())
             && stmt.order_by.as_ref().is_none_or(|o| o.len() <= 1)
             // 🚨 DISTINCT must dedup AFTER sort+limit. The Top-K path below
             // returns the K smallest/largest raw rows without dedup, so
@@ -2417,13 +2432,16 @@ impl QueryExecutor {
                 }
             }
             // Project. 投影里求值出错同样返回错误（此前掩成整行 NULL）。
+            // SELECT / ORDER BY 里的子查询按相关子查询执行 —— 事务里带子查询的语句
+            // 落到这条合并扫描上，此前报 "unsupported expression: Subquery"，而不在
+            // 事务里的同一个查询是对的。
             let mut projected = if is_star {
                 row.clone()
             } else {
-                Self::project_row_direct_checked(&row, &stmt.columns, &columns, schema)?
+                self.project_row_with_executor(&row, &stmt.columns, &columns, schema)?
             };
             for (e, _, _) in &sort_specs {
-                projected.push(Self::eval_expr_on_row(e, &row, schema)?);
+                projected.push(self.eval_row_expr(e, &row, schema)?);
             }
             keyed_rows.push(projected);
         }

@@ -277,6 +277,9 @@ impl ExprEvaluator {
                 if prefix_matches.len() == 1 {
                     return Ok(row[prefix_matches[0]].clone());
                 } else if prefix_matches.len() > 1 {
+                    // 命中的键按名字排序: 行是 HashMap，迭代顺序每次不同，报错信息
+                    // 不该跟着变。
+                    prefix_matches.sort_unstable();
                     return Err(MoteDBError::ColumnNotFound(format!(
                         "Ambiguous column '{}' matches: {}",
                         name,
@@ -302,6 +305,7 @@ impl ExprEvaluator {
                         if matches.len() == 1 {
                             return Ok(row[matches[0]].clone());
                         } else if matches.len() > 1 {
+                            matches.sort_unstable();
                             return Err(MoteDBError::ColumnNotFound(format!(
                                 "Ambiguous column '{}' matches: {}",
                                 name,
@@ -324,6 +328,7 @@ impl ExprEvaluator {
                 if matches.len() == 1 {
                     return Ok(row[matches[0]].clone());
                 } else if matches.len() > 1 {
+                    matches.sort_unstable();
                     return Err(MoteDBError::ColumnNotFound(format!(
                         "Ambiguous column '{}' matches: {}",
                         name,
@@ -555,8 +560,12 @@ impl ExprEvaluator {
                 // established index path (tests/test_text_ts_search_semantics):
                 // space-separated terms AND together, an explicit OR token
                 // unions groups, quoted phrases match verbatim.
-                let cell = match row.get(column) {
-                    Some(Value::Text(t)) => Some(t.as_str().to_string()),
+                // 🔴 列名按 `Expr::Column` 的规则解析（精确键 → 唯一的 `.列名` 后缀）:
+                // JOIN 合并行与事务叠加行集的键带表前缀，此前只认精确键 ——
+                // `… FROM d JOIN g … WHERE MATCH(body, …)` 取不到值，恒为 false。
+                // 取不到（含歧义）照旧是不匹配。
+                let cell = match self.eval(&Expr::Column(column.clone()), row) {
+                    Ok(Value::Text(t)) => Some(t.as_str().to_string()),
                     _ => None,
                 };
                 Ok(Value::Bool(match_local_match(

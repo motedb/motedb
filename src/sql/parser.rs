@@ -2967,21 +2967,29 @@ impl Parser {
                         } else {
                             Err(self.error("MATCH() requires 1 or 2 arguments"))
                         }
-                    } else if name.to_uppercase() == "KNN_SEARCH" {
+                    } else if matches!(name.to_uppercase().as_str(), "KNN_SEARCH" | "VECTOR_SEARCH")
+                    {
                         // KNN_SEARCH(vector_column, query_vector, k)
+                        // 🔴 `VECTOR_SEARCH(col, [...], k)` 是同一个谓词的旧写法，解析成
+                        // 同一个节点。此前它是一个普通的函数调用，只有一条"直接查向量索引"
+                        // 的快路径认它: 没有可用索引的时候（表小、图还没建好、行还在写缓冲
+                        // 里）静默返回 0 行，事务里报 "Unknown function: VECTOR_SEARCH"，
+                        // 与其他子句组合时子句被丢掉。现在与 KNN_SEARCH 同一套语义:
+                        // 没有索引时全表精确近邻，事务里看得到本事务的写入。
+                        let fname = name.to_uppercase();
                         if args.len() != 3 {
-                            return Err(self.error(
-                                "KNN_SEARCH() requires 3 arguments: column, query_vector, k",
-                            ));
+                            return Err(self.error(&format!(
+                                "{fname}() requires 3 arguments: column, query_vector, k"
+                            )));
                         }
 
                         // Extract column name
                         let column = match &args[0] {
                             Expr::Column(col_name) => col_name.clone(),
                             _ => {
-                                return Err(
-                                    self.error("KNN_SEARCH() first argument must be a column name")
-                                )
+                                return Err(self.error(&format!(
+                                    "{fname}() first argument must be a column name"
+                                )))
                             }
                         };
 
@@ -2996,16 +3004,16 @@ impl Parser {
                                 match Value::parse_bracketed_vector(s.as_str()) {
                                     Some(Value::Vector(vec)) => vec,
                                     _ => {
-                                        return Err(self.error(
-                                            "KNN_SEARCH() second argument must be a vector literal [...]",
-                                        ))
+                                        return Err(self.error(&format!(
+                                        "{fname}() second argument must be a vector literal [...]"
+                                    )))
                                     }
                                 }
                             }
                             _ => {
-                                return Err(self.error(
-                                    "KNN_SEARCH() second argument must be a vector literal [...]",
-                                ))
+                                return Err(self.error(&format!(
+                                    "{fname}() second argument must be a vector literal [...]"
+                                )))
                             }
                         };
 
@@ -3013,9 +3021,9 @@ impl Parser {
                         let k = match &args[2] {
                             Expr::Literal(Value::Integer(i)) if *i > 0 => *i as usize,
                             _ => {
-                                return Err(self.error(
-                                    "KNN_SEARCH() third argument must be a positive integer",
-                                ))
+                                return Err(self.error(&format!(
+                                    "{fname}() third argument must be a positive integer"
+                                )))
                             }
                         };
 
@@ -3041,18 +3049,35 @@ impl Parser {
                             }
                         };
 
-                        // Extract query vector
-                        let query_vector =
-                            match &args[1] {
-                                Expr::Literal(Value::Vector(vec)) => vec.clone(),
-                                _ => return Err(self.error(
+                        // Extract query vector（裸字面量与带引号的写法都认，同 KNN_SEARCH）
+                        let query_vector = match &args[1] {
+                            Expr::Literal(Value::Vector(vec)) => vec.clone(),
+                            Expr::Literal(Value::Text(s)) => {
+                                match Value::parse_bracketed_vector(s.as_str()) {
+                                    Some(Value::Vector(vec)) => vec,
+                                    _ => {
+                                        return Err(self.error(
+                                            "KNN_DISTANCE() second argument must be a vector literal [...]",
+                                        ))
+                                    }
+                                }
+                            }
+                            _ => {
+                                return Err(self.error(
                                     "KNN_DISTANCE() second argument must be a vector literal [...]",
-                                )),
-                            };
+                                ))
+                            }
+                        };
 
-                        Ok(Expr::KnnDistance {
-                            column,
-                            query_vector,
+                        // 🔴 `KNN_DISTANCE(列, [向量])` 就是"这一行的向量到查询向量的 L2
+                        // 距离"，与 `列 <-> [向量]` 是同一个表达式，直接解析成它。此前它
+                        // 是独立的节点，只有物化路径上的一个求值分支认它: WHERE 里一律
+                        // 0 行（列存扫描 / JOIN 的按位置求值器不认，出错被当成"不匹配"），
+                        // SELECT 里报 "unsupported expression"。
+                        Ok(Expr::BinaryOp {
+                            left: Box::new(Expr::Column(column)),
+                            op: BinaryOperator::L2Distance,
+                            right: Box::new(Expr::Literal(Value::Vector(query_vector))),
                         })
                     } else if name.to_uppercase() == "ST_WITHIN" {
                         // ST_WITHIN(point_column, min_x, min_y, max_x, max_y)

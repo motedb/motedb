@@ -169,9 +169,9 @@ fn expressions_in_the_select_list_of_a_join() {
         .unwrap();
     phases(&db, |db, phase| {
         for (sql, want) in [
-            // 自连接
+            // 自连接（两侧同名的列要带限定: 不带的整条语句报 ambiguous column）
             (
-                "SELECT id + 1, b.id FROM t JOIN t AS b ON b.id = t.id ORDER BY b.id",
+                "SELECT t.id + 1, b.id FROM t JOIN t AS b ON b.id = t.id ORDER BY b.id",
                 vec![vec![i(2), i(1)], vec![i(3), i(2)], vec![i(4), i(3)]],
             ),
             (
