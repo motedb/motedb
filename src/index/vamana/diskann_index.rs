@@ -199,6 +199,26 @@ pub struct DiskANNIndex {
     /// preserves consistency but the topology decays as vectors move — past
     /// ~25% churn the recall loss dominates and a rebuild pays for itself.
     updates_since_rebuild: Arc<std::sync::atomic::AtomicUsize>,
+
+    /// 索引目录（入口点记在这里, 见 [`DiskANNIndex::persist_medoid`]）。
+    data_dir: std::path::PathBuf,
+}
+
+/// 🔴 B23: 反向边挤掉的条目要凭据（见 [`Self::restore_evicted`]）时, 拿哪一次搜索走过的
+/// 节点当凭据。
+/// 🔴 B23: 插入时给邻居挂反向边, 从它们边表里挤掉的条目怎么处理（见
+/// [`DiskANNIndex::restore_evicted`]）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Certificate {
+    /// 单行插入: 记下被挤掉的条目, 改完图之后再搜一次, 没凭据的放回去。改图之前走过的路
+    /// 可能正好被这次挤掉, 拿它当凭据会漏（见 [`DiskANNIndex::uncertified`]）。
+    FreshSearch,
+    /// 并行建图: 不记、不放回, 剪枝与 0.18.6 相同。建图收尾的 [`DiskANNIndex::settle`] 对
+    /// 全图做一次连通性修复, 连通性不靠逐个节点的凭据; 而在建图里逐个节点放回条目只
+    /// 影响图好不好搜（建完之后拿每一行自己的向量查, 2 万 × 16 维上查不到的行 4.8% →
+    /// 1.3%, 10 万 × 32 维上不变）, 代价是建图时间 +18%（2 万 × 16 维）到 +83%
+    /// （10 万 × 32 维）—— 这一轮不放。
+    Skip,
 }
 
 impl DiskANNIndex {
@@ -309,6 +329,7 @@ impl DiskANNIndex {
             last_reorder_size: Arc::new(RwLock::new(0)),
             total_inserts_since_reorder: Arc::new(RwLock::new(0)),
             updates_since_rebuild: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            data_dir: data_dir.to_path_buf(),
         })
     }
 
@@ -354,9 +375,16 @@ impl DiskANNIndex {
 
         let initial_size = vectors.len();
 
-        // Select medoid (approximate)
+        // 🔴 B22: 入口点取落盘时记下的那个 —— 图是从它出发修成连通的, 边是有向的,
+        // 换一个起点不保证还走得通。文件没有、读不出、或者那一行已经不在了（0.18.6
+        // 及更早建的索引没有这份记录）, 才退回第一行。
+        let persisted = std::fs::read(data_dir.join(Self::MEDOID_FILE))
+            .ok()
+            .filter(|bytes| bytes.len() == 8)
+            .map(|bytes| RowId::from_le_bytes(bytes[..8].try_into().unwrap()))
+            .filter(|&id| vectors.get(id).is_some() && graph.contains(id));
         let medoid = if !vectors.is_empty() {
-            let medoid_id = vectors.ids()[0];
+            let medoid_id = persisted.unwrap_or(vectors.ids()[0]);
             // 🔥 Pin medoid as hot node
             graph.pin_hot_node(medoid_id);
             Some(medoid_id)
@@ -388,11 +416,18 @@ impl DiskANNIndex {
             last_reorder_size: Arc::new(RwLock::new(initial_size)),
             total_inserts_since_reorder: Arc::new(RwLock::new(0)),
             updates_since_rebuild: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            data_dir: data_dir.to_path_buf(),
         })
     }
 
     pub fn dimension(&self) -> usize {
         self.dimension
+    }
+
+    /// 生效中的配置（旋钮）。只在测试里用: 核对重开 / 重建之后旋钮还在。
+    #[cfg(test)]
+    pub(crate) fn config(&self) -> &VamanaConfig {
+        &self.config
     }
 
     pub fn len(&self) -> usize {
@@ -499,7 +534,7 @@ impl DiskANNIndex {
         // 🚀 增量图更新（局部更新）
         let medoid = *self.medoid.read();
         if let Some(medoid_id) = medoid {
-            self.incremental_insert_into_graph(row_id, medoid_id)?;
+            self.incremental_insert_into_graph(row_id, medoid_id, Certificate::FreshSearch)?;
         } else {
             // First vector becomes medoid
             *self.medoid.write() = Some(row_id);
@@ -522,14 +557,11 @@ impl DiskANNIndex {
                 self.rebuild_graph()?;
                 *self.total_inserts_since_reorder.write() = 0;
             } else if len >= 1000 && churn >= 50.max(len / 50) {
-                // 🔑 周期性增量领养: 入度守卫防"零入边", 防不了"幸存入边来自
-                // 同样孤立的环" (churn 诊断: ~5% 概率 2 节点互指成孤立 2-环,
-                // rebuild 窗口内的行级插入无全局可达性检查)。每 ~len/50 (≥50)
-                // 次插入 flood-fill+领养一次: O(V+E)/len/50 摊销后每次插入
-                // ~64 次边读; rebuild 窗口内最多积压 len/50 次插入的搁浅。
-                if let Some(medoid_id) = *self.medoid.read() {
-                    self.adopt_orphans(medoid_id)?;
-                }
+                // 🔑 周期性连通性检查（兜底）: 单行的 INSERT / UPDATE / DELETE 各自保证
+                // 不留走不到的节点（见 `uncertified`）, 这里每 ~max(50, len/50) 次插入
+                // 从入口 flood-fill 一遍、把漏网的挂回去（`repair_connectivity`, 带安全
+                // 驱逐）。O(V+E) 摊到每次插入 ~64 次边读。
+                self.repair_connectivity()?;
                 *self.total_inserts_since_reorder.write() = 0;
             }
         }
@@ -726,7 +758,10 @@ impl DiskANNIndex {
             // below already compensates for; measured recall is unchanged.
             let errs: Vec<_> = batch
                 .par_iter()
-                .filter_map(|&id| self.incremental_insert_into_graph(id, medoid_id).err())
+                .filter_map(|&id| {
+                    self.incremental_insert_into_graph(id, medoid_id, Certificate::Skip)
+                        .err()
+                })
                 .collect();
             if let Some(e) = errs.into_iter().next() {
                 return Err(e);
@@ -740,12 +775,14 @@ impl DiskANNIndex {
 
     /// 🚀 **增量更新（只更新受影响的边）**
     pub fn update(&self, row_id: RowId, vector: Vec<f32>) -> Result<bool> {
+        // 🔴 B23: 旧向量留一份 —— 换掉出边表之后, 旧出边的目标按它**原来的位置**要凭据
+        let own = self.vectors.get(row_id);
         let existed = self.vectors.update(row_id, vector)?;
 
         if existed {
             // 🚀 只更新此节点及其邻居的边
             if let Some(medoid_id) = *self.medoid.read() {
-                self.incremental_update_node(row_id, medoid_id)?;
+                self.incremental_update_node(row_id, medoid_id, own.as_deref().map(Vec::as_slice))?;
             }
 
             // 🔧 更新流失衡 → 召回率衰减：增量重连只保证一致性，向量大
@@ -780,104 +817,199 @@ impl DiskANNIndex {
         self.graph.clear();
         self.batch_build_graph(&ids)?;
 
-        self.adopt_orphans(medoid_id)?;
-
+        // 🔴 与其它建图同一个收尾: 清 slack 边、补连通性（见 [`Self::settle`]）, 再写
+        // 图文件和入口点。
+        self.settle()?;
         // 🔑 Flush the graph sidecar so every rebuilt node stays findable
         // across the offset-map boundary (batch_insert() also flushes).
         self.graph.flush()?;
-        Ok(())
+        self.persist_medoid()
     }
 
-    /// 🔑 孤点领养: flood-fill 一次, 把每个不可达节点重链到最近的**可达**
-    /// 邻居 (一条入边即恢复; 前向边已就位)。rebuild 后与周期性增量维护都
-    /// 调用 — 入度守卫防"零入边", 防不了"幸存入边来自同样孤立的环" (churn
-    /// 测试 ~5% 概率 2 节点互指成孤立 2-环的根因), 只有全局可达性检查能防。
-    /// 返回领养节点数。`all_ids` 为全量 id (领养扫描用)。
-    fn adopt_orphans(&self, medoid_id: RowId) -> Result<usize> {
+    /// 🔴 B19: 连通性修复 —— 把从 medoid 走不到的节点挂回可达的部分。
+    /// 只改内存里的边表, 由调用方（[`Self::settle`]）落盘。
+    ///
+    /// `batch_build_graph` 用 rayon 并行插入。每个节点入库时都保证了自己有一条
+    /// 入边（邻居的反向边, 或强制回链）, 但"可驱逐"的判定（`evictable`: 入边 > 1）
+    /// 和入边记账之间不是原子的: 两个线程各自看到某节点有两条入边、各自去掉一条,
+    /// 它就一条不剩, 从 medoid 走不到。顺序插入没有这个窗口; 并行建图之后实测
+    /// 0.5%–6% 的构建留下不可达节点（与线程数、数据形状有关; `max_degree = 8` 时
+    /// 几乎每次都出; 低维均匀随机向量上默认参数一次全量构建就有 3%–4% 的行走不到）,
+    /// 这些行在索引路由的 KNN（`ORDER BY emb <->`、`KNN_SEARCH`）里永远不出现。
+    /// 入边数判断不了这件事: 走不到的节点可以入边都在, 只不过都来自同样走不到的
+    /// 节点。锚点也不做全量精确扫（O(搁浅 × 可达) 次反量化, 大索引上一批进来几千个
+    /// 搁浅节点就跑不完）: 拿节点自己的向量做一次图搜索, 挂到搜索走过的节点里离它
+    /// 最近的可达那个上（见 [`Self::relink_stranded`]）, 这样挂上去的节点之后搜得到。
+    /// 返回重新挂上的节点数。
+    ///
+    /// 一轮: 从 medoid 做一次 BFS, 把走不到的节点逐个挂到可达的锚点上。锚点的边表
+    /// 满了要腾位置 —— 只去掉"**发现得比它早**的可达节点另外还指向它"的条目
+    /// （见 [`PassBook`]）。这样一来一轮里已经可达的节点不会被反过来挤掉, 可达集
+    /// 只增不减; 挂上的节点自己的出边又会带活一批, 所以每一轮重新量, 一轮一个都
+    /// 挂不上就停。
+    fn repair_connectivity(&self) -> Result<usize> {
+        let Some(medoid_id) = *self.medoid.read() else {
+            return Ok(0);
+        };
         let ids = self.vectors.ids();
-        {
-            let mut reachable = self.flood_fill_from(medoid_id);
-            let mut adopted = 0usize;
-            loop {
-                let stranded: Vec<RowId> = ids
-                    .iter()
-                    .copied()
-                    .filter(|id| !reachable.contains(id))
-                    .collect();
-                if stranded.is_empty() {
-                    return Ok(adopted);
+        let mut adopted = 0usize;
+        loop {
+            let mut reached = self.flood_fill_reach(medoid_id);
+            if ids.iter().all(|&id| reached.has(id)) {
+                break;
+            }
+            let mut book = PassBook::new(&reached, self.len(), |id| self.graph.neighbors(id));
+            let mut linked = 0usize;
+            for &node in ids.iter() {
+                if reached.has(node) {
+                    continue;
                 }
-                for node in stranded {
-                    // Nearest reachable node via the vector store (exact
-                    // scan — strandees are few, this is not the hot path).
-                    let nv = match self.vectors.get(node) {
-                        Some(v) => v,
-                        None => continue,
-                    };
-                    let mut best: Option<(RowId, f32)> = None;
-                    for &cand in reachable.iter() {
-                        if cand == node {
-                            continue;
-                        }
-                        if let Some(cv) = self.vectors.get(cand) {
-                            let d = self.metric.distance(&nv, &cv);
-                            if best.is_none_or(|(_, bd)| d < bd) {
-                                best = Some((cand, d));
-                            }
-                        }
-                    }
-                    if let Some((anchor, _)) = best {
-                        adopted += 1;
-                        let edges_arc = self.graph.neighbors(anchor);
-                        let mut edges = (*edges_arc).clone();
-                        if !edges.contains(&node) {
-                            if edges.len() >= self.config.max_degree {
-                                // Evict an entry that has inbound edges
-                                // elsewhere — a blind pop could re-strand
-                                // its target (the adoption loop would then
-                                // never converge).
-                                if let Some(pos) =
-                                    edges.iter().rposition(|&id| self.graph.evictable(id))
-                                {
-                                    edges.remove(pos);
-                                } else {
-                                    // No safe victim: exceed the cap; the
-                                    // stranded node matters more than one
-                                    // oversized list (set_neighbors still
-                                    // truncates — accept and re-adopt next
-                                    // loop pass).
-                                    edges.pop();
-                                }
-                            }
-                            edges.push(node);
-                            edges.sort_unstable();
-                            edges.dedup();
-                            self.graph.set_neighbors(anchor, edges)?;
-                        }
-                        reachable.insert(node);
-                    } else {
-                        return Ok(adopted); // no reachable anchor (shouldn't happen)
-                    }
+                if self.relink_stranded(node, medoid_id, &mut reached, &mut book)? {
+                    linked += 1;
                 }
-                let again = self.flood_fill_from(medoid_id);
-                if again.len() <= reachable.len() {
-                    return Ok(adopted);
-                }
-                reachable = again;
+            }
+            if linked == 0 {
+                break;
+            }
+            adopted += linked;
+        }
+        Ok(adopted)
+    }
+
+    /// 给走不到的 `node` 加一条来自可达节点的入边。
+    ///
+    /// 锚点取"拿 node 自己的向量从 medoid 搜一遍, 搜索**走过**的节点里离它最近的
+    /// 可达者": 走过的节点正是日后查这条向量时会被弹出的节点, 边挂在它们身上才
+    /// 搜得到。只用 node 入库时的前向邻居试过 —— 那些节点离它同样近, 却未必在搜索
+    /// 路径上, `max_degree = 8` 的 300 行上实测 0.27% 的行挂上了仍然搜不到。
+    ///
+    /// 前面的锚点腾不出安全的位置就换下一个; 都不行才让最近那个超宽（与强制回链
+    /// 同一条规矩）。返回是否挂上了。
+    fn relink_stranded(
+        &self,
+        node: RowId,
+        medoid_id: RowId,
+        reached: &mut ReachSet,
+        book: &mut PassBook,
+    ) -> Result<bool> {
+        let Some(node_vec) = self.vectors.get(node) else {
+            return Ok(false);
+        };
+        // greedy_search 按距离升序返回; 它走过的节点都是从 medoid 可达的
+        let anchors: Vec<RowId> = self
+            .greedy_search(&node_vec, medoid_id, 64)?
+            .into_iter()
+            .filter(|c| c.id != node && c.distance < f32::MAX && reached.has(c.id))
+            .map(|c| c.id)
+            .collect();
+        let Some(&nearest) = anchors.first() else {
+            return Ok(false);
+        };
+        for &anchor in &anchors {
+            if self.link_into(anchor, node, reached, book, false)? {
+                return Ok(true);
             }
         }
+        self.link_into(nearest, node, reached, book, true)
     }
 
-    /// Flood fill the edge graph from `start`, returning all reachable ids.
-    fn flood_fill_from(&self, start: RowId) -> std::collections::HashSet<RowId> {
-        let mut seen = std::collections::HashSet::new();
-        let mut stack = vec![start];
-        seen.insert(start);
-        while let Some(node) = stack.pop() {
-            for nb in self.graph.neighbors(node).iter() {
-                if seen.insert(*nb) {
-                    stack.push(*nb);
+    /// `anchor → node`。锚点的边表满了就腾位置: 已删除的条目先去, 其次是离锚点最远、
+    /// 去掉之后还留有一条"发现得更早的可达节点"入边的那个（[`Self::pick_victim`]）;
+    /// 腾不出来时 `allow_overflow` 为真就超宽, 否则不动、返回 false。
+    fn link_into(
+        &self,
+        anchor: RowId,
+        node: RowId,
+        reached: &mut ReachSet,
+        book: &mut PassBook,
+        allow_overflow: bool,
+    ) -> Result<bool> {
+        let mut linked = false;
+        self.graph.with_node_lock(anchor, || -> Result<()> {
+            let edges_arc = self.graph.neighbors(anchor);
+            let mut edges = (*edges_arc).clone();
+            if !edges.contains(&node) {
+                let mut overflow = false;
+                match self.vectors.get(anchor) {
+                    Some(anchor_vec) => {
+                        while edges.len() >= self.config.max_degree {
+                            match self.pick_victim(&edges, anchor, &anchor_vec, book) {
+                                Some((victim, counted)) => {
+                                    if counted {
+                                        book.dec_earlier(edges[victim]);
+                                    }
+                                    edges.remove(victim);
+                                }
+                                None => {
+                                    overflow = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    None => overflow = edges.len() >= self.config.max_degree,
                 }
+                if overflow && !allow_overflow {
+                    return Ok(());
+                }
+                edges.push(node);
+                if overflow {
+                    self.graph.set_neighbors_overflow_ok(anchor, edges)?;
+                } else {
+                    self.graph.set_neighbors(anchor, edges)?;
+                }
+            }
+            linked = true;
+            Ok(())
+        })?;
+        if linked {
+            // node 原本走不到, 现在挂在可达集的最后
+            reached.mark(node);
+            book.on_linked(anchor, node, reached.members().len() - 1);
+        }
+        Ok(linked)
+    }
+
+    /// 锚点边表里可以去掉的一条: 返回 (下标, 这条边是否记在 `earlier_in` 里)。
+    fn pick_victim(
+        &self,
+        edges: &[RowId],
+        anchor: RowId,
+        anchor_vec: &[f32],
+        book: &PassBook,
+    ) -> Option<(usize, bool)> {
+        let mut best: Option<(usize, f32)> = None;
+        for (i, &eid) in edges.iter().enumerate() {
+            // 已删除的条目
+            let Some(ev) = self.vectors.get(eid) else {
+                return Some((i, false));
+            };
+            // 去掉 anchor → X 之后, X 还得有一条"发现得更早的可达节点"的入边
+            let counted = book.rank_lt(anchor, eid);
+            if book.earlier_in(eid) < 1 + u32::from(counted) {
+                continue;
+            }
+            let d = self.metric.distance(anchor_vec, &ev);
+            if best.is_none_or(|(_, bd)| d > bd) {
+                best = Some((i, d));
+            }
+        }
+        best.map(|(i, _)| (i, book.rank_lt(anchor, edges[i])))
+    }
+
+    /// 🔴 B19: 从 `start` 沿出边做 BFS, 返回能走到的节点, `members` 就是发现序。
+    /// id < len 的进 bitset, 稀疏 / 很大的 row id 落到溢出的 HashSet（[`ReachSet`],
+    /// `greedy_search` 的同一套办法）—— 每次 flush 都可能跑一遍, 全用 HashSet 在
+    /// 大索引上慢好几倍。
+    fn flood_fill_reach(&self, start: RowId) -> ReachSet {
+        let mut seen = ReachSet::new(self.len());
+        seen.mark(start);
+        let mut i = 0usize;
+        while i < seen.members().len() {
+            let node = seen.members()[i];
+            i += 1;
+            for &nb in self.graph.neighbors(node).iter() {
+                seen.mark(nb);
             }
         }
         seen
@@ -885,6 +1017,9 @@ impl DiskANNIndex {
 
     /// Delete vector
     pub fn delete(&self, row_id: RowId) -> Result<bool> {
+        // 🔴 B21: 被删的是入口点时, 新入口取离它最近的出边邻居 —— 向量删掉之前
+        // 先留一份（反量化之后的小向量, 一份而已）
+        let own = self.vectors.get(row_id);
         let removed = self.vectors.delete(row_id)?;
 
         if removed {
@@ -902,20 +1037,223 @@ impl DiskANNIndex {
                 // 它（悬挂引用，search 以 f32::MAX 距离跳过），避免邻居变成
                 // 0 度孤点。
                 if !(neighbor_edges.is_empty() && before > 0) {
-                    self.graph.set_neighbors(*neighbor, neighbor_edges)?;
+                    // 不截断: 这张表可能因为放回被挤掉的条目而超宽, 截断会按"入边数 > 1"
+                    // 再悄悄挤掉条目（见 `restore_evicted`）; 超宽的部分留给 flush 收拾
+                    self.graph
+                        .set_neighbors_overflow_ok(*neighbor, neighbor_edges)?;
                 }
             }
 
-            // If deleted node was the medoid, pick a new one
-            {
-                let mut medoid_guard = self.medoid.write();
-                if medoid_guard.is_some_and(|m| m == row_id) {
-                    *medoid_guard = self.vectors.ids().first().copied();
-                }
-            }
+            self.keep_out_neighbours_reachable(
+                row_id,
+                &neighbors,
+                own.as_deref().map(Vec::as_slice),
+            )?;
         }
 
         Ok(removed)
+    }
+
+    /// 🔴 B21: 删掉 `gone` 之后，它的出边邻居不能跟着从入口走不到。
+    ///
+    /// 删一个节点只有两种方式让别的节点掉队:
+    ///
+    /// 1. **`gone → y` 是 y 最后一条"从入口走得到"的来路。** 每个节点入库时都有入边,
+    ///    但入边的分布是长尾的。过去删节点只清理了它在各邻居出边表里的引用: 实测
+    ///    随机向量上按 id 顺序删 2500 行的一半, 剩下 1250 行里 44–1249 行走不到。
+    /// 2. **`gone` 是入口点（medoid）。** 过去新入口取"剩余行里 id 最小的那个" ——
+    ///    按 id 顺序删一半, 剩下的那行是最后插入的, 出边全指向已删的行, 整个索引
+    ///    只剩它自己可达（1250 行里 1249 行搜不到）。
+    ///
+    /// 判据: 掉队的节点都是"原来经由 `gone` 的某条出边才走得到"的, 所以**只要
+    /// `gone` 的每个出边邻居都可达, 就没有节点掉队**。给每个出边邻居要一张凭据 ——
+    /// 拿 `gone` 自己的向量从入口搜一遍, 走过的节点都可达, 而且都在它的邻域里:
+    ///
+    /// - 出边邻居自己是搜索走过的, 或者有一个走过的节点指向它: 可达;
+    /// - 两样都没有的（`gone → y` 是它唯一的来路, 或者来路只剩同样掉队的节点）:
+    ///   挂到走过的节点里离它最近的那个上。
+    ///
+    /// 入边数不能当凭据: 入边还在、但都来自掉队的节点是实测出现过的（入边数 > 0 才
+    /// 补的那一版, 300 个节点删到剩 161 个时有 5 个走不到）。
+    ///
+    /// 代价是 O(度数) 加一次搜索, 不是每个 DELETE 一次全图遍历。
+    fn keep_out_neighbours_reachable(
+        &self,
+        gone: RowId,
+        out: &[RowId],
+        own: Option<&[f32]>,
+    ) -> Result<()> {
+        let live: Vec<RowId> = out
+            .iter()
+            .copied()
+            .filter(|&id| id != gone && self.vectors.get(id).is_some())
+            .collect();
+        let (Some(own), Some(medoid_id)) = (own, *self.medoid.read()) else {
+            return Ok(());
+        };
+
+        // 1. 入口点: 交给离 `gone` 最近的出边邻居, 并让它指向其余所有出边邻居 ——
+        //    原来经 `gone` 可达的节点第一步都经它的某条出边, 现在第一步经新入口
+        let new_entry = {
+            let mut medoid = self.medoid.write();
+            if !medoid.is_some_and(|m| m == gone) {
+                None
+            } else if live.is_empty() {
+                // 它本来就没有能走的出边 —— 图早就不是连通的, 维持原样
+                *medoid = self.vectors.ids().first().copied();
+                None
+            } else {
+                let mut best: Option<(f32, RowId)> = None;
+                for &y in &live {
+                    let d = self
+                        .vectors
+                        .get(y)
+                        .map(|v| self.metric.distance(own, &v))
+                        .unwrap_or(f32::MAX);
+                    if best.is_none_or(|(bd, _)| d < bd) {
+                        best = Some((d, y));
+                    }
+                }
+                let next = best.map(|(_, y)| y).unwrap_or(live[0]);
+                *medoid = Some(next);
+                Some(next)
+            }
+        };
+        if let Some(entry) = new_entry {
+            let mut edges: Vec<RowId> = (*self.graph.neighbors(entry)).clone();
+            let before = edges.len();
+            for &y in &live {
+                if y != entry && !edges.contains(&y) {
+                    edges.push(y);
+                }
+            }
+            if edges.len() != before {
+                // 入口表超宽无妨: 入口是搜索的起点, 不是被搜到的结果
+                self.graph.set_neighbors_overflow_ok(entry, edges)?;
+            }
+        }
+
+        // 2. 其余的出边邻居逐个要凭据（见 `uncertified`）, 没凭据的挂回走过的节点
+        let pending: Vec<RowId> = live
+            .iter()
+            .copied()
+            .filter(|&y| Some(y) != new_entry)
+            .collect();
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let visited =
+            Self::visited_ids(&self.greedy_search(own, medoid_id, self.config.search_list_size)?);
+        for y in self.uncertified(&pending, &visited) {
+            self.link_to_nearest_visited(y, &visited)?;
+        }
+        Ok(())
+    }
+
+    /// 一次搜索走过的、还有向量的节点。`greedy_search` 的结果按离查询点的距离排好序;
+    /// 悬挂引用（已删除的 id）的距离是 f32::MAX, 不算走过。
+    fn visited_ids(candidates: &[Candidate]) -> Vec<RowId> {
+        candidates
+            .iter()
+            .filter(|c| c.distance < f32::MAX)
+            .map(|c| c.id)
+            .collect()
+    }
+
+    /// 🔴 B21 / B23: `targets` 里拿不到"从入口走得到"凭据的那些。
+    ///
+    /// 凭据有两种, 都不需要全图遍历: 自己就是一次搜索走过的节点（走过的节点都是从
+    /// 入口沿边到达的）; 或者有一个走过的节点指向它。`visited` 是那次搜索走过的节点。
+    ///
+    /// 为什么不用入边数判断: "另有入边"不等于可达 —— 另一条入边可能来自一个正是经由
+    /// 被去掉的那条边才可达的节点。实测（2 万 × 16 维随机向量）: 单行插入按"入边数 > 1
+    /// 就可以挤掉"腾位置, 每 9 次插入掉队 2 个节点。
+    fn uncertified(&self, targets: &[RowId], visited: &[RowId]) -> Vec<RowId> {
+        let mut pending: Vec<RowId> = targets.to_vec();
+        pending.sort_unstable();
+        pending.dedup();
+        pending.retain(|&id| self.vectors.get(id).is_some());
+        // (a) 自己就被搜到
+        pending.retain(|id| !visited.contains(id));
+        // (b) 有一个走过的节点指向它（边表是按 id 排好序的）
+        for &w in visited {
+            let edges = self.graph.neighbors(w);
+            pending.retain(|id| edges.binary_search(id).is_err());
+            if pending.is_empty() {
+                break;
+            }
+        }
+        pending
+    }
+
+    /// 🔴 B23: 反向边挤掉的条目放回原来的边表, 除非它另有凭据。
+    ///
+    /// 邻居的边表满了要腾位置, 挑受害者的规则（入边数 > 1、或几何剪枝）都不保证它
+    /// 掉不了队。拿这次操作自己的搜索结果当凭据（见 [`Self::uncertified`]）: 没凭据的
+    /// 放回去, 超宽一条, 留给下一次 flush 的 slack 清理按距离修剪 —— 修剪掉队的由
+    /// flush 里的全图修复挂回来。`evicted` 是 (边表的主人, 被挤掉的条目)。
+    fn restore_evicted(&self, evicted: &[(RowId, RowId)], visited: &[RowId]) -> Result<()> {
+        if evicted.is_empty() {
+            return Ok(());
+        }
+        let victims: Vec<RowId> = evicted.iter().map(|&(_, victim)| victim).collect();
+        let stuck = self.uncertified(&victims, visited);
+        for &(owner, victim) in evicted {
+            if !stuck.contains(&victim) {
+                continue;
+            }
+            self.graph.with_node_lock(owner, || {
+                let mut edges: Vec<RowId> = (*self.graph.neighbors(owner)).clone();
+                if edges.contains(&victim) {
+                    return Ok(());
+                }
+                // 先清掉已删除的悬挂引用腾位置
+                if edges.len() >= self.config.max_degree {
+                    edges.retain(|&id| self.vectors.get(id).is_some());
+                }
+                edges.push(victim);
+                self.graph.set_neighbors_overflow_ok(owner, edges)
+            })?;
+        }
+        Ok(())
+    }
+
+    /// `node → ` 挂到 `visited`（一次搜索走过的节点, 按离查询点的距离排好序）里离
+    /// `node` 最近的一个上。走过的节点都从入口可达, 这条边一到手 `node` 就可达。
+    ///
+    /// 不驱逐任何条目: 边表满了先清掉已删除的悬挂引用, 还满就超宽一条, 留给下一次
+    /// flush 的 slack 清理按距离修剪 —— 修剪要是又把它剪掉队, flush 里的全图修复
+    /// （带安全驱逐）会再挂回来。
+    fn link_to_nearest_visited(&self, node: RowId, visited: &[RowId]) -> Result<()> {
+        let Some(node_vec) = self.vectors.get(node) else {
+            return Ok(());
+        };
+        // 只在离查询点最近的那一段里挑: 再远的锚点对"查这条向量时走得到"没有帮助
+        let mut best: Option<(f32, RowId)> = None;
+        for &w in visited.iter().take(32) {
+            if w == node {
+                continue;
+            }
+            let d = match self.vectors.get(w) {
+                Some(v) => self.metric.distance(&node_vec, &v),
+                None => continue,
+            };
+            if best.is_none_or(|(bd, _)| d < bd) {
+                best = Some((d, w));
+            }
+        }
+        let Some((_, anchor)) = best else {
+            return Ok(());
+        };
+        let mut edges: Vec<RowId> = (*self.graph.neighbors(anchor)).clone();
+        if !edges.contains(&node) {
+            if edges.len() >= self.config.max_degree {
+                edges.retain(|&id| self.vectors.get(id).is_some());
+            }
+            edges.push(node);
+            self.graph.set_neighbors_overflow_ok(anchor, edges)?;
+        }
+        Ok(())
     }
 
     /// Return the distance metric used by this index
@@ -969,26 +1307,55 @@ impl DiskANNIndex {
         Ok(results)
     }
 
-    /// Flush all data to disk (fast incremental)
+    /// 把索引写盘: 先 [`Self::settle`]（清 slack 边 + 补连通性, 只改内存）, 再依次写
+    /// 向量文件、图文件和入口点。
     ///
-    /// 🔧 OPTIMIZATION: Skip rebuild during flush (rebuild only when needed)
-    /// - batch_insert() already builds optimal graph
-    /// - Incremental inserts trigger rebuild at 500 inserts threshold
-    /// - Manual rebuild available via rebuild_full_graph()
+    /// 不在这里重建图: `build` / `batch_insert` / `rebuild_graph` 产出的图已经是完整的,
+    /// 单行的 INSERT / UPDATE / DELETE 各自维护局部边表; 这里只把超宽的边表剪回
+    /// `max_degree`、把走不到的节点挂回来, 然后落盘。
     pub fn flush(&self) -> Result<()> {
-        // 🚀 Skip automatic rebuild during flush
-        // 原因：
-        // 1. batch_insert() 已经构建了完整的高质量图
-        // 2. 在 flush() 中重建会导致严重的性能回退
-        // 3. 增量插入的重建阈值已提高到 500（避免频繁重建）
-
-        // 🚀 Fast path: only cleanup slack edges (if any)
-        // 注意：batch_insert 已经清理了 slack，这里通常是 no-op
-        self.cleanup_slack_edges()?;
+        self.settle()?;
 
         self.vectors.flush()?;
         self.graph.flush()?;
+        self.persist_medoid()
+    }
+
+    /// 🔴 B19: 写盘 / 收尾之前的两步, 只改内存: 先把超宽的边表剪回 `max_degree`
+    /// （构建期间允许超宽, 避免频繁剪枝）, 再补连通性。
+    ///
+    /// 顺序不能反: 清理按距离剪、不看入边数 —— 剪掉的可能是某个节点唯一的一条入边。
+    /// 之后的修复从入口 flood-fill 一遍, 把走不到的节点逐个挂回可达的锚点
+    /// （[`Self::repair_connectivity`]）。并行批量建图留下的孤点也在这里收口:
+    /// `build` / `batch_insert` / `rebuild_graph` 都以它收尾, 所以每批之后图都是连通的,
+    /// 不留"攒够多少个节点再修"的窗口; 落盘的图也是连通的 —— 干净重开按原样加载。
+    /// 一次 flood-fill 实测 0.35 µs/节点（10 万节点 35 ms）, 比每个批次本来就要付的
+    /// 落盘小一个量级。
+    fn settle(&self) -> Result<()> {
+        self.cleanup_slack_edges()?;
+        self.repair_connectivity()?;
         Ok(())
+    }
+
+    /// 入口点（medoid）所在的文件: 8 字节, 小端 row id。
+    const MEDOID_FILE: &'static str = "medoid.bin";
+
+    /// 🔴 B22: 把入口点写进索引目录。
+    ///
+    /// 上面的修复保证的是"从**这个**入口出发每个节点都走得到", 而重开时入口是按
+    /// "第一行"重新取的 —— 建库时选的是离质心最近的节点, 重开后换成 id 最小的那个。
+    /// 边是有向的, 换了起点, 落盘时保证的连通性就不作数了。入口点本来就是索引的
+    /// 一部分, 随图一起落盘。
+    fn persist_medoid(&self) -> Result<()> {
+        let path = self.data_dir.join(Self::MEDOID_FILE);
+        match *self.medoid.read() {
+            Some(id) => std::fs::write(&path, id.to_le_bytes()).map_err(StorageError::Io),
+            None => match std::fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(StorageError::Io(e)),
+            },
+        }
     }
 
     /// 🚀 **清理slack边：将所有超过max_degree的节点prune到max_degree**
@@ -1277,7 +1644,12 @@ impl DiskANNIndex {
     /// 1. 只更新新节点的前向边
     /// 2. 只更新邻居节点的反向边（受影响的边）
     /// 3. 使用Slack-based pruning（1.3x slack）减少剪枝
-    fn incremental_insert_into_graph(&self, new_id: RowId, medoid_id: RowId) -> Result<()> {
+    fn incremental_insert_into_graph(
+        &self,
+        new_id: RowId,
+        medoid_id: RowId,
+        certificate: Certificate,
+    ) -> Result<()> {
         let query_vec = match self.vectors.get(new_id) {
             Some(v) => v,
             None => return Ok(()),
@@ -1331,12 +1703,15 @@ impl DiskANNIndex {
         // after row-at-a-time inserts (nodes above ~33 vanished from
         // greedy_search's reachable set).
         let mut backlinked = false;
+        // 🔴 B23: 反向边从邻居的边表里挤掉的条目 (邻居, 条目); 并行建图不记（`Skip`）
+        let mut evicted: Vec<(RowId, RowId)> = Vec::new();
+        let record = certificate == Certificate::FreshSearch;
         for &neighbor_id in neighbors.iter() {
             // 持邻居 stripe 完成整个读-改-写：并行构建中两个线程同时
             // backlink 到同一邻居时，无锁的 clone→set 会丢掉先落的那条边。
-            let linked = self
-                .graph
-                .with_node_lock(neighbor_id, || self.link_neighbor(neighbor_id, new_id))?;
+            let linked = self.graph.with_node_lock(neighbor_id, || {
+                self.link_neighbor(neighbor_id, new_id, record.then_some(&mut evicted))
+            })?;
             backlinked |= linked;
         }
 
@@ -1349,7 +1724,6 @@ impl DiskANNIndex {
             self.graph.with_node_lock(target, || {
                 let edges_arc = self.graph.neighbors(target);
                 let mut edges = (*edges_arc).clone();
-                let mut overflow_ok = false;
                 if edges.is_empty() {
                     edges = vec![new_id];
                 } else if !edges.contains(&new_id) {
@@ -1371,24 +1745,38 @@ impl DiskANNIndex {
                             }
                         }
                         if safe_idx != usize::MAX {
+                            if record {
+                                evicted.push((target, edges[safe_idx]));
+                            }
                             edges[safe_idx] = new_id;
                         } else {
                             edges.push(new_id);
-                            overflow_ok = true;
                         }
                         edges.sort_unstable();
                         edges.dedup();
                     } else {
-                        edges.pop();
+                        if let Some(popped) = edges.pop() {
+                            if record {
+                                evicted.push((target, popped));
+                            }
+                        }
                         edges.push(new_id);
                     }
                 }
-                if overflow_ok {
-                    self.graph.set_neighbors_overflow_ok(target, edges)
-                } else {
-                    self.graph.set_neighbors(target, edges)
-                }
+                // 两支都不截断: 这张表可能本来就超宽（放回过的条目）, 截断会悄悄挤掉
+                // 别的条目
+                self.graph.set_neighbors_overflow_ok(target, edges)
             })?;
+        }
+
+        // 🔴 B23: 被挤掉的条目要有凭据（见 `restore_evicted`）, 没有的放回去。凭据要按
+        // **改完之后**的图来要: 上面那次搜索走过的路, 可能正好被这次挤掉。
+        if !evicted.is_empty() {
+            // 只有 `FreshSearch` 记条目
+            debug_assert!(record);
+            let visited =
+                Self::visited_ids(&self.greedy_search(&query_vec, medoid_id, ef_construction)?);
+            self.restore_evicted(&evicted, &visited)?;
         }
 
         Ok(())
@@ -1396,11 +1784,19 @@ impl DiskANNIndex {
 
     /// 反向边维护：把 new_id 塞进 neighbor 的边表（必要时剪枝/驱逐）。
     /// 调用方必须持有 neighbor 的 node stripe —— 读-改-写整体原子。
-    /// 返回 new_id 是否存活于 neighbor 的最终边表。
-    fn link_neighbor(&self, neighbor_id: RowId, new_id: RowId) -> Result<bool> {
+    /// 返回 new_id 是否存活于 neighbor 的最终边表; 从这张边表里挤掉的其他条目
+    /// 记进 `evicted`（(neighbor, 条目)）, 由调用方要凭据（见 `restore_evicted`）;
+    /// `None` 表示调用方不记（并行建图）。
+    fn link_neighbor(
+        &self,
+        neighbor_id: RowId,
+        new_id: RowId,
+        evicted: Option<&mut Vec<(RowId, RowId)>>,
+    ) -> Result<bool> {
         // ✅ P1: Arc auto-derefs
         let neighbor_edges_arc = self.graph.neighbors(neighbor_id);
         let mut neighbor_edges = (*neighbor_edges_arc).clone(); // ✅ P1: Clone for modification
+        let before: Vec<RowId> = neighbor_edges.clone();
 
         if neighbor_edges.contains(&new_id) {
             return Ok(true);
@@ -1477,12 +1873,29 @@ impl DiskANNIndex {
         }
 
         let linked = neighbor_edges.contains(&new_id);
+        if let Some(evicted) = evicted {
+            for &id in &before {
+                if id != new_id && !neighbor_edges.contains(&id) {
+                    evicted.push((neighbor_id, id));
+                }
+            }
+        }
         self.graph.set_neighbors(neighbor_id, neighbor_edges)?;
         Ok(linked)
     }
 
     /// 🚀 **增量更新：只更新受影响的节点**
-    fn incremental_update_node(&self, node_id: RowId, medoid_id: RowId) -> Result<()> {
+    ///
+    /// 🔴 B23: 换掉整张出边表 = 一次删掉所有旧出边, 旧出边的目标可能就此掉队（与
+    /// 删节点是同一件事）; 给新邻居加反向边时挤掉的条目也一样。两处都要凭据: 旧出边
+    /// 的目标按向量**原来的位置**搜一遍（`own`）, 新邻居那边按新的位置再搜一遍 ——
+    /// 两处都发生在改完图之后: 改图之前走过的路可能正好被挤掉。
+    fn incremental_update_node(
+        &self,
+        node_id: RowId,
+        medoid_id: RowId,
+        own: Option<&[f32]>,
+    ) -> Result<()> {
         let query_vec = match self.vectors.get(node_id) {
             Some(v) => v,
             None => return Ok(()),
@@ -1522,6 +1935,12 @@ impl DiskANNIndex {
             new_neighbors.clone()
         };
         self.graph.set_neighbors(node_id, forward)?;
+        // 🔴 B23: 旧出边里不在新表里的, 失去了 `node_id → 它` 这条边
+        let dropped: Vec<RowId> = old_neighbors
+            .iter()
+            .copied()
+            .filter(|id| !new_neighbors_set.contains(id))
+            .collect();
 
         // 5. 🚀 增量更新反向边（只更新diff部分）
         // 5a. 移除不再需要的反向边
@@ -1535,7 +1954,8 @@ impl DiskANNIndex {
                 // 遍历到（实测更新风暴后 1/3 节点被搁浅，recall 掉到 ~0）。
                 // 宁可保留一条指向旧位置的边（keepAtLeastOneLink）。
                 if !(edges.is_empty() && before > 0) {
-                    self.graph.set_neighbors(old_neighbor, edges)?;
+                    // 不截断（超宽的表留给 flush 收拾）, 理由同删除路径
+                    self.graph.set_neighbors_overflow_ok(old_neighbor, edges)?;
                 }
             }
         }
@@ -1543,6 +1963,7 @@ impl DiskANNIndex {
         // 5b. 添加新的反向边
         let slack_factor = 1.3;
         let soft_limit = (self.config.max_degree as f32 * slack_factor) as usize;
+        let mut evicted: Vec<(RowId, RowId)> = Vec::new();
 
         for &new_neighbor in &new_neighbors {
             if old_neighbors.contains(&new_neighbor) {
@@ -1551,6 +1972,7 @@ impl DiskANNIndex {
 
             let neighbor_edges_arc = self.graph.neighbors(new_neighbor);
             let mut neighbor_edges = (*neighbor_edges_arc).clone(); // ✅ P1: Clone for modification
+            let before: Vec<RowId> = neighbor_edges.clone();
 
             if neighbor_edges.contains(&node_id) {
                 continue;
@@ -1592,7 +2014,51 @@ impl DiskANNIndex {
             if neighbor_edges.is_empty() {
                 neighbor_edges = vec![node_id];
             }
-            self.graph.set_neighbors(new_neighbor, neighbor_edges)?;
+            for &id in &before {
+                if id != node_id && !neighbor_edges.contains(&id) {
+                    evicted.push((new_neighbor, id));
+                }
+            }
+            // 不截断: 这张表在 (max_degree, soft_limit] 这一段时 `set_neighbors` 会悄悄
+            // 挤掉条目, 上面就记不全了
+            self.graph
+                .set_neighbors_overflow_ok(new_neighbor, neighbor_edges)?;
+        }
+
+        // 🔴 B23: 两处凭据, 都按改完之后的图来要（见 `restore_evicted`）
+        if !evicted.is_empty() {
+            let visited =
+                Self::visited_ids(&self.greedy_search(&query_vec, medoid_id, ef_construction)?);
+            self.restore_evicted(&evicted, &visited)?;
+        }
+        if let Some(own) = own {
+            if !dropped.is_empty() {
+                let visited_old = Self::visited_ids(&self.greedy_search(
+                    own,
+                    medoid_id,
+                    self.config.search_list_size,
+                )?);
+                for y in self.uncertified(&dropped, &visited_old) {
+                    self.link_to_nearest_visited(y, &visited_old)?;
+                }
+            }
+        }
+
+        // 🔴 B23: 被更新的节点自己要留至少一条入边。旧邻居指向它的边上面都去掉了,
+        // 新邻居的边表满了又可能把它剪掉 —— 一条不剩就从新邻居里挑一个挂回去。
+        if self.graph.in_degree(node_id) == 0 {
+            let anchor = new_neighbors
+                .iter()
+                .copied()
+                .find(|&n| n != node_id && self.vectors.get(n).is_some())
+                .unwrap_or(medoid_id);
+            if anchor != node_id {
+                let mut edges: Vec<RowId> = (*self.graph.neighbors(anchor)).clone();
+                if !edges.contains(&node_id) {
+                    edges.push(node_id);
+                    self.graph.set_neighbors_overflow_ok(anchor, edges)?;
+                }
+            }
         }
 
         Ok(())
@@ -1846,6 +2312,162 @@ impl DiskANNIndex {
     }
 }
 
+/// 🔴 B19: flood-fill 的访问集。id < len 的用 bitset（`greedy_search` 的同一套
+/// 办法）, 其余（稀疏 / 很大的 row id）落到溢出的 HashSet; `members` 按首次访问
+/// （= 发现序）记下全部成员。
+struct ReachSet {
+    words: Vec<u64>,
+    overflow: HashSet<RowId>,
+    members: Vec<RowId>,
+    len: usize,
+}
+
+impl ReachSet {
+    fn new(len: usize) -> Self {
+        Self {
+            words: vec![0u64; len.div_ceil(64)],
+            overflow: HashSet::new(),
+            members: Vec::new(),
+            len,
+        }
+    }
+
+    /// 标记已访问; 之前没见过返回 true
+    fn mark(&mut self, id: RowId) -> bool {
+        let idx = id as usize;
+        let fresh = if idx < self.len {
+            let word = &mut self.words[idx / 64];
+            let bit = 1u64 << (idx % 64);
+            let fresh = *word & bit == 0;
+            *word |= bit;
+            fresh
+        } else {
+            self.overflow.insert(id)
+        };
+        if fresh {
+            self.members.push(id);
+        }
+        fresh
+    }
+
+    fn has(&self, id: RowId) -> bool {
+        let idx = id as usize;
+        if idx < self.len {
+            self.words[idx / 64] & (1u64 << (idx % 64)) != 0
+        } else {
+            self.overflow.contains(&id)
+        }
+    }
+
+    fn members(&self) -> &[RowId] {
+        &self.members
+    }
+}
+
+/// 🔴 B19: 连通性修复一轮里的记账。
+///
+/// `rank[X]` 是 X 在这一轮 BFS 里的发现序; `earlier_in[X]` 是"发现得比 X 早的可达
+/// 节点"指向 X 的边数。发现得早的节点不依赖 X（它到 medoid 的最短路比 X 短, 不可能
+/// 经过 X）, 所以只要 `earlier_in[X] ≥ 1`, X 就不靠任何一条边独木桥。
+///
+/// ⚠️ 不能数"所有可达节点的入边": 实测 292 有两条"可达"入边（241、293）, 去掉
+/// 241 → 292 之后 293 → 292 还在 —— 但 293 自己是经由 292 才可达的。去掉这一条,
+/// 292 连同挂在它下面的 25 个节点一起掉队; 下一轮再为别的节点腾位置又挤掉别的,
+/// 两个共用锚点的节点互相挤, 修复永不收敛（`close()` 卡死）。
+struct PassBook {
+    len: usize,
+    rank: Vec<u32>,
+    rank_overflow: std::collections::HashMap<RowId, u32>,
+    earlier_in: Vec<u32>,
+    earlier_overflow: std::collections::HashMap<RowId, u32>,
+}
+
+impl PassBook {
+    /// 按本轮的可达集（`reached.members()` 即发现序）和当前边表建账。
+    fn new(reached: &ReachSet, len: usize, neighbors: impl Fn(RowId) -> Arc<Vec<RowId>>) -> Self {
+        let mut book = Self {
+            len,
+            rank: vec![u32::MAX; len],
+            rank_overflow: std::collections::HashMap::new(),
+            earlier_in: vec![0; len],
+            earlier_overflow: std::collections::HashMap::new(),
+        };
+        for (i, &id) in reached.members().iter().enumerate() {
+            book.set_rank(id, i as u32);
+        }
+        for (i, &src) in reached.members().iter().enumerate() {
+            for &dst in neighbors(src).iter() {
+                if book.rank(dst).is_some_and(|r| (r as usize) < i) {
+                    book.bump_earlier(dst, 1);
+                }
+            }
+        }
+        book
+    }
+
+    fn rank(&self, id: RowId) -> Option<u32> {
+        let idx = id as usize;
+        if idx < self.len {
+            (self.rank[idx] != u32::MAX).then_some(self.rank[idx])
+        } else {
+            self.rank_overflow.get(&id).copied()
+        }
+    }
+
+    /// `a` 是否发现得比 `b` 早（两个都已可达）
+    fn rank_lt(&self, a: RowId, b: RowId) -> bool {
+        match (self.rank(a), self.rank(b)) {
+            (Some(ra), Some(rb)) => ra < rb,
+            _ => false,
+        }
+    }
+
+    fn earlier_in(&self, id: RowId) -> u32 {
+        let idx = id as usize;
+        if idx < self.len {
+            self.earlier_in[idx]
+        } else {
+            self.earlier_overflow.get(&id).copied().unwrap_or(0)
+        }
+    }
+
+    fn bump_earlier(&mut self, id: RowId, delta: u32) {
+        let idx = id as usize;
+        if idx < self.len {
+            self.earlier_in[idx] = self.earlier_in[idx].saturating_add(delta);
+        } else {
+            *self.earlier_overflow.entry(id).or_insert(0) += delta;
+        }
+    }
+
+    fn dec_earlier(&mut self, id: RowId) {
+        let idx = id as usize;
+        if idx < self.len {
+            self.earlier_in[idx] = self.earlier_in[idx].saturating_sub(1);
+        } else if let Some(c) = self.earlier_overflow.get_mut(&id) {
+            *c = c.saturating_sub(1);
+        }
+    }
+
+    fn set_rank(&mut self, id: RowId, rank: u32) {
+        let idx = id as usize;
+        if idx < self.len {
+            self.rank[idx] = rank;
+        } else {
+            self.rank_overflow.insert(id, rank);
+        }
+    }
+
+    /// `anchor → node` 已写入、`node` 已记进可达集（发现序排在最后）之后调用。
+    fn on_linked(&mut self, anchor: RowId, node: RowId, rank: usize) {
+        self.set_rank(node, rank as u32);
+        // 锚点发现得比 node 早, 这条新的入边算数
+        if self.rank_lt(anchor, node) {
+            self.bump_earlier(node, 1);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1920,6 +2542,194 @@ mod tests {
             "{misses}/{} self-queries missed — >1% stranded",
             n
         );
+    }
+
+    /// 🔴 B19: 并行批量建图之后每个节点都必须能从 medoid 走到。`max_degree = 8`
+    /// 时边表一入库就满、每次插入都要驱逐, 竞争窗口几乎必中 —— 修复前 300 次
+    /// 构建有 296–300 次留下不可达节点（≥ 2 个 rayon 线程时）, 单线程 0 次。
+    #[test]
+    fn batch_insert_keeps_every_node_reachable() {
+        // 从 medoid 沿出边 flood fill
+        let reachable_from = |index: &DiskANNIndex| -> HashSet<RowId> {
+            let mut seen = HashSet::new();
+            let mut stack = vec![(*index.medoid.read()).expect("medoid set")];
+            seen.insert(stack[0]);
+            while let Some(node) = stack.pop() {
+                for nb in index.graph.neighbors(node).iter() {
+                    if seen.insert(*nb) {
+                        stack.push(*nb);
+                    }
+                }
+            }
+            seen
+        };
+        // 一条线上的点: 剪枝只留前驱, 入边结构最脆
+        let line = |ids: std::ops::RangeInclusive<RowId>| {
+            ids.map(|i| (i, vec![i as f32, i as f32 * 2.0, i as f32 * 3.0, 1.0]))
+                .collect::<Vec<_>>()
+        };
+        for round in 0..4 {
+            let temp_dir = TempDir::new().unwrap();
+            let dim = 4usize;
+            let mut config = VamanaConfig::embedded(dim);
+            config.max_degree = 8;
+            let index = DiskANNIndex::create(temp_dir.path(), dim, config).unwrap();
+
+            // 全量构建, 再来一批增量的
+            for batch in [line(1..=120), line(121..=160)] {
+                index.batch_insert(&batch).unwrap();
+                let reached = reachable_from(&index);
+                for (id, _) in &batch {
+                    assert!(
+                        reached.contains(id),
+                        "round {round}: node {id} unreachable from the medoid"
+                    );
+                }
+            }
+        }
+    }
+
+    /// 从入口沿出边走得到的节点（含边表里残留的、已删除的 id）
+    fn reachable_set(index: &DiskANNIndex) -> HashSet<RowId> {
+        let mut seen = HashSet::new();
+        let mut stack = vec![(*index.medoid.read()).expect("medoid set")];
+        seen.insert(stack[0]);
+        while let Some(node) = stack.pop() {
+            for nb in index.graph.neighbors(node).iter() {
+                if seen.insert(*nb) {
+                    stack.push(*nb);
+                }
+            }
+        }
+        seen
+    }
+
+    /// 还在索引里的每个节点都从入口走得到
+    fn assert_all_reachable(index: &DiskANNIndex, what: &str) {
+        let reached = reachable_set(index);
+        let live = index.vectors.ids();
+        let stranded: Vec<RowId> = live
+            .iter()
+            .copied()
+            .filter(|id| !reached.contains(id))
+            .collect();
+        assert!(
+            stranded.is_empty(),
+            "{what}: {} of {} nodes unreachable from the medoid, e.g. {:?}",
+            stranded.len(),
+            live.len(),
+            &stranded[..stranded.len().min(8)]
+        );
+    }
+
+    fn noise4(rng: &mut Lcg) -> Vec<f32> {
+        (0..4).map(|_| rng.next_f32()).collect()
+    }
+
+    /// 🔴 B21: 删掉一个节点，它的出边邻居不能跟着掉队; 删掉入口点，剩下的节点仍从
+    /// 新入口走得到。
+    ///
+    /// 修复前: 出边邻居失去最后一条入边没人补; 入口点被删时新入口取"剩余里 id 最小的
+    /// 那个"—— 它往往是个出边全指向已删节点的末梢, 剩下的节点几乎都走不到。
+    #[test]
+    fn delete_keeps_every_remaining_node_reachable() {
+        let temp_dir = TempDir::new().unwrap();
+        let dim = 4usize;
+        let index =
+            DiskANNIndex::create(temp_dir.path(), dim, VamanaConfig::embedded(dim)).unwrap();
+        let mut rng = Lcg(2026);
+        let ids: Vec<RowId> = (1..=300).collect();
+        let vectors: Vec<(RowId, Vec<f32>)> =
+            ids.iter().map(|&id| (id, noise4(&mut rng))).collect();
+        index.build(vectors).unwrap();
+        assert_all_reachable(&index, "after build");
+
+        // 先删入口点自己
+        let entry = (*index.medoid.read()).expect("medoid set");
+        assert!(index.delete(entry).unwrap());
+        let mut live: Vec<RowId> = ids.iter().copied().filter(|&id| id != entry).collect();
+        assert_all_reachable(&index, "after deleting the entry point");
+
+        // 再逐个删掉其余的, 每删一个查一次
+        while live.len() > 3 {
+            let victim = live[live.len() / 3];
+            assert!(index.delete(victim).unwrap());
+            live.retain(|&id| id != victim);
+            assert_all_reachable(&index, "after deleting one more node");
+        }
+    }
+
+    /// 🔴 B22: 入口点是索引的一部分 —— 落盘、重开之后还是同一个节点。
+    ///
+    /// 修复前重开时入口取"第一行"; 落盘时保证的"从这个入口出发每个节点都走得到"就
+    /// 不作数了（边是有向的）。记录读不出、或者那一行已经不在了, 退回第一行。
+    #[test]
+    fn entry_point_survives_flush_and_reload() {
+        let temp_dir = TempDir::new().unwrap();
+        let dim = 4usize;
+        let config = VamanaConfig::embedded(dim);
+        let mut rng = Lcg(9);
+        let vectors: Vec<(RowId, Vec<f32>)> =
+            (1..=200u64).map(|id| (id, noise4(&mut rng))).collect();
+        {
+            let index = DiskANNIndex::create(temp_dir.path(), dim, config.clone()).unwrap();
+            index.build(vectors).unwrap();
+            // 入口换成一个不是第一行的节点; flush 从它出发修连通, 再把它记下来
+            *index.medoid.write() = Some(42);
+            index.flush().unwrap();
+        }
+        let index = DiskANNIndex::load(temp_dir.path(), config.clone()).unwrap();
+        assert_eq!(*index.medoid.read(), Some(42), "重开之后入口点变了");
+        assert_all_reachable(&index, "after reload");
+
+        std::fs::write(
+            temp_dir.path().join(DiskANNIndex::MEDOID_FILE),
+            999_999u64.to_le_bytes(),
+        )
+        .unwrap();
+        let index = DiskANNIndex::load(temp_dir.path(), config).unwrap();
+        assert_eq!(
+            *index.medoid.read(),
+            Some(index.vectors.ids()[0]),
+            "指向不存在的行的记录应当退回第一行"
+        );
+    }
+
+    /// 🔴 B23: 单行的 INSERT / UPDATE / DELETE 之后, 每个节点仍然从入口走得到。
+    ///
+    /// 单行插入给新节点挂反向边时, 邻居的边表满了要挤掉条目; 更新则一次换掉整张出边
+    /// 表。按"入边数 > 1 就可以挤掉"挑的受害者并不安全: 它另一条入边可能来自一个正是
+    /// 经由这条边才可达的节点。修复前 2 万 × 16 维随机向量上每 9 次单行插入掉队 2 个
+    /// 节点, 之后 200 次 UPDATE 再掉 63 个。
+    #[test]
+    fn single_row_ops_keep_every_node_reachable() {
+        let temp_dir = TempDir::new().unwrap();
+        let dim = 16usize;
+        let index =
+            DiskANNIndex::create(temp_dir.path(), dim, VamanaConfig::embedded(dim)).unwrap();
+        let mut rng = Lcg(77);
+        let vectors: Vec<(RowId, Vec<f32>)> = (1..=2500u64)
+            .map(|id| (id, (0..dim).map(|_| rng.next_f32()).collect()))
+            .collect();
+        index.build(vectors).unwrap();
+        assert_all_reachable(&index, "after build");
+
+        let mut next_id = 100_000u64;
+        for _ in 0..200 {
+            let v: Vec<f32> = (0..dim).map(|_| rng.next_f32()).collect();
+            index.insert(next_id, v).unwrap();
+            next_id += 1;
+            assert_all_reachable(&index, "after a single-row INSERT");
+        }
+        for k in 0..150u64 {
+            let v: Vec<f32> = (0..dim).map(|_| rng.next_f32()).collect();
+            assert!(index.update(7 * k + 1, v).unwrap());
+            assert_all_reachable(&index, "after an UPDATE");
+        }
+        for id in 1..=100u64 {
+            assert!(index.delete(id).unwrap());
+            assert_all_reachable(&index, "after a DELETE");
+        }
     }
 
     #[test]

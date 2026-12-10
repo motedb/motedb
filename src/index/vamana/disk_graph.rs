@@ -380,26 +380,33 @@ impl DiskGraph {
         idx_path: &Path,
         tombstones: Option<&HashSet<RowId>>,
     ) -> Result<u64> {
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .read(true)
             .write(true)
             .open(data_path)
             .map_err(StorageError::Io)?;
         let file_len = file.metadata().map_err(StorageError::Io)?.len();
-        file.seek(SeekFrom::Start(HEADER_SIZE))
+        // 🔴 顺序扫整个文件, 要带缓冲。过去直接在 File 上每条记录 read 8 字节、
+        // read 4 字节、seek 一次 —— 3 个系统调用。graph.bin 是只追加的日志, 建图时
+        // 被改写过的节点旧记录都还在: 10 万个节点的索引落一次盘 3.8 秒, 而每一批
+        // 多行 INSERT 的末尾、每次 checkpoint 都要落一次。
+        let mut reader = std::io::BufReader::with_capacity(1 << 20, file);
+        reader
+            .seek(SeekFrom::Start(HEADER_SIZE))
             .map_err(StorageError::Io)?;
 
         let mut entries: std::collections::HashMap<RowId, u64> = std::collections::HashMap::new();
         let mut buf8 = [0u8; 8];
         let mut buf4 = [0u8; 4];
+        let mut neighbours: Vec<u8> = Vec::new();
         let mut offset = HEADER_SIZE;
         let mut well_formed_len = HEADER_SIZE;
 
         loop {
-            if file.read_exact(&mut buf8).is_err() {
+            if reader.read_exact(&mut buf8).is_err() {
                 break;
             }
-            if file.read_exact(&mut buf4).is_err() {
+            if reader.read_exact(&mut buf4).is_err() {
                 break;
             }
             let node_id = u64::from_le_bytes(buf8);
@@ -408,7 +415,8 @@ impl DiskGraph {
             if offset + record_size as u64 > file_len {
                 break; // torn trailing record
             }
-            if file.seek(SeekFrom::Current((ncount * 8) as i64)).is_err() {
+            neighbours.resize(ncount * 8, 0);
+            if reader.read_exact(&mut neighbours).is_err() {
                 break;
             }
 
@@ -422,7 +430,10 @@ impl DiskGraph {
 
         // Drop a torn tail so the file stays a whole number of records
         if well_formed_len < file_len {
-            file.set_len(well_formed_len).map_err(StorageError::Io)?;
+            reader
+                .get_ref()
+                .set_len(well_formed_len)
+                .map_err(StorageError::Io)?;
         }
 
         let mut sorted: Vec<(RowId, u64)> = entries.into_iter().collect();
@@ -481,6 +492,16 @@ impl DiskGraph {
     /// must treat it as NOT evictable.
     pub fn evictable(&self, id: RowId) -> bool {
         self.inbound.read().get(&id).is_some_and(|c| *c > 1)
+    }
+
+    /// `id` 的入边数（[`Self::evictable`] 的那个计数）; 没有记录就是 0。
+    pub fn in_degree(&self, id: RowId) -> u32 {
+        self.inbound.read().get(&id).copied().unwrap_or(0)
+    }
+
+    /// 图里有没有这个节点（已删除的、从没写过的都没有）。
+    pub fn contains(&self, id: RowId) -> bool {
+        self.lookup_offset(id).is_some()
     }
 
     pub fn node_count(&self) -> usize {
@@ -1199,6 +1220,58 @@ mod tests {
         for i in 0..10u64 {
             let n = graph.neighbors(i);
             assert_eq!(n.len(), 1, "node {} should have 1 neighbor", i);
+        }
+    }
+
+    /// graph.bin 是只追加的: 改写过的节点旧记录还在, 删掉的节点也留有旧记录。
+    /// flush 顺序扫一遍写 sidecar（last-wins, 去掉墓碑）—— 重开是读它的唯一时机,
+    /// 所以落盘、重开之后逐个节点核对边表是最后一次写入的那份。
+    /// 节点 `i` 指向 `i + o`（模 `n`）的边表, 按入库时的规矩排好序
+    fn sorted_edges(i: u64, offsets: &[u64], n: u64) -> Vec<u64> {
+        let mut nb: Vec<u64> = offsets.iter().map(|&o| (i + o) % n).collect();
+        nb.sort_unstable();
+        nb
+    }
+
+    #[test]
+    fn sidecar_keeps_the_latest_record_of_every_node() {
+        let temp_dir = TempDir::new().unwrap();
+        let n = 3000u64;
+        let mut latest: std::collections::HashMap<u64, Vec<u64>> = Default::default();
+        {
+            let graph = DiskGraph::create(temp_dir.path(), 64, 32).unwrap();
+            // set_neighbors 存的是排好序、去重之后的表, 期望值也照此排
+            for i in 0..n {
+                let nb = sorted_edges(i, &[1, 7], n);
+                graph.set_neighbors(i, nb.clone()).unwrap();
+                latest.insert(i, nb);
+            }
+            for i in (0..n).step_by(3) {
+                let nb = sorted_edges(i, &[5, 11, 13], n);
+                graph.set_neighbors(i, nb.clone()).unwrap();
+                latest.insert(i, nb);
+            }
+            for i in (1..n).step_by(3) {
+                graph.remove_node(i);
+                latest.remove(&i);
+            }
+            graph.flush().unwrap();
+        }
+
+        let graph = DiskGraph::load(temp_dir.path(), 32).unwrap();
+        assert_eq!(graph.node_count(), latest.len());
+        let mut ids = graph.node_ids();
+        ids.sort_unstable();
+        let mut want: Vec<u64> = latest.keys().copied().collect();
+        want.sort_unstable();
+        assert_eq!(ids, want, "重开后的节点集合");
+        // set_neighbors 存的是排好序去重之后的表, 顺序不在契约里
+        let mut got = graph.node_ids();
+        for (id, nb) in &latest {
+            got.clear();
+            got.extend(graph.neighbors(*id).iter().copied());
+            got.sort_unstable();
+            assert_eq!(got, *nb, "节点 {id} 的边表");
         }
     }
 }

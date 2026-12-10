@@ -288,7 +288,7 @@ impl SQ8Vectors {
     ) -> Result<u64> {
         // 🔑 read+write: the torn-tail repair below truncates via set_len,
         // which fails with EINVAL on a read-only handle.
-        let mut data = OpenOptions::new()
+        let data = OpenOptions::new()
             .read(true)
             .write(true)
             .open(data_path)
@@ -303,22 +303,23 @@ impl SQ8Vectors {
             data.set_len(expected_len).map_err(StorageError::Io)?;
         }
 
-        // Read all (row_id, offset) pairs — full scan, last-wins per row_id
+        // Read all (row_id, offset) pairs — full scan, last-wins per row_id.
+        // 🔴 带缓冲顺序读: 过去直接在 File 上每条记录 read 8 字节再 seek 一次
+        // （2 个系统调用）, 每次 flush 都重来一遍。
+        let mut reader = std::io::BufReader::with_capacity(1 << 20, data);
+        reader.seek(SeekFrom::Start(8)).map_err(StorageError::Io)?;
         let mut entries: std::collections::HashMap<RowId, u64> =
             std::collections::HashMap::with_capacity(physical_entries as usize);
+        // 一整条记录: 前 8 字节是 row_id, 其余跳过
+        let mut entry: Vec<u8> = vec![0u8; entry_size];
         let mut offset = 8u64;
-        data.seek(SeekFrom::Start(8)).map_err(StorageError::Io)?;
         for _ in 0..physical_entries {
-            let mut row_id_bytes = [0u8; 8];
-            data.read_exact(&mut row_id_bytes)
-                .map_err(StorageError::Io)?;
-            let row_id = u64::from_le_bytes(row_id_bytes);
+            reader.read_exact(&mut entry).map_err(StorageError::Io)?;
+            let row_id = u64::from_le_bytes(entry[..8].try_into().unwrap());
             if tombstones.is_none_or(|t| !t.contains(&row_id)) {
                 entries.insert(row_id, offset);
             }
             offset += entry_size as u64;
-            data.seek(SeekFrom::Current((entry_size - 8) as i64))
-                .map_err(StorageError::Io)?;
         }
 
         let mut sorted: Vec<(RowId, u64)> = entries.into_iter().collect();
@@ -844,6 +845,7 @@ impl SQ8Vectors {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::TempDir;
 
     #[test]
     fn test_sq8_vectors_basic() {
@@ -897,5 +899,75 @@ mod tests {
         }
 
         std::fs::remove_dir_all(&temp_dir).ok();
+    }
+
+    /// 第 `i` 条测试向量: 8 维, 分量在 [0, 10) 里散开, 条条不同。
+    fn probe_vector(i: u64, salt: u64) -> Vec<f32> {
+        (0u64..8)
+            .map(|d| {
+                ((i.wrapping_mul(7919) ^ d.wrapping_mul(104729) ^ salt) % 10007) as f32 / 1001.0
+            })
+            .collect()
+    }
+
+    /// flush 写的 sidecar 是**重开之后唯一**的 (row_id → 偏移) 来源 —— 会话内走的是
+    /// 内存里那份权威表, 写错了当时看不出来。落盘、重开, 逐条核对: 每条都读回自己
+    /// 的向量, 改写过的以最后一次为准, 删掉的不在了。
+    #[test]
+    fn sidecar_covers_every_entry_after_reload() {
+        let temp_dir = TempDir::new().unwrap();
+        let quantizer = Arc::new(SQ8Quantizer::new(8));
+        let n = 3000u64;
+        let originals: Vec<Vec<f32>> = (0..n).map(|i| probe_vector(i, 0)).collect();
+        let mut updated: std::collections::HashMap<u64, Vec<f32>> = Default::default();
+        let deleted: std::collections::HashSet<u64> = (0..100).map(|k| k * 29 + 1).collect();
+
+        {
+            let storage = SQ8Vectors::create(&temp_dir, quantizer.clone(), 16).unwrap();
+            storage
+                .batch_insert((0..n).map(|i| (i, originals[i as usize].clone())).collect())
+                .unwrap();
+            // 改写 + 删除
+            for k in 0..100u64 {
+                let id = k * 29 + 2;
+                let v = probe_vector(id, 777);
+                assert!(storage.update(id, v.clone()).unwrap());
+                updated.insert(id, v);
+            }
+            for &id in &deleted {
+                assert!(storage.delete(id).unwrap());
+            }
+            storage.flush().unwrap();
+        }
+
+        let loaded = SQ8Vectors::load(&temp_dir, quantizer, 16).unwrap();
+        assert_eq!(loaded.len() as u64, n - deleted.len() as u64);
+        let mut live = loaded.ids();
+        live.sort_unstable();
+        let want: Vec<u64> = (0..n).filter(|i| !deleted.contains(i)).collect();
+        assert_eq!(live, want, "重开后的 id 集合");
+        for i in 0..n {
+            if deleted.contains(&i) {
+                assert!(loaded.get(i).is_none(), "删掉的 {i} 读回来了");
+                continue;
+            }
+            let want = updated.get(&i).unwrap_or(&originals[i as usize]);
+            let got = loaded
+                .get(i)
+                .unwrap_or_else(|| panic!("行 {i} 重开后找不回"));
+            // 每维 8 位: 反量化的误差不超过 (max - min) / 255
+            let tol = (want.iter().cloned().fold(f32::MIN, f32::max)
+                - want.iter().cloned().fold(f32::MAX, f32::min))
+                / 200.0;
+            for d in 0..8 {
+                assert!(
+                    (got[d] - want[d]).abs() <= tol,
+                    "行 {i} 第 {d} 维: 读回 {}, 应为 {} ± {:.4}",
+                    got[d],
+                    want[d],
+                    tol
+                );
+            }
+        }
     }
 }
