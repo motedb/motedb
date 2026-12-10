@@ -328,6 +328,36 @@ The name does not depend on which execution path ran, and `COUNT(g)` and
 you need a stable name — one SELECT item cannot refer to another item's
 alias (`SELECT g AS w, w * 2 AS d` raises `ColumnNotFound`).
 
+### Column Names in a JOIN
+
+A column that exists on both sides of a JOIN must be written with its table
+name or alias. A bare name is an error — `Ambiguous column 'id' matches:
+dept.id, emp.id` — wherever it appears: the SELECT list, `WHERE`, `ON`,
+`GROUP BY`, an expression, a derived table, a set operation. This is the
+rule SQLite, PostgreSQL and MySQL apply too.
+
+```sql
+SELECT emp.name FROM emp JOIN dept ON emp.id = dept.id;      -- ok
+SELECT name FROM emp JOIN dept ON emp.id = dept.id;          -- ambiguous
+SELECT id FROM emp JOIN dept ON emp.id = dept.id;            -- ambiguous, even
+                                                             -- though ON makes the
+                                                             -- two ids equal
+SELECT dept.name FROM emp JOIN dept ON emp.id = dept.id
+ GROUP BY dept.name ORDER BY name;                           -- ok: ORDER BY name
+                                                             -- is the output column
+SELECT dept.name FROM emp JOIN dept ON emp.id = dept.id GROUP BY name;
+                                                             -- ambiguous: GROUP BY
+                                                             -- resolves input columns
+                                                             -- first, like PostgreSQL
+```
+
+`GROUP BY` and `ORDER BY` may use a SELECT alias (`GROUP BY n` for
+`dept.name AS n`); an alias is not a table column, so it is never ambiguous.
+A column that exists on one side only (`loc` above, if only `dept` has it)
+needs no qualifier.
+
+Regression: `tests/test_join_ambiguous_column_semantics.rs`.
+
 ### WHERE Conditions
 
 Supported operators:
@@ -474,6 +504,24 @@ it. Regression: `tests/test_latest_by_null_timestamp.rs`.
 **Previous**: [Quick Start](./01-quick-start.md)
 **Next**: [Batch Operations](./04-batch-operations.md)
 
+
+## LIMIT and OFFSET
+
+`LIMIT n OFFSET m` applies to the final result of the statement: skip `m`
+rows, then keep at most `n`. `LIMIT` is the number of rows after the skip, so
+`LIMIT 2 OFFSET 1` on a four-row result returns rows 2 and 3. This holds for
+every shape — plain scans, `ORDER BY` by distance, `WHERE KNN_SEARCH(…)` /
+`ST_KNN_3D(…)` / `ST_RADIUS_3D(…)` / `MATCH(…)`, aggregates, `GROUP BY`,
+`JOIN`, subqueries and set operations — with and without indexes, inside a
+transaction too.
+
+- A query without `ORDER BY` has no guaranteed order, but its pages come
+  from the same order as the unpaged result of that same query.
+- An aggregate without `GROUP BY` is a single row: `LIMIT n OFFSET 1` (or
+  any offset ≥ 1) returns no rows.
+- `LIMIT 0` returns no rows and keeps the column names.
+
+Regression: `tests/test_limit_offset_semantics.rs`.
 
 ## Parameterized LIMIT / OFFSET
 

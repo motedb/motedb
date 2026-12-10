@@ -45,14 +45,16 @@ aggregates, `GROUP BY` / `HAVING`, window functions, `DISTINCT`, `JOIN`,
 "committed rows + this transaction's writes − its deletes", because the text,
 vector and spatial indexes only contain committed data.
 
-Two shapes still read committed storage only:
+Ordering by distance sees the writes as well. `ORDER BY emb <-> …`,
+`ORDER BY emb <=> …`, `ORDER BY loc <-> …` and `ORDER BY ST_DISTANCE_3D(…)` —
+ascending or descending, with or without `LIMIT` / `OFFSET`, including the
+`… AS d … ORDER BY d` spelling — rank the merged row set: a row inserted in
+the transaction takes part in the ranking at its new position, a deleted row
+is gone, an updated row is ranked by its current value. A `JOIN` whose `WHERE`
+uses `MATCH`, `KNN_SEARCH` or a spatial predicate is evaluated over the merged
+row sets of both sides in the same way.
 
-- `ORDER BY emb <-> ?` takes its candidate rows from the vector index;
-  `ORDER BY loc <-> …` and `ORDER BY ST_DISTANCE_3D(…)` from the spatial
-  index or the committed segments.
-- A `JOIN` whose `WHERE` uses `MATCH`, `KNN_SEARCH` or a spatial predicate.
-
-While a table has uncommitted writes, queries on it run over the merged row
+While a table has uncommitted writes, these queries run over the merged row
 set instead of the indexes, so they are slower than outside a transaction.
 After `COMMIT` or `ROLLBACK` they use the indexes again.
 

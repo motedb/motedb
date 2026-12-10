@@ -304,6 +304,16 @@ jobs:
             --test test_knn_search_clause_semantics \
             --test test_spatial_predicate_txn_semantics \
             --test test_varwidth_column_reads \
+            --test test_vector_search_function_semantics \
+            --test test_geometry_distance_operator_semantics \
+            --test test_join_index_predicate_semantics \
+            --test test_distance_order_qualifier_semantics \
+            --test test_distance_order_txn_semantics \
+            --test test_empty_table_query_semantics \
+            --test test_limit_offset_semantics \
+            --test test_join_ambiguous_column_semantics \
+            --test test_crash_recovery_index_semantics \
+            --test test_vector_index_connectivity_semantics \
             -- --test-threads=1
       - name: diagnostics (per-binary pass → step summary + annotations)
         if: failure()

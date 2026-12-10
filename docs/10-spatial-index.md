@@ -67,9 +67,28 @@ let ids = db.spatial_search("locations_coords", &bbox)?;
 
 `ST_KNN_3D(pt, x, y, z, k)` keeps the k nearest rows. Without `ORDER BY` the
 rows come out nearest first, with or without a spatial index; `ORDER BY`,
-`LIMIT … OFFSET`, `AND` / `OR` / `NOT`, aggregates and `GROUP BY` apply on top
-of the k rows. Inside a transaction the predicate sees the transaction's own
-writes (see docs/05).
+`AND` / `OR` / `NOT`, aggregates and `GROUP BY` apply on top of the k rows,
+and `LIMIT n OFFSET m` skips the first m of them and keeps the next n in that
+order. `ST_RADIUS_3D` and `ST_WITHIN_3D` page the same way over the rows they
+match. Inside a transaction the predicates see the transaction's own writes
+(see docs/05).
+
+`ORDER BY ST_DISTANCE_3D(pt, x, y, z)` ranks by distance — nearest first,
+or farthest first with `DESC` — and `LIMIT n OFFSET m` pages the ranking,
+whether or not the table has a spatial index. In the SELECT list the
+predicates are per-row flags: `SELECT id, ST_KNN_3D(pt, x, y, z, 3) AS near
+FROM t`. In every spelling the column may carry the table name or the alias
+given in `FROM` (`t.loc`).
+
+### After a crash
+
+The i-Octree is written to disk by `close()` and by `db.flush()`; a process
+that dies without closing (kill -9, power loss) can leave it behind the table
+— points missing, a moved point still at its old place. On the next open
+MoteDB rebuilds the spatial indexes from the table when the previous shutdown
+was not clean or a table replayed WAL records; `open()` returns when that is
+finished, and a clean reopen rebuilds nothing. A handle that is dropped
+without `close()` flushes the index first.
 
 ## Distance Semantics
 
@@ -81,6 +100,11 @@ writes (see docs/05).
   z = 0 in the column or filter by `ST_WITHIN` and re-rank client-side.
   (This differs from PostGIS, whose `<->` is 2D with separate 3D
   operators.)
+- The same operator works wherever an expression does, with the same value
+  as `ST_DISTANCE_3D`: in the SELECT list (`SELECT loc <-> POINT3D(0, 0, 0)
+  AS d`), in `WHERE` (`WHERE loc <-> POINT3D(0, 0, 0) < 1`), and as a
+  descending sort key (`ORDER BY loc <-> POINT3D(0, 0, 0) DESC`). Between
+  two geometry columns it is the distance between the two points.
 
 ## Performance
 
