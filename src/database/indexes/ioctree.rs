@@ -209,6 +209,76 @@ impl MoteDB {
         Ok(geoms.len())
     }
 
+    /// 🔴 按表里的数据重建 i-Octree（不干净关闭之后的恢复路径）。新建一个空索引
+    /// 换掉旧的，把几何列里是 3D 点的行逐行回填，落盘。返回回填的点数。
+    ///
+    /// 旧索引先从表里摘掉: 它的文件句柄 / 映射要先关掉，Windows 上才删得掉目录;
+    /// 中途失败时索引也不在表里，空间查询走不带索引的路径，而不是读半截索引。
+    pub(crate) fn rebuild_ioctree_index_from_table(
+        &self,
+        index_name: &str,
+        table_name: &str,
+        column: &str,
+    ) -> Result<usize> {
+        let schema = self.table_registry.get_table(table_name)?;
+        let position = schema.get_column_position(column).ok_or_else(|| {
+            StorageError::Index(format!(
+                "i-Octree index '{}': column {}.{} not found",
+                index_name, table_name, column
+            ))
+        })?;
+        let indexes_dir = self.path.join("indexes");
+        std::fs::create_dir_all(&indexes_dir)?;
+        let index_dir = indexes_dir.join(format!("ioctree_{}", index_name));
+        self.ioctree_indexes.remove(index_name);
+        let _ = std::fs::remove_dir_all(&index_dir);
+        std::fs::create_dir_all(&index_dir)?;
+
+        let config = IOctreeConfig {
+            data_dir: Some(index_dir.join("ioctree.bin")),
+            ..Default::default()
+        };
+        let index = Arc::new(RwLock::new(IOctreeIndex::new(
+            config,
+            index_name.to_string(),
+        )?));
+        self.ioctree_indexes
+            .insert(index_name.to_string(), index.clone());
+
+        let mut count = 0usize;
+        let mut guard = index.write();
+        let iter = self.scan_table_rows_streaming(table_name)?;
+        for result in iter {
+            let (row_id, row) = result?;
+            if let Some(crate::types::Value::Spatial(geometry)) = row.get(position) {
+                if geometry.is_3d() {
+                    guard.insert(row_id, geometry)?;
+                    count += 1;
+                }
+            }
+        }
+        guard.flush()?;
+        Ok(count)
+    }
+
+    /// 🔴 `flush_ioctree_indexes` 的有界版本（见
+    /// [`MoteDB::try_flush_text_indexes_bounded`]）: 某个索引的写锁在 `timeout`
+    /// 内拿不到，或落盘失败，返回 false —— 调用方据此不盖"干净关闭"的章。
+    pub(crate) fn try_flush_ioctree_indexes_bounded(&self, timeout: std::time::Duration) -> bool {
+        let mut all_flushed = true;
+        for entry in self.ioctree_indexes.iter() {
+            match entry.value().try_write_for(timeout) {
+                Some(mut index) => {
+                    if index.flush().is_err() {
+                        all_flushed = false;
+                    }
+                }
+                None => all_flushed = false,
+            }
+        }
+        all_flushed
+    }
+
     /// Flush all i-Octree indexes to disk
     pub fn flush_ioctree_indexes(&self) -> Result<()> {
         for entry in self.ioctree_indexes.iter() {

@@ -8,7 +8,92 @@ use crate::index::vamana::{DiskANNIndex, VamanaConfig};
 use crate::types::{RowId, Value};
 use crate::{Result, StorageError};
 use parking_lot::RwLock;
+use std::path::Path;
 use std::sync::Arc;
+
+#[cfg(test)]
+mod opts_tests {
+    use super::*;
+    use crate::database::index_metadata::{IndexMetadata, IndexType};
+    use crate::types::{ColumnDef, ColumnType, TableSchema, Value};
+
+    fn seeded(path: &std::path::Path, opts: &[(String, f64)]) {
+        let db = MoteDB::create(path).unwrap();
+        db.create_table(TableSchema::new(
+            "v".to_string(),
+            vec![
+                ColumnDef::new("id".to_string(), ColumnType::Integer, 0),
+                ColumnDef::new("emb".to_string(), ColumnType::Tensor(4), 1),
+            ],
+        ))
+        .unwrap();
+        for i in 0..200i64 {
+            db.insert_row_to_table(
+                "v",
+                vec![
+                    Value::Integer(i),
+                    Value::Vector(crate::types::ArcVec::new(vec![i as f32, 0.0, 0.0, 0.0])),
+                ],
+            )
+            .unwrap();
+        }
+        db.index_registry
+            .register(IndexMetadata::new(
+                "vi".to_string(),
+                "v".to_string(),
+                "emb".to_string(),
+                IndexType::Vector,
+            ))
+            .unwrap();
+        db.create_vector_index_with("vi", 4, None, opts).unwrap();
+    }
+
+    /// (max_degree, build_search_list, search_list)
+    fn knobs(db: &MoteDB) -> (usize, Option<usize>, usize) {
+        let index = db.vector_indexes.get("vi").expect("index is loaded");
+        let guard = index.value().read();
+        let c = guard.config();
+        (c.max_degree, c.build_search_list, c.search_list_size)
+    }
+
+    #[test]
+    fn with_knobs_survive_reopen_and_recovery_rebuild() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("knobs.mote");
+        let opts = vec![
+            ("max_degree".to_string(), 17.0),
+            ("build_search_list".to_string(), 33.0),
+            ("search_list".to_string(), 777.0),
+        ];
+        seeded(&path, &opts);
+        {
+            let db = MoteDB::open(&path).unwrap();
+            assert_eq!(knobs(&db), (17, Some(33), 777), "after a clean reopen");
+            // 上一次关闭不干净: 重开时按表重建，旋钮照旧
+            db.meta_store.set_clean_close(false).unwrap();
+        }
+        let db = MoteDB::open(&path).unwrap();
+        assert_eq!(
+            knobs(&db),
+            (17, Some(33), 777),
+            "after the recovery rebuild"
+        );
+        let n = db.vector_index_stats("vi").unwrap().total_vectors;
+        assert_eq!(n, 200, "the rebuilt index holds every row");
+    }
+
+    #[test]
+    fn recreate_without_knobs_does_not_inherit_them() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("plain.mote");
+        seeded(&path, &[("search_list".to_string(), 555.0)]);
+        let db = MoteDB::open(&path).unwrap();
+        assert_eq!(knobs(&db).2, 555, "search_list persisted");
+        // 同一个索引名、不带旋钮重建: 不继承上一个的旋钮
+        db.create_vector_index_with("vi", 4, None, &[]).unwrap();
+        assert_eq!(knobs(&db).2, 300, "recreated with the default search_list");
+    }
+}
 
 /// Vector index statistics
 #[derive(Debug)]
@@ -21,46 +106,14 @@ pub struct VectorIndexStats {
 }
 
 impl MoteDB {
-    /// Create a vector index with DiskANN
-    ///
-    /// 🚀 **方案B（高性能）**: 使用scan_range一次性扫描LSM
-    ///
-    /// # Performance
-    /// - 方案A（旧）: O(N × log M) - 逐个get()，N=行数，M=SST数量
-    /// - 方案B（新）: O(N) - 顺序扫描，自动跳过已删除数据
-    ///
-    /// # Example
-    /// ```ignore
-    /// db.create_vector_index("products_embedding", 768)?;
-    /// ```
-    ///
-    /// 🔒 1.0 冻结签名(= v0.15.2):旋钮走 [`Self::create_vector_index_with`]。
-    pub fn create_vector_index(
-        &self,
-        name: &str,
-        dimension: usize,
-        metric: Option<&str>,
-    ) -> Result<()> {
-        self.create_vector_index_with(name, dimension, metric, &[])
-    }
+    /// `WITH (…)` 旋钮落在索引目录里的文件: 每行 `键=值`，只写显式给了的。
+    const VECTOR_OPTS_FILE: &'static str = "mote.opts";
 
-    /// `create_vector_index` + WITH 旋钮(键值对),来自
-    /// `CREATE VECTOR INDEX ... WITH (max_degree=…, build_search_list=…,
-    /// search_list=…)`。
-    pub fn create_vector_index_with(
-        &self,
-        name: &str,
-        dimension: usize,
+    /// 度量 + 旋钮 → 索引配置。建索引和重开加载走同一个函数，两边的校验一致。
+    pub(crate) fn vector_config(
         metric: Option<&str>,
         vector_opts: &[(String, f64)],
-    ) -> Result<()> {
-        ensure_open!(self);
-        // 🎯 统一路径：{db}.mote/indexes/vector_{name}/
-        let indexes_dir = self.path.join("indexes");
-        std::fs::create_dir_all(&indexes_dir)?;
-        let index_dir = indexes_dir.join(format!("vector_{}", name));
-        std::fs::create_dir_all(&index_dir)?;
-
+    ) -> Result<VamanaConfig> {
         // Parse metric parameter
         let distance_kind = match metric {
             Some("cosine") => crate::distance::DistanceKind::Cosine,
@@ -105,6 +158,97 @@ impl MoteDB {
                 }
             }
         }
+        Ok(config)
+    }
+
+    /// 把建索引时给的旋钮写进索引目录。没给旋钮时删掉旧文件 —— 在同一个目录上
+    /// 重建一个不带旋钮的索引，不能继承上一个的。
+    fn write_vector_opts(index_dir: &Path, vector_opts: &[(String, f64)]) -> Result<()> {
+        let path = index_dir.join(Self::VECTOR_OPTS_FILE);
+        if vector_opts.is_empty() {
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(StorageError::Io(e)),
+            }
+            return Ok(());
+        }
+        let mut text = String::new();
+        for (key, value) in vector_opts {
+            text.push_str(&format!("{key}={value}\n"));
+        }
+        std::fs::write(&path, text).map_err(StorageError::Io)
+    }
+
+    /// 索引目录里记下的旋钮。文件不存在、读不了、有认不出或越界的键，都按"没有
+    /// 旋钮"处理（默认配置）。
+    pub(crate) fn load_vector_opts(index_dir: &Path) -> Vec<(String, f64)> {
+        let Ok(text) = std::fs::read_to_string(index_dir.join(Self::VECTOR_OPTS_FILE)) else {
+            return Vec::new();
+        };
+        let opts: Vec<(String, f64)> = text
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .filter_map(|(key, value)| {
+                value
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .map(|v| (key.trim().to_string(), v))
+            })
+            .collect();
+        // 与建索引时同一套校验
+        if Self::vector_config(None, &opts).is_err() {
+            return Vec::new();
+        }
+        opts
+    }
+
+    /// Create a vector index with DiskANN
+    ///
+    /// 🚀 **方案B（高性能）**: 使用scan_range一次性扫描LSM
+    ///
+    /// # Performance
+    /// - 方案A（旧）: O(N × log M) - 逐个get()，N=行数，M=SST数量
+    /// - 方案B（新）: O(N) - 顺序扫描，自动跳过已删除数据
+    ///
+    /// # Example
+    /// ```ignore
+    /// db.create_vector_index("products_embedding", 768)?;
+    /// ```
+    ///
+    /// 🔒 1.0 冻结签名(= v0.15.2):旋钮走 [`Self::create_vector_index_with`]。
+    pub fn create_vector_index(
+        &self,
+        name: &str,
+        dimension: usize,
+        metric: Option<&str>,
+    ) -> Result<()> {
+        self.create_vector_index_with(name, dimension, metric, &[])
+    }
+
+    /// `create_vector_index` + WITH 旋钮(键值对),来自
+    /// `CREATE VECTOR INDEX ... WITH (max_degree=…, build_search_list=…,
+    /// search_list=…)`。
+    pub fn create_vector_index_with(
+        &self,
+        name: &str,
+        dimension: usize,
+        metric: Option<&str>,
+        vector_opts: &[(String, f64)],
+    ) -> Result<()> {
+        ensure_open!(self);
+        // 🎯 统一路径：{db}.mote/indexes/vector_{name}/
+        let indexes_dir = self.path.join("indexes");
+        std::fs::create_dir_all(&indexes_dir)?;
+        let index_dir = indexes_dir.join(format!("vector_{}", name));
+        std::fs::create_dir_all(&index_dir)?;
+
+        let config = Self::vector_config(metric, vector_opts)?;
+        // 🔴 B18: 旋钮落盘。此前只在建索引的那一次生效 —— 重开时按默认配置加载
+        // （`WITH (search_list = 1000, max_degree = 128)` 的索引重开之后按
+        // search_list 300 / max_degree 64 查询），恢复路径的重建也按默认建。
+        Self::write_vector_opts(&index_dir, vector_opts)?;
         let index = DiskANNIndex::create(&index_dir, dimension, config)?;
         let index_arc = Arc::new(RwLock::new(index));
         self.vector_indexes
@@ -210,6 +354,74 @@ impl MoteDB {
         }
 
         Ok(())
+    }
+
+    /// 🔴 按表里的数据重建向量索引（不干净关闭之后的恢复路径）。维度取自列的定义，
+    /// 度量沿用磁盘上的索引; 建图走 DDL 路径的 [`Self::create_vector_index_with`]
+    /// （同一次全表扫 + 建图 + 落盘）。
+    ///
+    /// 旧索引先从表里摘掉（同一个目录要重新建）; 失败时新的也摘掉 ——
+    /// `create_vector_index_with` 一建出来就把新索引放进表里、之后才开始扫表建图，
+    /// 建图中途出错留下的是一个空的 / 半截的图。索引不在表里查询才改走精确扫描。
+    pub(crate) fn rebuild_vector_index_from_table(
+        &self,
+        index_name: &str,
+        table_name: &str,
+        column: &str,
+    ) -> Result<()> {
+        let schema = self.table_registry.get_table(table_name)?;
+        let dimension = match schema
+            .columns
+            .iter()
+            .find(|c| c.name == column)
+            .map(|c| &c.col_type)
+        {
+            Some(crate::types::ColumnType::Tensor(d)) => *d,
+            _ => {
+                return Err(StorageError::Index(format!(
+                    "vector index '{}': column {}.{} is not a vector column",
+                    index_name, table_name, column
+                )))
+            }
+        };
+        let metric = self
+            .vector_index_metric(index_name)
+            .filter(|m| m == "cosine");
+        let opts = self.persisted_vector_opts(index_name);
+        self.vector_indexes.remove(index_name);
+        let built = self.create_vector_index_with(index_name, dimension, metric.as_deref(), &opts);
+        if built.is_err() {
+            self.vector_indexes.remove(index_name);
+        }
+        built
+    }
+
+    /// 这个索引建的时候给的 `WITH (…)` 旋钮（见 [`Self::load_vector_opts`]）。
+    pub(crate) fn persisted_vector_opts(&self, index_name: &str) -> Vec<(String, f64)> {
+        Self::load_vector_opts(
+            &self
+                .path
+                .join("indexes")
+                .join(format!("vector_{index_name}")),
+        )
+    }
+
+    /// 🔴 `flush_vector_indexes` 的有界版本（见
+    /// [`MoteDB::try_flush_text_indexes_bounded`]）: 某个索引的写锁在 `timeout`
+    /// 内拿不到，或落盘失败，返回 false —— 调用方据此不盖"干净关闭"的章。
+    pub(crate) fn try_flush_vector_indexes_bounded(&self, timeout: std::time::Duration) -> bool {
+        let mut all_flushed = true;
+        for entry in self.vector_indexes.iter() {
+            match entry.value().try_write_for(timeout) {
+                Some(index) => {
+                    if index.flush().is_err() {
+                        all_flushed = false;
+                    }
+                }
+                None => all_flushed = false,
+            }
+        }
+        all_flushed
     }
 
     /// Update vector for a row

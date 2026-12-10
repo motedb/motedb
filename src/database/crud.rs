@@ -2374,10 +2374,23 @@ impl MoteDB {
             .table_registry
             .get_table_id(table_name)
             .unwrap_or(crate::storage::col_segment::LOCAL_TABLE_ID);
+        // 🔴 调用方没给列类型（查询路径上的"行数探测"传 `&[]`）时按表在注册表里的
+        // schema 取。此前照空建存储: 空表上先跑一次 `ORDER BY emb <-> … LIMIT k` 就
+        // 建出了一个没有列的存储，之后的 INSERT 全部落进它 —— 写缓冲按存储的列逐列
+        // 追加，一列都没有，各列的值当场丢掉。读回整行 NULL、`UPDATE` 报
+        // "Column 'id' cannot be null"，CHECKPOINT / 重开之后依然如此。
+        let mut col_types = col_types.to_vec();
+        if col_types.is_empty() {
+            if let Ok(schema) = self.table_registry.get_table(table_name) {
+                if !schema.col_types().is_empty() {
+                    col_types = schema.col_types().to_vec();
+                }
+            }
+        }
         let store = crate::storage::col_segment::ColSegmentStore::create(
             &self.path,
             table_name,
-            col_types.to_vec(),
+            col_types,
             Some((self.col_manifest.clone(), table_id)),
         )?;
         // 🚀 compact_storage: 从 DBConfig 继承到 store

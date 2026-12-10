@@ -2281,6 +2281,77 @@ impl MoteDB {
             }
         }
 
+        // 🔴 B17: 向量索引 / i-Octree 按表数据重建。这两类索引在运行中只随批量写入
+        // 路径落盘（多值 INSERT、checkpoint 刷缓冲时的批量路径），完整落盘只在
+        // close() / Drop; 重开时又是从磁盘原样加载，WAL 回放只把行写回列段存储。
+        // 所以不干净关闭之后，磁盘上的索引可以落后于表: 之后提交的行（已经随
+        // checkpoint 落盘的、靠 WAL 回放找回来的都一样）不在索引里，被删 / 被改的行
+        // 还在 —— `ORDER BY emb <->` 只有"未入图的行超过 5% 才改走精确扫"一道护栏，
+        // `KNN_SEARCH` / `ST_KNN_3D` 没有。
+        // 与列索引 / 全文索引同一规矩: 派生数据按源数据重建。只在有过不干净关闭、
+        // 或表回放过 WAL 记录时做; 干净重开不付这份代价。
+        if !config.read_only {
+            let suspect = |table: &str| !clean_close || replayed_tables.contains(table);
+            let vector: Vec<(String, String, String)> = db
+                .vector_indexes
+                .iter()
+                .filter_map(|entry| {
+                    let (table, column) = db.index_registry.resolve_index_name(entry.key())?;
+                    suspect(&table).then(|| (entry.key().clone(), table, column))
+                })
+                .collect();
+            for (name, table, column) in vector {
+                let start = std::time::Instant::now();
+                match db.rebuild_vector_index_from_table(&name, &table, &column) {
+                    Ok(()) => debug_log!(
+                        "[Recovery] vector index '{}' rebuilt from table '{}' in {:?}",
+                        name,
+                        table,
+                        start.elapsed()
+                    ),
+                    Err(e) => {
+                        // 索引已不在表里（见 rebuild_vector_index_from_table）: 查询
+                        // 走精确扫描，下一次打开再试
+                        warn_log!(
+                            "[Recovery] ⚠️ vector index '{}' rebuild failed ({:?}) — \
+                             exact scans until it is rebuilt",
+                            name,
+                            e
+                        );
+                    }
+                }
+            }
+            let octree: Vec<(String, String, String)> = db
+                .ioctree_indexes
+                .iter()
+                .filter_map(|entry| {
+                    let (table, column) = db.index_registry.resolve_index_name(entry.key())?;
+                    suspect(&table).then(|| (entry.key().clone(), table, column))
+                })
+                .collect();
+            for (name, table, column) in octree {
+                let start = std::time::Instant::now();
+                match db.rebuild_ioctree_index_from_table(&name, &table, &column) {
+                    Ok(n) => debug_log!(
+                        "[Recovery] i-Octree '{}' rebuilt from table '{}' ({} points) in {:?}",
+                        name,
+                        table,
+                        n,
+                        start.elapsed()
+                    ),
+                    Err(e) => {
+                        db.ioctree_indexes.remove(&name);
+                        warn_log!(
+                            "[Recovery] ⚠️ i-Octree '{}' rebuild failed ({:?}) — \
+                             spatial queries run without it until it is rebuilt",
+                            name,
+                            e
+                        );
+                    }
+                }
+            }
+        }
+
         // 🔑 TTL enforcement: parsed-but-never-enforced retention — purge
         // expired rows on open.
         db.enforce_ttls();
@@ -2544,7 +2615,16 @@ impl MoteDB {
                                 })
                                 .unwrap_or(crate::distance::DistanceKind::Euclidean);
 
-                            let config = VamanaConfig::default().with_metric(distance_kind);
+                            // 🔴 B18: 建索引时给的 WITH (…) 旋钮随索引落盘，重开时
+                            // 照原样加载（此前一律按默认配置）。
+                            let config = Self::vector_config(
+                                index_registry
+                                    .get(index_name)
+                                    .and_then(|meta| meta.metric.clone())
+                                    .as_deref(),
+                                &Self::load_vector_opts(&index_path),
+                            )
+                            .unwrap_or_else(|_| VamanaConfig::default().with_metric(distance_kind));
                             if let Ok(index) = DiskANNIndex::load(&index_path, config) {
                                 indexes
                                     .insert(index_name.to_string(), Arc::new(RwLock::new(index)));
@@ -3292,8 +3372,9 @@ impl MoteDB {
         std::thread::spawn(move || {
             let start = std::time::Instant::now();
             if let Some(db) = weak.upgrade() {
+                let opts = db.persisted_vector_opts(&index_name);
                 if db
-                    .create_vector_index_with(&index_name, dimension, metric.as_deref(), &[])
+                    .create_vector_index_with(&index_name, dimension, metric.as_deref(), &opts)
                     .is_ok()
                 {
                     eprintln!(
@@ -3500,7 +3581,22 @@ impl Drop for MoteDB {
             // fake freshness for that new session's mid-flight state.
             // close() itself stamps under the lock before releasing it.
             if self.holds_exclusive_lock() {
-                self.stamp_fts_freshness_marker("[MoteDB::Drop]");
+                // 🔴 B17: 这个章同时替向量图 / i-Octree 作保 —— 重开时见到它就不重建
+                // 这两类索引。close() 经 checkpoint 落盘过它们; 直接 Drop 的句柄没有
+                // （checkpoint_on_drop 只刷列段缓冲），所以先落盘再盖章，拿不到写锁
+                // 就不盖（下一次打开按崩溃处理、重建）。
+                let derived_flushed = self.read_only
+                    || self.try_flush_vector_indexes_bounded(std::time::Duration::from_secs(2))
+                        && self
+                            .try_flush_ioctree_indexes_bounded(std::time::Duration::from_secs(2));
+                if derived_flushed {
+                    self.stamp_fts_freshness_marker("[MoteDB::Drop]");
+                } else {
+                    warn_log!(
+                        "[MoteDB::Drop] ⚠️ vector / spatial index flush not confirmed — \
+                         skipping .clean_close stamp (next open rebuilds them)"
+                    );
+                }
             }
             debug_log!("[MoteDB::Drop] ✅ Final checkpoint complete, WAL cleaned");
         }
