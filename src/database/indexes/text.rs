@@ -29,13 +29,142 @@ impl MoteDB {
         name: &str,
         tokenizer: Option<(String, Option<usize>)>,
     ) -> Result<()> {
+        ensure_open!(self);
+        // 🔴 0.18.7: 这个名字已经有索引了就什么都不做。此前照下面新建一遍 —— 把内存里的
+        // 索引换成"按目录里落盘的那一份重新打开", 上次落盘之后的更新全没了: 2000 行的表
+        // 改了 667 行之后再调一次, `MATCH(txt, 'changed')` 从 667 变成 0, 落盘重开之后
+        // 还是 0。启动脚本里"每次打开都建一遍索引"是最常见的写法。
+        if self.text_indexes.contains_key(name) || self.index_registry.get(name).is_some() {
+            return Ok(());
+        }
+        self.new_text_index(name, tokenizer)?;
+        self.register_and_backfill_text_index(name)
+    }
+
+    /// Rust 的 [`Self::create_text_index`] 建完之后调一次: 名字按 `"{表}_{列}"` 认得出
+    /// 一张现有的表和它的一个 TEXT 列的, 登记并把表里现有的行回填进去 —— 和 SQL 的
+    /// `CREATE TEXT INDEX` 一样。
+    ///
+    /// 🔴 0.18.7 之前这两步只有 SQL 那条路做。已经有行的表上用 Rust 建出来的全文索引
+    /// 是空的, `MATCH` 什么都搜不到; `SHOW INDEXES` 看不到它, `DROP INDEX` 报
+    /// "not found", `DROP TABLE` 不清理, 重开时 WAL 重放触发的重建只认登记项。
+    /// 认不出表和列的（手工 `insert_text` 维护的索引）照旧不登记。
+    fn register_and_backfill_text_index(&self, name: &str) -> Result<()> {
+        let Some((table, column, position)) = self.resolve_index_target(
+            name,
+            Some(|ct| matches!(ct, crate::types::ColumnType::Text)),
+        ) else {
+            return Ok(());
+        };
+        let metadata = crate::database::index_metadata::IndexMetadata::new(
+            name.to_string(),
+            table.clone(),
+            column,
+            crate::database::index_metadata::IndexType::Text,
+        );
+        if let Err(e) = self.index_registry.register(metadata) {
+            self.text_indexes.remove(name);
+            return Err(e);
+        }
+        self.backfill_text_index(name, &table, position)?;
+        Ok(())
+    }
+
+    /// 把表里现在的行回填进一个刚建的全文索引, 返回回填的行数。SQL 的
+    /// `CREATE TEXT INDEX` 和 Rust 的 [`Self::create_text_index`] 共用: 先走列存的
+    /// 一次整列扫描, 走不通再按批扫行（每批 10000 行, 避免内存爆炸）。
+    pub(crate) fn backfill_text_index(
+        &self,
+        index_name: &str,
+        table_name: &str,
+        column_pos: usize,
+    ) -> Result<usize> {
+        let start_time = std::time::Instant::now();
+        if let Ok(count) = self.build_text_index_from_columnar(index_name, table_name, column_pos) {
+            debug_log!(
+                "[CREATE TEXT INDEX] Columnar build: {} docs in {:?}",
+                count,
+                start_time.elapsed()
+            );
+            return Ok(count);
+        }
+
+        // ✅ Fallback: 批量流式扫描（每批10000行，避免内存爆炸）
+        let mut backfill_count = 0usize;
+        let batch_iter = self.scan_table_rows_batched(table_name, 10000)?;
+        for batch_result in batch_iter {
+            let batch = batch_result?;
+
+            // 收集本批次的文本数据
+            let texts_in_batch: Vec<_> = batch
+                .iter()
+                .filter_map(|(row_id, row)| {
+                    row.get(column_pos).and_then(|v| {
+                        if let crate::types::Value::Text(text) = v {
+                            Some((*row_id, text.as_str()))
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .collect();
+
+            // ✅ 一次写锁，批量插入整个batch
+            if !texts_in_batch.is_empty() {
+                if let Some(index_arc) = self.text_indexes.get(index_name) {
+                    let mut index = index_arc.write();
+                    for (row_id, text) in texts_in_batch {
+                        if let Err(e) = index.insert(row_id, text) {
+                            debug_log!(
+                                "⚠️ Failed to backfill text index for row {}: {}",
+                                row_id,
+                                e
+                            );
+                        } else {
+                            backfill_count += 1;
+                        }
+                    }
+                    // 锁在此处释放（每10000条释放一次，允许并发查询）
+                }
+            }
+        }
+
+        if backfill_count > 0 {
+            debug_log!(
+                "Built text index in {:?}, indexed {} rows",
+                start_time.elapsed(),
+                backfill_count
+            );
+        }
+        Ok(backfill_count)
+    }
+
+    /// 新建一个空的全文索引（不回填）。调用方确认过这个名字现在没有索引 —— SQL 的
+    /// `CREATE TEXT INDEX` 走这里。
+    ///
+    /// 目录里残留的旧文件先清掉: `TextFTSIndex` 打开的是"有就接着用"的倒排和词典。
+    /// 0.18.6 及更早的 DROP INDEX 不删文件, 升级之后用原来的名字再建索引时, 新索引
+    /// 会把上一次落盘的条目都带进来 —— 改过、删过的行照样搜得到。
+    pub(crate) fn new_text_index(
+        &self,
+        name: &str,
+        tokenizer: Option<(String, Option<usize>)>,
+    ) -> Result<()> {
         use crate::index::tokenizers::{NgramTokenizer, WhitespaceTokenizer};
 
-        ensure_open!(self);
         // 🎯 统一路径：{db}.mote/indexes/text_{name}/
         let indexes_dir = self.path.join("indexes");
         std::fs::create_dir_all(&indexes_dir)?;
         let index_path = indexes_dir.join(format!("text_{}", name));
+
+        let base = &index_path;
+        for dir in [base.with_extension("fts.d"), base.with_extension("dict.d")] {
+            match std::fs::remove_dir_all(&dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(StorageError::Io(e)),
+            }
+        }
 
         let index = match tokenizer.as_ref().map(|(n, p)| (n.as_str(), *p)) {
             None => TextFTSIndex::new(index_path)?,
@@ -176,7 +305,13 @@ impl MoteDB {
     }
 
     /// 🚀 Build text index from ColSegmentStore (the active storage engine).
-    /// Reads TextSegment from each segment and batch-inserts into the FTS index.
+    /// Reads each segment's TextSegment once and batch-inserts into the FTS index.
+    ///
+    /// 🔴 0.18.7: 只索引每个 key 的最新版本。此前逐段扫、段里每个没打删除标记的行都
+    /// 拿去索引 —— UPDATE 不改老的段（新版本写在后面的段里, 老版本原地不动）, 于是
+    /// 改过的行新旧两个文本都在索引里: `UPDATE d SET body = 'beta' …` 之后建索引,
+    /// `MATCH(body, 'alpha')` 照样命中这些行。现在按 [`KeyOrderCursor`] 给的活行走
+    /// （key 升序、每个 key 取最新版本、跳过墓碑）, 与合并成一段之后建出来的索引一样。
     pub fn build_text_index_from_col_segment(
         &self,
         index_name: &str,
@@ -190,38 +325,37 @@ impl MoteDB {
         let _ = store.flush_buffer();
 
         let segs = store.segments_snapshot();
+        let mut cursor = crate::storage::col_segment::KeyOrderCursor::new(&segs);
+        // 每个段的文本列在第一次读到它的行时解码一次; 读不出来的段整段跳过
+        enum TextCol {
+            NotLoaded,
+            Failed,
+            Loaded(crate::storage::lsm::columnar::TextSegment),
+        }
+        let mut texts: Vec<TextCol> = (0..segs.len()).map(|_| TextCol::NotLoaded).collect();
         let mut batch: Vec<(RowId, String)> = Vec::with_capacity(10000);
         let mut total = 0usize;
 
-        for seg in segs.iter() {
-            let n = seg.sst.num_rows;
-            let has_deletions = seg.sst.row_map.has_any_deleted();
-            let _ = seg.sst.load_full_keys();
-            match seg.sst.read_text(col_position) {
-                Ok(tseg) => {
-                    let has_nulls = tseg.has_any_null();
-                    for i in 0..n {
-                        if has_deletions && seg.sst.row_map.is_deleted(i) {
-                            continue;
-                        }
-                        let s = if has_nulls {
-                            tseg.get_str(i)
-                        } else {
-                            Some(tseg.get_str_fast(i))
-                        };
-                        if let Some(s) = s {
-                            let row_id = (seg.sst.row_map.key(i) & 0xFFFFFFFF) as RowId;
-                            batch.push((row_id, s.to_string()));
-                            if batch.len() >= 10000 {
-                                let refs: Vec<(RowId, &str)> =
-                                    batch.iter().map(|(id, s)| (*id, s.as_str())).collect();
-                                total += self.batch_insert_texts(index_name, &refs)?;
-                                batch.clear();
-                            }
-                        }
-                    }
-                }
-                Err(_) => continue,
+        while let Some((s, i)) = cursor.next_position(&segs) {
+            if matches!(texts[s], TextCol::NotLoaded) {
+                texts[s] = match segs[s].sst.read_text(col_position) {
+                    Ok(t) => TextCol::Loaded(t),
+                    Err(_) => TextCol::Failed,
+                };
+            }
+            let TextCol::Loaded(tseg) = &texts[s] else {
+                continue;
+            };
+            let Some(text) = tseg.get_str(i) else {
+                continue;
+            };
+            let row_id = (segs[s].sst.row_map.key(i) & 0xFFFFFFFF) as RowId;
+            batch.push((row_id, text.to_string()));
+            if batch.len() >= 10000 {
+                let refs: Vec<(RowId, &str)> =
+                    batch.iter().map(|(id, s)| (*id, s.as_str())).collect();
+                total += self.batch_insert_texts(index_name, &refs)?;
+                batch.clear();
             }
         }
         if !batch.is_empty() {

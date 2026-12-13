@@ -8,6 +8,24 @@ use crate::Result;
 use std::sync::Arc;
 
 use super::core::MoteDB;
+use super::index_metadata::resolve_index_name_convention;
+
+/// 删掉一个索引在磁盘上的文件或目录; 已经不在了就当删过。删不掉只记日志, 不让
+/// DROP 因为清理失败而报错（Windows 上文件还开着的时候删不掉）。
+pub(crate) fn remove_index_files(path: &std::path::Path) {
+    let result = if path.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    };
+    match result {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            warn_log!("[drop_index] could not remove '{}': {}", path.display(), e);
+        }
+    }
+}
 
 impl MoteDB {
     /// Create a new table with schema
@@ -16,11 +34,16 @@ impl MoteDB {
     ///
     /// # Example
     /// ```ignore
-    /// use motedb::types::{TableSchema, ColumnDef, ColumnType};
+    /// use motedb::types::{ColumnDef, ColumnType, TableSchema};
     ///
-    /// let schema = TableSchema::new("users")
-    ///     .with_column(ColumnDef::new("id", ColumnType::Integer).primary_key())
-    ///     .with_column(ColumnDef::new("name", ColumnType::Text));
+    /// let schema = TableSchema::new(
+    ///     "users".to_string(),
+    ///     vec![
+    ///         ColumnDef::new("id".to_string(), ColumnType::Integer, 0),
+    ///         ColumnDef::new("name".to_string(), ColumnType::Text, 1),
+    ///     ],
+    /// )
+    /// .with_primary_key("id".to_string());
     ///
     /// db.create_table(schema)?;
     /// ```
@@ -95,8 +118,9 @@ impl MoteDB {
 
     /// Drop a table
     ///
-    /// Deletes row data (LSM tombstones), drops all indexes, cleans up caches,
-    /// and removes table metadata.
+    /// Deletes row data (LSM tombstones), drops all indexes — the in-memory
+    /// handles, their registry entries and their files under `indexes/` —
+    /// cleans up caches, and removes table metadata.
     pub fn drop_table(&self, table_name: &str) -> Result<()> {
         ensure_open!(self);
 
@@ -137,46 +161,65 @@ impl MoteDB {
             );
         }
 
-        // 5. Drop in-memory index handles (iterate by prefix since keys are "table.column" format)
-        let prefix = format!("{}.", table_name);
-        let vec_keys: Vec<String> = self
-            .vector_indexes
-            .iter()
-            .filter(|e| e.key().starts_with(&prefix) || e.key() == table_name)
-            .map(|e| e.key().clone())
-            .collect();
-        for k in vec_keys {
-            self.vector_indexes.remove(&k);
+        // 5. 这张表的索引: 按登记项逐个摘掉, 登记项和磁盘上的文件一并删掉。
+        //    🔴 0.18.7 之前按名字猜（这里: "t." 开头或与表同名; SQL 的 DROP TABLE
+        //    另有一条: 名字里含 `_t`）: 自定义名字的索引留在内存里, 别的表名字里带
+        //    `_t` 的索引反而被摘掉; 文件从来不删 —— 向量索引的图留在盘上, 重开时又按
+        //    目录加载回来。
+        //    先从内存里摘掉再删文件: 索引对象的文件句柄 / 映射要先关掉。
+        let indexes_dir = self.path.join("indexes");
+        let indexes = self.index_registry.list_table_indexes(table_name);
+        let names: Vec<String> = indexes.iter().map(|meta| meta.name.clone()).collect();
+        for meta in indexes {
+            match meta.index_type {
+                crate::database::index_metadata::IndexType::Vector => {
+                    self.vector_indexes.remove(&meta.name);
+                }
+                crate::database::index_metadata::IndexType::Text => {
+                    self.text_indexes.remove(&meta.name);
+                }
+                crate::database::index_metadata::IndexType::Column => {
+                    self.column_indexes.remove(&meta.name);
+                    // 列索引在内存里还以 "表.列" 为名登记了一份
+                    let alias = format!("{}.{}", meta.table_name, meta.column_name);
+                    if alias != meta.name {
+                        self.column_indexes.remove(&alias);
+                    }
+                }
+                crate::database::index_metadata::IndexType::Octree => {
+                    self.ioctree_indexes.remove(&meta.name);
+                }
+            }
+            let paths = meta.paths_on_disk(&indexes_dir);
+            // 名字里带点的全文索引（"a.b"）与另一张表上的 "a" 落在同一个目录上:
+            // 那一个还登记着时文件不能删
+            if !self
+                .index_registry
+                .paths_shared_with_other_indexes(&indexes_dir, &paths, &names)
+            {
+                for path in &paths {
+                    remove_index_files(path);
+                }
+            }
         }
+        self.index_registry.remove_by_table(table_name);
 
-        let ioct_keys: Vec<String> = self
-            .ioctree_indexes
-            .iter()
-            .filter(|e| e.key().starts_with(&prefix) || e.key() == table_name)
-            .map(|e| e.key().clone())
-            .collect();
-        for k in ioct_keys {
-            self.ioctree_indexes.remove(&k);
-        }
-
-        let txt_keys: Vec<String> = self
-            .text_indexes
-            .iter()
-            .filter(|e| e.key().starts_with(&prefix) || e.key() == table_name)
-            .map(|e| e.key().clone())
-            .collect();
-        for k in txt_keys {
-            self.text_indexes.remove(&k);
-        }
-
-        let col_keys: Vec<String> = self
+        // 没有登记项、却以 "{表}.{列}" 为名留在内存里的列索引也一并摘掉（0.18.6 及更早
+        // 的 Rust create_column_index 建的; 打开数据库时补登记的那一步只在写模式下跑,
+        // 只读打开之后不会补）。留着的话同名表重建之后 query_by_column 还按旧索引回答。
+        let dot_prefix = format!("{table_name}.");
+        let orphans: Vec<String> = self
             .column_indexes
             .iter()
-            .filter(|e| e.key().starts_with(&prefix) || e.key() == table_name)
-            .map(|e| e.key().clone())
+            .filter(|entry| {
+                entry.key().starts_with(&dot_prefix)
+                    && self.index_registry.get(entry.key()).is_none()
+            })
+            .map(|entry| entry.key().clone())
             .collect();
-        for k in col_keys {
-            self.column_indexes.remove(&k);
+        for key in orphans {
+            self.column_indexes.remove(&key);
+            remove_index_files(&indexes_dir.join(format!("column_{key}.idx")));
         }
 
         // 6. Invalidate row cache for this table
@@ -242,6 +285,28 @@ impl MoteDB {
     /// ```
     pub fn table_exists(&self, table_name: &str) -> bool {
         self.table_registry.table_exists(table_name)
+    }
+
+    /// 表在、列也在。
+    pub(crate) fn table_has_column(&self, table_name: &str, column_name: &str) -> bool {
+        self.table_registry
+            .get_table(table_name)
+            .map(|schema| schema.columns.iter().any(|c| c.name == column_name))
+            .unwrap_or(false)
+    }
+
+    /// 索引名按写法对现有的表和列认一遍（[`resolve_index_name_convention`]）, 带上列在
+    /// 表里的位置。
+    pub(crate) fn resolve_index_target(
+        &self,
+        index_name: &str,
+        want: Option<fn(&crate::types::ColumnType) -> bool>,
+    ) -> Option<(String, String, usize)> {
+        let (table, column) =
+            resolve_index_name_convention(index_name, &self.table_registry, want)?;
+        let schema = self.table_registry.get_table(&table).ok()?;
+        let position = schema.columns.iter().find(|c| c.name == column)?.position;
+        Some((table, column, position))
     }
 
     // ==================== Internal Helper Methods ====================

@@ -4,6 +4,7 @@
 //! Provides column value indexing for WHERE clause optimization
 
 use crate::database::core::MoteDB;
+use crate::database::index_metadata::{IndexMetadata, IndexType};
 use crate::index::column_value::{ColumnValueIndex, ColumnValueIndexConfig};
 use crate::types::{RowId, Value};
 use crate::{Result, StorageError};
@@ -11,7 +12,19 @@ use std::sync::Arc;
 
 impl MoteDB {
     /// Create a column value index for WHERE clause optimization
+    ///
+    /// 索引以 `"{表}.{列}"` 为名登记。这一列上已经有登记着的列索引时什么都不做（SQL
+    /// 建的、自定义名字的也算）—— 此前照下面新建一遍, 把 SQL 那个索引在 "{表}.{列}" 下
+    /// 的别名换成新的一份, 两个索引从此各自更新。
     pub fn create_column_index(&self, table_name: &str, column_name: &str) -> Result<()> {
+        ensure_open!(self);
+        if self
+            .index_registry
+            .find_by_column(table_name, column_name, IndexType::Column)
+            .is_some()
+        {
+            return Ok(());
+        }
         let index_name = format!("{}.{}", table_name, column_name);
         self.create_column_index_with_name(table_name, column_name, &index_name)
     }
@@ -55,6 +68,22 @@ impl MoteDB {
         // drain (multi-second stall inside one INSERT batch).
         let _ = index_arc.flush_buffer();
         index_arc.set_mem_buffer_size(self.column_index_buffer_size);
+
+        // 🔴 0.18.7: 登记项。SQL 的 CREATE INDEX 自己登记（那条路径调到这里, 名字已经
+        // 在登记表里, 这里就不再写一遍）; Rust 的 create_column_index /
+        // create_column_index_with_name 此前不登记 —— SHOW INDEXES 看不到这个索引,
+        // DROP INDEX 报 "not found", DROP TABLE 不清理, 重开时 WAL 重放触发的重建也
+        // 只认登记项: 表重放回了旧行, 索引停在落盘时的样子。表和列都在时才登记。
+        if self.index_registry.get(index_name).is_none()
+            && self.table_has_column(table_name, column_name)
+        {
+            self.index_registry.register(IndexMetadata::new(
+                index_name.to_string(),
+                table_name.to_string(),
+                column_name.to_string(),
+                IndexType::Column,
+            ))?;
+        }
 
         Ok(())
     }

@@ -87,6 +87,10 @@ struct VectorStorage {
 }
 
 impl VectorStorage {
+    fn contains(&self, row_id: RowId) -> bool {
+        self.vectors.contains(row_id)
+    }
+
     fn get(&self, row_id: RowId) -> Option<Arc<Vec<f32>>> {
         self.vectors.get(row_id)
     }
@@ -454,6 +458,7 @@ impl DiskANNIndex {
 
         // 1. Insert all vectors to disk
         let _vector_start = Instant::now();
+        let stored_before = self.len();
         self.vectors.batch_insert(vectors.clone())?;
         // 🔑 Flush BEFORE selecting medoid / building the graph: lookup_offset
         // falls back to binary search over the sidecar index file, which only
@@ -466,7 +471,13 @@ impl DiskANNIndex {
             _vector_start.elapsed()
         );
 
-        let ids: Vec<RowId> = vectors.iter().map(|(id, _)| *id).collect();
+        // 🔴 入不了的向量（维度不对、含 NaN）量化时就被拒了, 向量库里没有它们 ——
+        // 建图只认真的写进去的行。
+        let ids: Vec<RowId> = self.stored_ids(&vectors, stored_before);
+        if ids.is_empty() {
+            self.flush()?;
+            return Ok(());
+        }
 
         // 2. Select medoid (using optimal centroid-based strategy)
         let medoid_id = self.select_medoid(&ids);
@@ -584,6 +595,8 @@ impl DiskANNIndex {
         debug_log!("[DiskANN] Batch inserting {} vectors...", count);
         let _start = Instant::now();
 
+        let stored_before = self.len();
+
         // 1. Batch write vectors (single fsync at the end)
         let _vector_write_start = Instant::now();
         self.vectors.batch_insert(vectors.to_vec())?;
@@ -596,17 +609,27 @@ impl DiskANNIndex {
             _vector_write_start.elapsed()
         );
 
+        // 🔴 入不了的向量（维度不对、含 NaN）量化时就被拒了, 向量库里没有它们。
+        // 此前入口点直接取向量批次的第一个 id、建图用批次的全部 id: 第一行恰好入不了
+        // 时整次建图报 "Failed to get medoid vector" —— 表的第一行带 NaN 时
+        // `CREATE VECTOR INDEX` 失败, 多行 INSERT 的索引建到一半。没有能入图的行就不建。
+        let ids: Vec<RowId> = self.stored_ids(vectors, stored_before);
+        if ids.is_empty() {
+            *self.total_inserts_since_reorder.write() = 0;
+            self.flush()?;
+            return Ok(count);
+        }
+
         // 2. Update medoid if needed
         {
             let mut medoid = self.medoid.write();
-            if medoid.is_none() && !vectors.is_empty() {
-                *medoid = Some(vectors[0].0);
+            if medoid.is_none() {
+                *medoid = Some(ids[0]);
             }
         }
 
         // 3. Batch build graph
         let _graph_build_start = Instant::now();
-        let ids: Vec<RowId> = vectors.iter().map(|(id, _)| *id).collect();
         self.batch_build_graph(&ids)?;
         debug_log!(
             "[DiskANN] Graph built in {:?}",
@@ -627,6 +650,18 @@ impl DiskANNIndex {
         self.try_auto_reorder()?;
 
         Ok(count)
+    }
+
+    /// 一批里真的在向量库中的 id（建图用）。全都写进去了（最常见）就是批次本身,
+    /// 不逐个去查; 有被拒收的（维度不对、含 NaN）才按向量库过滤。
+    fn stored_ids(&self, vectors: &[(RowId, Vec<f32>)], stored_before: usize) -> Vec<RowId> {
+        let ids: Vec<RowId> = vectors.iter().map(|(id, _)| *id).collect();
+        if self.len() - stored_before >= ids.len() {
+            return ids;
+        }
+        ids.into_iter()
+            .filter(|id| self.vectors.contains(*id))
+            .collect()
     }
 
     /// 🚀 **Batch build graph with SMART strategy** - O(N log L) complexity
@@ -2472,6 +2507,86 @@ impl PassBook {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    /// 索引收不了的向量（含 NaN、维度不对）不进图, 也不拖累建图: 入口点和建图用的 id
+    /// 只取真的写进向量库的行。此前入口点直接取批次的第一个 id、建图用批次的全部 id,
+    /// 第一行恰好收不了时整次建图报 "Failed to get medoid vector"（表的第一行带 NaN 时
+    /// `CREATE VECTOR INDEX` 失败）。
+    #[test]
+    fn build_and_batch_insert_skip_vectors_the_store_rejects() {
+        let dim = 4usize;
+        let vector = |i: f32| vec![i, i * 2.0, i * 3.0, 1.0];
+        // 第一行含 NaN, 中间一行维度不对
+        let mut vectors: Vec<(RowId, Vec<f32>)> =
+            (1..=200u64).map(|i| (i, vector(i as f32))).collect();
+        vectors.insert(0, (999, vec![f32::NAN, 1.0, 2.0, 3.0]));
+        vectors.insert(100, (998, vec![1.0, 2.0]));
+
+        for via_build in [true, false] {
+            let temp_dir = TempDir::new().unwrap();
+            let index =
+                DiskANNIndex::create(temp_dir.path(), dim, VamanaConfig::embedded(dim)).unwrap();
+            if via_build {
+                index.build(vectors.clone()).unwrap();
+            } else {
+                assert_eq!(index.batch_insert(&vectors).unwrap(), vectors.len());
+            }
+            assert_eq!(
+                index.len(),
+                200,
+                "only the storable vectors are in the index"
+            );
+            let medoid = (*index.medoid.read()).expect("medoid set");
+            assert!(
+                index.vectors.get(medoid).is_some(),
+                "the medoid is a stored row"
+            );
+            // 入不了图的两行不在向量库里; 其余每一行拿自己的向量查, 第一个就是自己
+            assert!(
+                index.vectors.get(999).is_none(),
+                "the NaN vector is not stored"
+            );
+            assert!(
+                index.vectors.get(998).is_none(),
+                "the wrong-dimension vector is not stored"
+            );
+            let mut misses = 0;
+            for (id, v) in vectors.iter().filter(|(id, _)| *id < 998) {
+                let nearest = index.search(v, 1).unwrap()[0].0;
+                if nearest != *id {
+                    misses += 1;
+                }
+            }
+            assert_eq!(
+                misses, 0,
+                "every storable row finds itself (via_build={via_build})"
+            );
+        }
+    }
+
+    /// 整批都收不了: 不建图、不报错; 之后的行照常进图
+    #[test]
+    fn a_batch_of_only_rejected_vectors_builds_nothing() {
+        let dim = 4usize;
+        let vectors = vec![
+            (1u64, vec![f32::NAN, 0.0, 0.0, 0.0]),
+            (2u64, vec![0.0, f32::NAN, 0.0, 0.0]),
+        ];
+        for via_build in [true, false] {
+            let temp_dir = TempDir::new().unwrap();
+            let index =
+                DiskANNIndex::create(temp_dir.path(), dim, VamanaConfig::embedded(dim)).unwrap();
+            if via_build {
+                index.build(vectors.clone()).unwrap();
+            } else {
+                index.batch_insert(&vectors).unwrap();
+            }
+            assert_eq!(index.len(), 0);
+            assert!(index.medoid.read().is_none(), "no entry point without rows");
+            index.insert(7, vec![1.0, 2.0, 3.0, 1.0]).unwrap();
+            assert_eq!(index.search(&[1.0, 2.0, 3.0, 1.0], 1).unwrap()[0].0, 7);
+        }
+    }
 
     /// LCG for deterministic pseudo-random vectors in tests.
     struct Lcg(u64);

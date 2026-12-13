@@ -725,6 +725,12 @@ impl SQ8Vectors {
     }
 
     /// Get all live vector IDs — complete and deterministic (sorted).
+    /// 这一行在不在向量库里（内存里的偏移表查一下, 不读盘）。`insert` 对维度不对、含
+    /// NaN 的向量返回错误, 调用方据此知道批次里哪些行真的写进去了。
+    pub fn contains(&self, row_id: RowId) -> bool {
+        self.lookup_offset(row_id).is_some()
+    }
+
     pub fn ids(&self) -> Vec<RowId> {
         let mut ids: Vec<RowId> = self.offsets.read().keys().copied().collect();
         ids.sort_unstable();

@@ -26401,9 +26401,25 @@ impl QueryExecutor {
             column,
             crate::database::index_metadata::IndexType::Vector,
         );
-        let use_index = index_name
+        let mut use_index = index_name
             .as_ref()
             .is_some_and(|n| self.db.has_vector_index(n));
+        if let Some(index_name) = index_name.as_ref().filter(|_| use_index) {
+            // 🔴 与 `ORDER BY emb <-> q` 同一个新鲜度护栏: 索引里缺的行多了就走精确
+            // 近邻。此前这条路径只要索引存在就用它, 缺的行在 `KNN_SEARCH` 的结果里
+            // 直接不出现 —— 同一张表上 `ORDER BY emb <-> q` 退化成了全表精确扫,
+            // `WHERE KNN_SEARCH(…)` 却照旧少行。
+            if let Some((built, unindexed, missed, false)) =
+                self.vector_index_freshness(index_name, table_name, column, 0)
+            {
+                crate::debug_log!(
+                    "[B3] vector index '{index_name}' stale: built={built} \
+                     unindexed>={unindexed} → exact KNN for this query + background rebuild"
+                );
+                self.rebuild_vector_index_in_background(index_name, (built, missed));
+                use_index = false;
+            }
+        }
         if let Some(index_name) = index_name.as_ref().filter(|_| use_index) {
             // 🔴 维度校验（同 `ORDER BY emb <->` 路径）: 维错的查询明确报错，不是
             // 静默的空结果。
@@ -28312,6 +28328,83 @@ impl QueryExecutor {
         }))
     }
 
+    /// 🔴 新鲜度护栏的判定: 向量索引里缺的行多不多。返回 `(索引里的向量数, 缺的行数
+    /// 的下界, 喂索引失败的次数, 新鲜)`; `None` = 判不了（取不到索引或表）。
+    ///
+    /// "缺的行"= 表里有向量、却不在索引里的行。两个来源各算一个下界, 取大的:
+    ///
+    /// - **喂索引失败的次数**: 写路径把这类错误吞掉只打日志（`crud.rs` 里
+    ///   `update_vector` / `delete_vector` / `batch_insert_vectors` 的调用处）。
+    /// - **表侧下界**: 段里"非 NULL、未删除"的向量条目数, 减去可能盖住旧条目的新条目数
+    ///   （被 UPDATE / DELETE 盖住的旧版本在段里仍然是个没标删除的条目）, 再减去索引里
+    ///   的向量数。整批行没进索引（某个写入路径根本没喂索引）由它兜底。
+    ///
+    /// 此前这里拿"各段行数之和 − 索引里的向量数"当缺的行数。没有 NULL 向量、也没删过
+    /// 改过的表上它恰好是对的; 但没有向量的行永远入不了图, 墓碑和被盖住的旧版本各算
+    /// 一行 —— 删掉或改掉 5% 的行、或者 5% 的行没有向量之后, 每条查询都判成不新鲜:
+    /// 全表精确扫, 再触发一次后台全量重建（重建期间拿着索引的写锁, 其间到达的查询
+    /// 和单行写入都等它）。实测 2 万行、10% 没有向量: 5 条查询 5 次重建, 重建期间的
+    /// 一条查询 3.3 秒才返回（平时 0.8 ms）。
+    ///
+    /// `rows` 是调用方量到的表行数（各段行数之和, 含墓碑）, 只在判不了表侧时拿来顶替。
+    /// 阈值的分母是"索引里的 + 缺的" —— 表里带向量的行数的估计。此前拿各段行数之和当
+    /// 分母: 删掉九成的表, 阈值虚高到活行数的一半, 真缺了一半的行也判成新鲜。
+    fn vector_index_freshness(
+        &self,
+        index_name: &str,
+        table: &str,
+        column: &str,
+        rows: usize,
+    ) -> Option<(usize, usize, u64, bool)> {
+        let ratio: f64 = std::env::var("MOTE_VEC_REBUILD_RATIO")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.05);
+        // 判不了表侧（没有列存、向量列被压缩过）时退回按行数估: 各段行数之和 − 索引里的向量数
+        let (live_lower, built, missed) =
+            match self.db.vector_index_coverage(index_name, table, column) {
+                Some(coverage) => coverage,
+                None => (rows, self.db.vector_index_len(index_name)?, 0),
+            };
+        let from_table = live_lower.saturating_sub(built);
+        let unindexed = from_table.max(missed as usize);
+        // 分母 = 表里带向量的行数的估计: 索引里的 + 缺的
+        let live = (built + unindexed).max(1);
+        let fresh = (unindexed as f64) <= ratio * live as f64;
+        crate::trace_plan!(
+            "knn_freshness",
+            "built={built} live_lower={live_lower} missed={missed} unindexed={unindexed} ratio={ratio} fresh={fresh}"
+        );
+        Some((built, unindexed, missed, fresh))
+    }
+
+    /// 不新鲜的索引在后台整个重建一次。同一个状态（索引里的向量数, 喂索引失败的次数）
+    /// 只建一次（见 [`crate::database::MoteDB::maybe_spawn_vector_rebuild`]）。
+    fn rebuild_vector_index_in_background(&self, index_name: &str, state: (usize, u64)) {
+        // 维度/度量从注册表取（与 DDL 路径同源）。
+        let dim = self
+            .db
+            .index_registry
+            .resolve_index_name(index_name)
+            .and_then(|(t, c)| {
+                let schema = self.db.get_table_schema(&t).ok()?;
+                let pos = schema.get_column_position(&c)?;
+                match schema.columns.get(pos)?.col_type {
+                    crate::types::ColumnType::Tensor(d) => Some(d),
+                    _ => None,
+                }
+            });
+        // Some("cosine") → cosine; Some("") → L2（默认）。
+        let metric = self
+            .db
+            .vector_index_metric(index_name)
+            .filter(|m| m == "cosine");
+        if let Some(dim) = dim {
+            self.db
+                .maybe_spawn_vector_rebuild(index_name, dim, metric, state);
+        }
+    }
+
     /// Execute SELECT using vector ORDER BY optimization
     fn execute_vector_order_by_plan(
         &self,
@@ -28394,54 +28487,29 @@ impl QueryExecutor {
                 live_rows_probe.unwrap_or(0)
             );
             has_index && live_rows_probe.is_some_and(|rows| rows >= index_min_rows) && {
-                // 🔒 B3 新鲜度护栏（0.18）: 增量未入图占比超阈值 → 该
-                // 查询降级暴力精确扫（正确性优先; 中小规模还更快——
-                // 20K 实测暴力 968µs vs 图路径 3171µs），并触发后台
-                // 全量重建。图候选缺失在 rerank 后不可恢复，memtable
-                // 合并只兜得住部分 stranded 形状（实测增量窗口 p50
-                // 掉到 0.9、min 0.7）。阈值 env MOTE_VEC_REBUILD_RATIO
-                // （代码默认 0.05，自引入起即如此; 原注释与设计稿写的 0.2
-                // 与代码不符，以代码为准）。
-                let rows = live_rows_probe.unwrap_or(0);
-                let built = self.db.vector_index_len(&index_name).unwrap_or(0);
-                let unindexed = rows.saturating_sub(built);
-                let ratio: f64 = std::env::var("MOTE_VEC_REBUILD_RATIO")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(0.05);
-                let fresh = (unindexed as f64) <= ratio * rows.max(1) as f64;
-                crate::trace_plan!(
-                    "knn_freshness",
-                    "built={built} unindexed={unindexed} ratio={ratio} fresh={fresh}"
-                );
-                if !fresh {
-                    crate::debug_log!(
-                        "[B3] vector index '{index_name}' stale: live={rows} built={built} \
-                             → brute for this query + background rebuild"
-                    );
-                    // 维度/度量从注册表取（与 DDL 路径同源）。
-                    let dim = self
-                        .db
-                        .index_registry
-                        .resolve_index_name(&index_name)
-                        .and_then(|(t, c)| {
-                            let schema = self.db.get_table_schema(&t).ok()?;
-                            let pos = schema.get_column_position(&c)?;
-                            match schema.columns.get(pos)?.col_type {
-                                crate::types::ColumnType::Tensor(d) => Some(d),
-                                _ => None,
-                            }
-                        });
-                    // Some("cosine") → cosine; Some("") → L2（默认）。
-                    let metric = self
-                        .db
-                        .vector_index_metric(&index_name)
-                        .filter(|m| m == "cosine");
-                    if let Some(dim) = dim {
-                        self.db.maybe_spawn_vector_rebuild(&index_name, dim, metric);
+                // 🔒 B3 新鲜度护栏（0.18）: 索引里缺的行占比超阈值 → 该查询降级暴力
+                // 精确扫（正确性优先; 中小规模还更快——20K 实测暴力 968µs vs 图路径
+                // 3171µs），并触发后台全量重建。图候选缺失在 rerank 后不可恢复,
+                // memtable 合并只兜得住写缓冲里的行。缺多少行见
+                // `vector_index_freshness`; 阈值 env MOTE_VEC_REBUILD_RATIO（代码默认
+                // 0.05，自引入起即如此; 原注释与设计稿写的 0.2 与代码不符）。
+                match self.vector_index_freshness(
+                    &index_name,
+                    &plan.table,
+                    &plan.column,
+                    live_rows_probe.unwrap_or(0),
+                ) {
+                    Some((_, _, _, true)) => true,
+                    Some((built, unindexed, missed, false)) => {
+                        crate::debug_log!(
+                            "[B3] vector index '{index_name}' stale: built={built} \
+                             unindexed>={unindexed} → brute for this query + background rebuild"
+                        );
+                        self.rebuild_vector_index_in_background(&index_name, (built, missed));
+                        false
                     }
+                    None => false,
                 }
-                fresh
             }
         };
         // 🔑 J3 filtered vector search: the WHERE predicate applies AFTER the

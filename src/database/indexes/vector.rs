@@ -9,7 +9,91 @@ use crate::types::{RowId, Value};
 use crate::{Result, StorageError};
 use parking_lot::RwLock;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+
+/// 🔴 每个向量索引的健康记账（SQL 执行器的新鲜度护栏用）。
+///
+/// `missed`: 自上一次（重）建以来，写路径喂这个索引失败的次数。这类错误写路径只打
+/// 日志（`crud.rs`），行在表里、不在索引里 —— 这正是护栏要找的"该在索引里却不在的行"。
+/// `rebuilt_for`: 上一次后台重建是为哪个状态（索引里的向量数, 喂索引失败的次数）发起的。
+/// `unindexable`: 入不了图的行（向量含 NaN、维度不对, 索引量化时拒收）——
+/// 上一次建图时扫描到的 row id。这些行在表里, 却不会出现在索引里。
+#[derive(Default)]
+pub(crate) struct VectorIndexHealth {
+    missed: dashmap::DashMap<String, AtomicU64>,
+    unindexable:
+        std::sync::Mutex<std::collections::HashMap<String, std::collections::HashSet<RowId>>>,
+    rebuilt_for: std::sync::Mutex<std::collections::HashMap<String, (usize, u64)>>,
+}
+
+impl VectorIndexHealth {
+    /// 上一次后台重建是为哪个状态（索引里的向量数, 喂索引失败的次数）发起的; 本进程里
+    /// 没重建过就是 `None`
+    pub(crate) fn rebuilt_for(&self, index_name: &str) -> Option<(usize, u64)> {
+        self.rebuilt_for.lock().ok()?.get(index_name).copied()
+    }
+
+    /// 上一次建图时入不了图的行数
+    pub(crate) fn unindexable_count(&self, index_name: &str) -> usize {
+        self.unindexable
+            .lock()
+            .ok()
+            .and_then(|m| m.get(index_name).map(|ids| ids.len()))
+            .unwrap_or(0)
+    }
+
+    /// 建图完成: 记下这一次扫描到、索引没收的行（替换上一次的）
+    pub(crate) fn set_unindexable(&self, index_name: &str, ids: std::collections::HashSet<RowId>) {
+        if let Ok(mut map) = self.unindexable.lock() {
+            map.insert(index_name.to_string(), ids);
+        }
+    }
+
+    /// 多行写入的一批向量里哪些行入不了图（量化拒收: 维度不对、含 NaN）
+    pub(crate) fn unindexable_in_batch(
+        dimension: usize,
+        vectors: &[(RowId, Vec<f32>)],
+    ) -> std::collections::HashSet<RowId> {
+        vectors
+            .iter()
+            .filter(|(_, v)| v.len() != dimension || v.iter().any(|f| f.is_nan()))
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// 一批向量里入不了图的行记下来; 这一批里收得了的行不再算（原来入不了图的, 比如
+    /// 向量从 NaN 改成了正常值）
+    pub(crate) fn note_batch(
+        &self,
+        index_name: &str,
+        batch: &[(RowId, Vec<f32>)],
+        unindexable: std::collections::HashSet<RowId>,
+    ) {
+        let _ = self.unindexable.lock().map(|mut map| {
+            let entry = map.entry(index_name.to_string()).or_default();
+            for (id, _) in batch {
+                entry.remove(id);
+            }
+            entry.extend(unindexable);
+        });
+    }
+
+    /// 这一行进了索引（单行写入喂成功了）: 不再算入不了图的
+    pub(crate) fn remove_unindexable(&self, index_name: &str, row_id: RowId) {
+        if let Ok(mut map) = self.unindexable.lock() {
+            if let Some(ids) = map.get_mut(index_name) {
+                ids.remove(&row_id);
+            }
+        }
+    }
+
+    pub(crate) fn note_rebuilt_for(&self, index_name: &str, state: (usize, u64)) {
+        if let Ok(mut map) = self.rebuilt_for.lock() {
+            map.insert(index_name.to_string(), state);
+        }
+    }
+}
 
 #[cfg(test)]
 mod opts_tests {
@@ -92,6 +176,278 @@ mod opts_tests {
         // 同一个索引名、不带旋钮重建: 不继承上一个的旋钮
         db.create_vector_index_with("vi", 4, None, &[]).unwrap();
         assert_eq!(knobs(&db).2, 300, "recreated with the default search_list");
+    }
+}
+
+/// 新鲜度护栏看到的三个数（[`MoteDB::vector_index_coverage`]）。0.18.6 的护栏拿"表的
+/// 活行数"当"该在索引里的向量数": emb 为 NULL 的行、DELETE 留下的墓碑、UPDATE 盖住的
+/// 旧版本都被算成"该在索引里却不在"，表里一有这种行，每条查询都判索引不新鲜 ——
+/// 退回全表暴力扫，再触发一次后台全量重建。
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+    use crate::database::index_metadata::{IndexMetadata, IndexType};
+    use crate::types::{ArcVec, ColumnDef, ColumnType, TableSchema, Value};
+
+    const N: usize = 200;
+
+    /// 第 `i` 行的向量: 相邻两行相距 4，自己离自己是 0
+    fn vector(i: usize) -> Value {
+        Value::Vector(ArcVec::new(vec![i as f32 * 4.0, 1.0, 0.0, 0.0]))
+    }
+
+    fn row(i: usize) -> Vec<Value> {
+        vec![Value::Integer(i as i64), vector(i)]
+    }
+
+    /// 表 `v (id, emb)`, `N` 行; 第 `i` 行给 `None` 就是 emb = NULL。建好索引 `vi`
+    fn seeded(
+        path: &std::path::Path,
+        emb: impl Fn(usize) -> Option<Value>,
+    ) -> (MoteDB, Vec<RowId>) {
+        let db = MoteDB::create(path).unwrap();
+        db.create_table(TableSchema::new(
+            "v".to_string(),
+            vec![
+                ColumnDef::new("id".to_string(), ColumnType::Integer, 0),
+                ColumnDef::new("emb".to_string(), ColumnType::Tensor(4), 1),
+            ],
+        ))
+        .unwrap();
+        let mut row_ids = Vec::with_capacity(N);
+        for i in 0..N {
+            let value = emb(i).unwrap_or(Value::Null);
+            row_ids.push(
+                db.insert_row_to_table("v", vec![Value::Integer(i as i64), value])
+                    .unwrap(),
+            );
+        }
+        db.index_registry
+            .register(IndexMetadata::new(
+                "vi".to_string(),
+                "v".to_string(),
+                "emb".to_string(),
+                IndexType::Vector,
+            ))
+            .unwrap();
+        db.create_vector_index_with("vi", 4, None, &[]).unwrap();
+        (db, row_ids)
+    }
+
+    /// (表里带向量的活行数的下界, 索引里的向量数, 喂索引失败的次数)
+    fn coverage(db: &MoteDB) -> (usize, usize, u64) {
+        db.vector_index_coverage("vi", "v", "emb")
+            .expect("a plain vector column has a readable NULL bitmap")
+    }
+
+    /// 活行数的上界（护栏留有余量的那一侧; 永远 ≥ 下界）
+    fn upper_bound(db: &MoteDB) -> usize {
+        let store = db.col_segment_stores.get("v").unwrap();
+        store.value().vector_live_bounds(1).unwrap().0
+    }
+
+    /// 写缓冲落成新段, 不合并: 旧段里的旧版本、新段里的墓碑都还在 —— 自动刷盘之后、
+    /// 下一次合并之前表就是这个样子
+    fn flush_without_merge(db: &MoteDB) {
+        let store = db.get_col_segment_store("v").unwrap();
+        store.flush_buffer().unwrap();
+        assert_eq!(
+            store.segment_count(),
+            2,
+            "buffer flushed into a second segment"
+        );
+    }
+
+    fn assert_fresh(db: &MoteDB, live: usize, what: &str) {
+        let (lower, built, missed) = coverage(db);
+        let upper = upper_bound(db);
+        assert!(upper >= lower, "{what}: upper {upper} < lower {lower}");
+        assert_eq!(built, live, "{what}: vectors in the index");
+        assert_eq!(missed, 0, "{what}: failed index writes");
+        assert_eq!(
+            lower, built,
+            "{what}: the guard must not see rows that are not in the index"
+        );
+    }
+
+    #[test]
+    fn null_vectors_are_not_unindexed_rows() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("nulls.mote");
+        // 每 4 行一个 NULL: 表有 200 行, 索引里该有 150 个向量
+        let (db, _) = seeded(&path, |i| (i % 4 != 0).then(|| vector(i)));
+        assert_eq!(upper_bound(&db), 150, "NULL emb is not a vector");
+        assert_fresh(&db, 150, "a quarter of the rows have NULL emb");
+    }
+
+    #[test]
+    fn deleted_rows_are_not_unindexed_rows() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("deleted.mote");
+        let (db, row_ids) = seeded(&path, |i| Some(vector(i)));
+        // 单行 DELETE: 表里留下墓碑, 索引里少 50 个向量
+        for (i, &rid) in row_ids.iter().enumerate().take(50) {
+            db.delete_row_from_table("v", rid, row(i)).unwrap();
+        }
+        assert_fresh(&db, 150, "tombstones in the write buffer");
+        // 落成段: 墓碑是新段里标了删除的条目, 旧段里的条目原样还在
+        flush_without_merge(&db);
+        assert_eq!(
+            upper_bound(&db),
+            200,
+            "the base segment still holds every entry"
+        );
+        assert_fresh(&db, 150, "tombstones in a newer segment");
+    }
+
+    #[test]
+    fn updated_rows_are_not_unindexed_rows() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("updated.mote");
+        let (db, row_ids) = seeded(&path, |i| Some(vector(i)));
+        // 单行 UPDATE 换向量: 索引里还是 200 个, 表里多出 50 个盖住旧版本的新条目
+        for i in 0..50 {
+            let mut new_row = row(i);
+            new_row[1] = Value::Vector(ArcVec::new(vec![i as f32 * 4.0, 2.0, 0.0, 0.0]));
+            db.update_row_in_table("v", row_ids[i], row(i), new_row)
+                .unwrap();
+        }
+        assert_eq!(
+            upper_bound(&db),
+            250,
+            "superseded versions stay until a merge"
+        );
+        assert_fresh(&db, 200, "new versions in the write buffer");
+        flush_without_merge(&db);
+        assert_eq!(upper_bound(&db), 250);
+        assert_fresh(&db, 200, "new versions in a newer segment");
+    }
+
+    #[test]
+    fn rows_removed_from_the_index_are_a_gap() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("gap.mote");
+        let (db, row_ids) = seeded(&path, |i| Some(vector(i)));
+        // 行还在表里、只是从索引里摘掉（写路径喂索引失败就是这个样子）
+        for &rid in &row_ids[..30] {
+            assert!(db.delete_vector(rid, "vi").unwrap());
+        }
+        let (lower, built, missed) = coverage(&db);
+        assert_eq!((lower, built, missed), (200, 170, 0));
+        assert_eq!(lower.saturating_sub(built), 30, "the guard sees the gap");
+        // 摘掉的行再删掉（表里也没有了）: 没有缺口
+        for (i, &rid) in row_ids.iter().enumerate().take(30) {
+            db.delete_row_from_table("v", rid, row(i)).unwrap();
+        }
+        assert_fresh(&db, 170, "the rows are gone from the table too");
+    }
+
+    #[test]
+    fn failed_index_writes_are_counted_until_the_next_rebuild() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("failed.mote");
+        let (db, row_ids) = seeded(&path, |i| Some(vector(i)));
+        assert_eq!(coverage(&db).2, 0);
+        // 维度不对, 索引不收: 行在表里, 向量却没换进去
+        assert!(db.update_vector(row_ids[7], "vi", &[1.0, 2.0]).is_err());
+        assert_eq!(coverage(&db).2, 1);
+        // 重建一次就从表里把所有向量读回来了
+        db.create_vector_index_with("vi", 4, None, &[]).unwrap();
+        assert_eq!(coverage(&db).2, 0, "a rebuilt index has no failed writes");
+    }
+
+    #[test]
+    fn rows_the_index_cannot_hold_are_not_a_gap() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("nan.mote");
+        // 每 10 行一个含 NaN 的向量（200 行里 20 行）: 索引的量化拒收, 行留在表里
+        let (db, row_ids) = seeded(&path, |i| {
+            Some(if i % 10 == 0 {
+                Value::Vector(ArcVec::new(vec![f32::NAN, 1.0, 0.0, 0.0]))
+            } else {
+                vector(i)
+            })
+        });
+        let (lower, expected, missed) = coverage(&db);
+        assert_eq!(db.vector_index_len("vi"), Some(180));
+        assert_eq!((lower, expected, missed), (200, 180 + 20, 0));
+        // 一行改回正常的向量: 回到索引里, 不再算入不了图的
+        db.update_row_in_table(
+            "v",
+            row_ids[10],
+            vec![
+                Value::Integer(10),
+                Value::Vector(ArcVec::new(vec![f32::NAN, 1.0, 0.0, 0.0])),
+            ],
+            row(10),
+        )
+        .unwrap();
+        assert_eq!(db.vector_index_len("vi"), Some(181));
+        assert_eq!(coverage(&db), (200, 181 + 19, 0));
+        // 一行入不了图的删掉: 表和"该有的"一起少
+        db.delete_row_from_table(
+            "v",
+            row_ids[20],
+            vec![
+                Value::Integer(20),
+                Value::Vector(ArcVec::new(vec![f32::NAN, 1.0, 0.0, 0.0])),
+            ],
+        )
+        .unwrap();
+        assert_eq!(coverage(&db), (199, 181 + 18, 0));
+    }
+
+    #[test]
+    fn a_rebuild_is_not_repeated_for_an_unchanged_index() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("rebuild.mote");
+        let (db, row_ids) = seeded(&path, |i| Some(vector(i)));
+        for &rid in &row_ids[..30] {
+            db.delete_vector(rid, "vi").unwrap();
+        }
+        let db = Arc::new(db);
+        assert_eq!(db.vector_index_health.rebuilt_for("vi"), None);
+
+        // 等后台重建跑完
+        let settle = |db: &MoteDB| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while db.vector_rebuild_in_progress() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "rebuild did not finish"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+
+        db.maybe_spawn_vector_rebuild("vi", 4, None, (170, 0));
+        settle(&db);
+        assert_eq!(
+            db.vector_index_health.rebuilt_for("vi"),
+            Some((170, 0)),
+            "recorded as (vectors in the index, failed writes)"
+        );
+        assert_eq!(
+            db.vector_index_len("vi"),
+            Some(200),
+            "the rebuild restores the rows"
+        );
+
+        // 状态没变: 修不好的"不新鲜"不会再让每条查询都重建一次
+        db.maybe_spawn_vector_rebuild("vi", 4, None, (170, 0));
+        assert!(
+            !db.vector_rebuild_in_progress(),
+            "no second rebuild was started"
+        );
+        assert_eq!(db.vector_index_health.rebuilt_for("vi"), Some((170, 0)));
+
+        // 状态变了才值得再建: 索引里的向量数（写入、删除）, 或者喂索引又失败了一次
+        db.maybe_spawn_vector_rebuild("vi", 4, None, (170, 1));
+        settle(&db);
+        assert_eq!(db.vector_index_health.rebuilt_for("vi"), Some((170, 1)));
+        db.maybe_spawn_vector_rebuild("vi", 4, None, (200, 1));
+        settle(&db);
+        assert_eq!(db.vector_index_health.rebuilt_for("vi"), Some((200, 1)));
     }
 }
 
@@ -257,18 +613,46 @@ impl MoteDB {
         // 🚀 方案B：使用scan_range高性能扫描
         // Resolve table_name and column_name from index_registry (supports custom names)
         let resolved = self.index_registry.resolve_index_name(name);
-        let (table_name, column_name): (&str, String) = match &resolved {
-            Some((t, c)) => (t.as_str(), c.clone()),
+        let (table_name, column_name): (String, String) = match resolved {
+            Some((t, c)) => (t, c),
             None => {
-                // Fallback: parse "table_column" format
-                let parts: Vec<&str> = name.split('_').collect();
-                if parts.len() >= 2 {
-                    (parts[0], parts[1..].join("_"))
-                } else {
-                    return Ok(());
+                // 没登记过的名字 —— Rust 的 create_vector_index。按 "{表}_{列}" 对现有的
+                // 向量列认一遍, 认出来就登记（SQL 的 CREATE VECTOR INDEX 在调到这里之前
+                // 已经登记了）。此前不登记: SHOW INDEXES 看不到这个索引, DROP INDEX 报
+                // "not found", DROP TABLE 不清理, 重开时 WAL 重放触发的重建只认登记项;
+                // 度量只在登记项里 —— cosine 的索引重开之后按欧氏距离排。表名取最长
+                // 的那一个（表名里可以带下划线）。
+                match self.resolve_index_target(
+                    name,
+                    Some(|ct| matches!(ct, crate::types::ColumnType::Tensor(_))),
+                ) {
+                    Some((table, column, _)) => {
+                        let mut metadata = crate::database::index_metadata::IndexMetadata::new(
+                            name.to_string(),
+                            table.clone(),
+                            column.clone(),
+                            crate::database::index_metadata::IndexType::Vector,
+                        );
+                        metadata.metric = metric.map(str::to_string);
+                        if let Err(e) = self.index_registry.register(metadata) {
+                            self.vector_indexes.remove(name);
+                            return Err(e);
+                        }
+                        (table, column)
+                    }
+                    // 认不出来: 照以前的写法按第一个下划线切开; 没有下划线就什么都不做
+                    None => {
+                        let parts: Vec<&str> = name.split('_').collect();
+                        if parts.len() >= 2 {
+                            (parts[0].to_string(), parts[1..].join("_"))
+                        } else {
+                            return Ok(());
+                        }
+                    }
                 }
             }
         };
+        let (table_name, column_name) = (table_name.as_str(), column_name.as_str());
 
         // 获取列在schema中的位置
         if let Ok(schema) = self.table_registry.get_table(table_name) {
@@ -297,6 +681,31 @@ impl MoteDB {
                         Err(e) => {
                             let _ = e;
                         } // columnar read failed, fall through
+                    }
+                }
+
+                // 🔴 0.18.7: 表里有不止一段时 `columnar_sstables` 里没有这张表（见
+                // sync_col_segment_to_sstables）—— 直接按段读向量列: 每段整列解码一次、
+                // 每个 key 只取最新版本、跳过墓碑。以前走到这里的表已经被上面那次
+                // sync 整表合并过, 建一个索引重写一遍全表。
+                if vectors_to_index.is_empty() {
+                    if let Some(store) = self.col_segment_stores.get(table_name) {
+                        let _ = store.flush_buffer();
+                        for (key, row) in
+                            store.scan_projected_filtered(None, &[col_position], &|_| true)
+                        {
+                            if let Some(crate::types::Value::Vector(vec_data)) = row.first() {
+                                vectors_to_index.push((
+                                    (key & 0xFFFFFFFF) as RowId,
+                                    vec_data.as_slice().to_vec(),
+                                ));
+                            }
+                        }
+                        debug_log!(
+                            "[create_vector_index] segment path: {} vectors in {:?}",
+                            vectors_to_index.len(),
+                            start_time.elapsed()
+                        );
                     }
                 }
 
@@ -339,7 +748,17 @@ impl MoteDB {
                     );
 
                     let build_time = std::time::Instant::now();
+                    // 🔴 索引收不了的向量: 维度不对、含 NaN（量化拒收）。这些行留在表
+                    // 里、不进图 —— 记下来, 新鲜度护栏不再把它们当成"该在索引里却不在
+                    // 的行"（否则这样的行超过 5% 时每条查询都判不新鲜）
+                    let unindexable =
+                        VectorIndexHealth::unindexable_in_batch(dimension, &vectors_to_index);
                     index_arc.write().batch_insert(&vectors_to_index)?;
+                    self.vector_index_health.set_unindexable(name, unindexable);
+                    // 🔴 新图是从表建出来的: 之前记下的喂索引失败都不再作数
+                    self.vector_index_health
+                        .missed
+                        .insert(name.to_string(), AtomicU64::new(0));
                     debug_log!(
                         "[create_vector_index] 批量建索引完成！耗时 {:?}",
                         build_time.elapsed()
@@ -424,6 +843,52 @@ impl MoteDB {
         all_flushed
     }
 
+    /// 🔴 喂向量索引失败记一笔（见 [`VectorIndexHealth`]）。
+    fn note_vector_index_miss(&self, index_name: &str) {
+        if let Some(count) = self.vector_index_health.missed.get(index_name) {
+            count.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.vector_index_health
+                .missed
+                .insert(index_name.to_string(), AtomicU64::new(1));
+        }
+    }
+
+    /// 🔴 新鲜度护栏用的三个数: 表里带向量的活行数的下界（见
+    /// [`crate::storage::col_segment::ColSegmentStore::vector_live_bounds`]）、索引里
+    /// **该有**的向量数（已有的 + 入不了图的）、喂索引失败的次数。表没有列存、或者向量列被压缩过（读不了 NULL 位图）时
+    /// 返回 `None`, 调用方退回按行数估。
+    pub(crate) fn vector_index_coverage(
+        &self,
+        index_name: &str,
+        table_name: &str,
+        column: &str,
+    ) -> Option<(usize, usize, u64)> {
+        let position = self
+            .table_registry
+            .get_table(table_name)
+            .ok()?
+            .columns
+            .iter()
+            .find(|c| c.name == column)?
+            .position;
+        let store = self
+            .col_segment_stores
+            .get(table_name)
+            .map(|e| Arc::clone(e.value()))?;
+        let (upper, newer) = store.vector_live_bounds(position)?;
+        Some((
+            upper.saturating_sub(newer),
+            self.vector_index_len(index_name)?
+                + self.vector_index_health.unindexable_count(index_name),
+            self.vector_index_health
+                .missed
+                .get(index_name)
+                .map(|c| c.load(Ordering::Relaxed))
+                .unwrap_or(0),
+        ))
+    }
+
     /// Update vector for a row
     ///
     /// # Example
@@ -442,10 +907,20 @@ impl MoteDB {
         // fail with "already exists".
         {
             let guard = index_ref.value().write();
-            if !guard.update(row_id, vector.to_vec())? {
-                guard.insert(row_id, vector.to_vec())?;
+            let updated = guard.update(row_id, vector.to_vec());
+            if updated.is_err() {
+                self.note_vector_index_miss(index_name);
+            }
+            if !updated? {
+                if let Err(e) = guard.insert(row_id, vector.to_vec()) {
+                    self.note_vector_index_miss(index_name);
+                    return Err(e);
+                }
             }
         }
+        // 这一行现在在索引里（原来入不了图的, 比如向量从 NaN 改成了正常值）
+        self.vector_index_health
+            .remove_unindexable(index_name, row_id);
         Ok(())
     }
 
@@ -460,8 +935,14 @@ impl MoteDB {
             StorageError::Index(format!("Vector index '{}' not found", index_name))
         })?;
 
-        let deleted = index_ref.value().write().delete(row_id)?;
-        Ok(deleted)
+        let deleted = index_ref.value().write().delete(row_id);
+        if deleted.is_err() {
+            self.note_vector_index_miss(index_name);
+        }
+        // 行删掉了（不论它原来在不在索引里）: 不再算入不了图的
+        self.vector_index_health
+            .remove_unindexable(index_name, row_id);
+        deleted
     }
 
     /// Batch update vectors for multiple rows (optimized)
@@ -488,8 +969,17 @@ impl MoteDB {
             StorageError::Index(format!("Vector index '{}' not found", index_name))
         })?;
 
-        let count = index_ref.value().write().batch_insert(&vectors)?;
-        Ok(count)
+        // 🔴 索引收不了的向量（维度不对、含 NaN）被量化拒收: 行留在表里、不进图 ——
+        // 记下来, 新鲜度护栏不再把它们当成"该在索引里却不在的行"
+        let dimension = index_ref.value().read().dimension();
+        let unindexable = VectorIndexHealth::unindexable_in_batch(dimension, &vectors);
+        self.vector_index_health
+            .note_batch(index_name, &vectors, unindexable);
+        let count = index_ref.value().write().batch_insert(&vectors);
+        if count.is_err() {
+            self.note_vector_index_miss(index_name);
+        }
+        count
     }
 
     /// Batch insert vectors (alias for batch_update_vectors)

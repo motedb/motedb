@@ -219,6 +219,8 @@ pub struct MoteDB {
     is_pipeline_active: Arc<AtomicBool>,
     /// 🔒 B3: 向量索引后台重建进行中（同一时刻至多一个; 单例防抖）。
     vector_rebuild_active: Arc<AtomicBool>,
+    /// 🔴 每个向量索引的健康记账: 喂索引失败的次数、后台重建的去重。
+    pub(crate) vector_index_health: Arc<crate::database::indexes::vector::VectorIndexHealth>,
 
     /// Async index build pipeline: sender (None if pipeline disabled)
     index_build_tx: Option<std::sync::mpsc::Sender<IndexBuildBatch>>,
@@ -658,6 +660,7 @@ impl MoteDB {
             is_flushing: Arc::new(AtomicBool::new(false)),
             is_pipeline_active: Arc::new(AtomicBool::new(false)),
             vector_rebuild_active: Arc::new(AtomicBool::new(false)),
+            vector_index_health: Arc::new(Default::default()),
             pending_index_batches: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             index_build_errors: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             flush_errors: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -942,6 +945,7 @@ impl MoteDB {
             is_flushing: self.is_flushing.clone(),
             is_pipeline_active: self.is_pipeline_active.clone(), // shared — clones see true when pipeline runs
             vector_rebuild_active: self.vector_rebuild_active.clone(),
+            vector_index_health: self.vector_index_health.clone(),
             pending_index_batches: self.pending_index_batches.clone(),
             checkpoint_mutex: self.checkpoint_mutex.clone(),
             is_closed: self.is_closed.clone(),
@@ -1500,6 +1504,21 @@ impl MoteDB {
             // Not fatal — indexes can be rebuilt, but user should be warned
         }
 
+        // 🔴 0.18.7: 0.18.6 及更早的 Rust API（create_column_index / create_vector_index /
+        // create_text_index）建索引不登记。`indexes/` 里有文件、登记表里没有的, 名字认得出
+        // 表和列的就补上登记项 —— 之后 SHOW INDEXES / DROP INDEX / DROP TABLE / WAL 重放
+        // 之后的重建都对它生效。只读模式不补（登记要写元数据）。
+        let adopted_indexes: Vec<(String, crate::database::index_metadata::IndexType)> =
+            if config.read_only || config.strict_clean_open {
+                Vec::new()
+            } else {
+                crate::database::index_metadata::adopt_unregistered_indexes(
+                    &indexes_dir,
+                    &index_registry,
+                    &table_registry,
+                )
+            };
+
         // Load existing vector indexes (using metric from registry)
         let vector_indexes = Self::load_vector_indexes(&db_path, &index_registry)?;
 
@@ -1640,6 +1659,7 @@ impl MoteDB {
             is_flushing: Arc::new(AtomicBool::new(false)),
             is_pipeline_active: Arc::new(AtomicBool::new(false)),
             vector_rebuild_active: Arc::new(AtomicBool::new(false)),
+            vector_index_health: Arc::new(Default::default()),
             pending_index_batches: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             index_build_errors: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             flush_errors: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -2142,7 +2162,12 @@ impl MoteDB {
                     // non-empty table — rebuild from source (empty table →
                     // populate is a cheap no-op, so this is self-healing).
                     let loaded_empty = arc.stats().total_row_ids == 0;
-                    if !replayed_tables.contains(&table) && !loaded_empty {
+                    // 这次打开才补上登记项的列索引: 没人替它做过"重放之后重建",
+                    // 不论这次重放与否都按表重建一遍（一次性的, 补完登记项就落盘了）
+                    let adopted = adopted_indexes.iter().any(|(n, k)| {
+                        n == &name && *k == crate::database::index_metadata::IndexType::Column
+                    });
+                    if !replayed_tables.contains(&table) && !loaded_empty && !adopted {
                         continue;
                     }
                     if let Err(e) = db.populate_column_index(&arc, &table, &column) {
@@ -2217,7 +2242,19 @@ impl MoteDB {
                                 != crate::index::text_fts::TextFTSIndex::TOKENIZER_STAMP
                         })
                         .unwrap_or(false);
-                    if !replayed_tables.contains(&table) && !corrupt && !stale && !tokenizer_drift {
+                    // 🔴 这次打开才补上登记项的全文索引（0.18.6 及更早的 Rust API 建的）也
+                    // 重建: `create_text_index` 此前不索引建索引时表里已有的行, 而上面
+                    // "行数对不上"的检查只在没有干净关闭标记时才看。它的文件也可能是
+                    // DROP TABLE 留下的（同名的表重建之后, 旧表的文本还在索引里）。
+                    let adopted = adopted_indexes.iter().any(|(n, k)| {
+                        n == &name && *k == crate::database::index_metadata::IndexType::Text
+                    });
+                    if !replayed_tables.contains(&table)
+                        && !corrupt
+                        && !stale
+                        && !tokenizer_drift
+                        && !adopted
+                    {
                         continue;
                     }
                     // 🔒 v0.12.9: HARD RESET before rebuilding. The rebuild
@@ -2292,12 +2329,18 @@ impl MoteDB {
         // 或表回放过 WAL 记录时做; 干净重开不付这份代价。
         if !config.read_only {
             let suspect = |table: &str| !clean_close || replayed_tables.contains(table);
+            // 🔴 这次打开才补上登记项的向量 / 空间索引（0.18.6 及更早的 Rust API 建的）
+            // 也按表重建: 它的文件可能是 DROP TABLE 留下的 —— 同名的表重建之后, 旧表的
+            // 点还在索引里, `KNN_SEARCH` / `ST_KNN_3D` 按旧位置排序取新表的行。一次性的:
+            // 补完登记项就落盘了, 下一次打开不再是"认领来的"。
+            let adopted = |name: &str| adopted_indexes.iter().any(|(n, _)| n == name);
             let vector: Vec<(String, String, String)> = db
                 .vector_indexes
                 .iter()
                 .filter_map(|entry| {
                     let (table, column) = db.index_registry.resolve_index_name(entry.key())?;
-                    suspect(&table).then(|| (entry.key().clone(), table, column))
+                    (suspect(&table) || adopted(entry.key()))
+                        .then(|| (entry.key().clone(), table, column))
                 })
                 .collect();
             for (name, table, column) in vector {
@@ -2326,7 +2369,8 @@ impl MoteDB {
                 .iter()
                 .filter_map(|entry| {
                     let (table, column) = db.index_registry.resolve_index_name(entry.key())?;
-                    suspect(&table).then(|| (entry.key().clone(), table, column))
+                    (suspect(&table) || adopted(entry.key()))
+                        .then(|| (entry.key().clone(), table, column))
                 })
                 .collect();
             for (name, table, column) in octree {
@@ -3349,12 +3393,34 @@ impl MoteDB {
     /// 暴力精确扫，并触发本后台全量重建（Weak 引用，db 关闭则放弃;
     /// 单例防抖——重建进行中的新触发直接跳过）。重建复用 DDL 路径的
     /// create_vector_index_with（同一次全量扫 + 建图 + 原子替换）。
+    /// `state` 是调用方看到的状态（索引里的向量数, 喂索引失败的次数）; 与上一次后台
+    /// 重建时相同就不再建（见 [`VectorIndexHealth`]）。
+    /// B3: 后台重建进行中
+    #[cfg(test)]
+    pub(crate) fn vector_rebuild_in_progress(&self) -> bool {
+        self.vector_rebuild_active
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
     pub(crate) fn maybe_spawn_vector_rebuild(
         self: &Arc<Self>,
         index_name: &str,
         dimension: usize,
         metric: Option<String>,
+        state: (usize, u64),
     ) {
+        // 🔴 上一次后台重建就是为了同一个状态（索引里的向量数, 喂索引失败的次数）发起
+        // 的: 重建改变不了的事（剩下的行入不了图）, 再建一次结果一样, 不建。状态一变
+        // （写入、删除、又一次喂索引失败）就可以再建。没有这一条, 一个修不好的"不新鲜"
+        // 会让每条查询都触发一次全量重建 —— 重建期间拿着索引的写锁, 其间到达的查询和
+        // 单行写入都在等它。
+        if self
+            .vector_index_health
+            .rebuilt_for(index_name)
+            .is_some_and(|previous| previous == state)
+        {
+            return;
+        }
         if self
             .vector_rebuild_active
             .compare_exchange(
@@ -3382,6 +3448,8 @@ impl MoteDB {
                         start.elapsed().as_secs_f64()
                     );
                 }
+                // 成功、失败都记: 失败的重建同样不值得每条查询再来一次
+                db.vector_index_health.note_rebuilt_for(&index_name, state);
                 db.vector_rebuild_active
                     .store(false, std::sync::atomic::Ordering::Release);
             }

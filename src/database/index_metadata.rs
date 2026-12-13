@@ -72,6 +72,23 @@ impl IndexMetadata {
             metric: None,
         }
     }
+
+    /// 这个索引在磁盘上的文件 / 目录（`indexes/` 之下）—— 建索引、重开时加载、
+    /// 删索引三处必须是同一批路径。全文索引有两份: 倒排（`.fts.d`）和词典
+    /// （`.dict.d`）; [`super::indexes::text`] 把不带后缀的 `text_{name}` 交给
+    /// `TextFTSIndex`, 由它用 `with_extension` 换后缀, 这里按同样的规矩算。
+    pub(crate) fn paths_on_disk(&self, indexes_dir: &Path) -> Vec<std::path::PathBuf> {
+        let name = &self.name;
+        match self.index_type {
+            IndexType::Column => vec![indexes_dir.join(format!("column_{name}.idx"))],
+            IndexType::Vector => vec![indexes_dir.join(format!("vector_{name}"))],
+            IndexType::Text => {
+                let base = indexes_dir.join(format!("text_{name}"));
+                vec![base.with_extension("fts.d"), base.with_extension("dict.d")]
+            }
+            IndexType::Octree => vec![indexes_dir.join(format!("ioctree_{name}"))],
+        }
+    }
 }
 
 /// Index metadata registry
@@ -221,6 +238,21 @@ impl IndexRegistry {
         }
     }
 
+    /// `paths` 是否同时是另一个登记着的索引的路径 —— 只在全文索引的名字里带点时
+    /// 发生: `"a.b"` 和 `a` 经 [`IndexMetadata::paths_on_disk`] 落在同一个目录上。
+    /// 删索引的文件之前问一句: 另一个索引还在, 文件就不能删。`excluding` 是正要
+    /// 删掉、或者已经不在登记表里的那些名字。
+    pub(crate) fn paths_shared_with_other_indexes(
+        &self,
+        indexes_dir: &Path,
+        paths: &[std::path::PathBuf],
+        excluding: &[String],
+    ) -> bool {
+        self.indexes.iter().any(|entry| {
+            !excluding.contains(entry.key()) && entry.value().paths_on_disk(indexes_dir) == paths
+        })
+    }
+
     /// Remove all indexes for a given table (used by DROP TABLE)
     pub fn remove_by_table(&self, table_name: &str) {
         *self.lookup_cache.write() = None; // invalidate
@@ -340,6 +372,114 @@ impl IndexRegistry {
     }
 }
 
+/// 索引名按写法对现有的表和列认一遍, 返回 (表, 列)。两种写法: `"{表}.{列}"`（Rust 的
+/// [`crate::MoteDB::create_column_index`]）和 `"{表}_{列}"`（其余几种索引）。带下划线的
+/// 那一种表名最长者算数 —— 表名里可以有下划线: 有表 `a_b` 时 `a_b_c` 是它的列 `c`,
+/// 没有这样一张表时才是表 `a` 的列 `b_c`。`want` 限定列的类型。
+pub(crate) fn resolve_index_name_convention(
+    index_name: &str,
+    table_registry: &crate::catalog::TableRegistry,
+    want: Option<fn(&crate::types::ColumnType) -> bool>,
+) -> Option<(String, String)> {
+    if let Some((table, column)) = index_name.split_once('.') {
+        if let Ok(schema) = table_registry.get_table(table) {
+            if schema
+                .columns
+                .iter()
+                .any(|c| c.name == column && want.is_none_or(|w| w(&c.col_type)))
+            {
+                return Some((table.to_string(), column.to_string()));
+            }
+        }
+    }
+    let tables = table_registry.list_tables().ok()?;
+    let mut best: Option<(usize, String, String)> = None;
+    for table in tables {
+        let Some(column) = index_name.strip_prefix(&format!("{table}_")) else {
+            continue;
+        };
+        let Ok(schema) = table_registry.get_table(&table) else {
+            continue;
+        };
+        if schema
+            .columns
+            .iter()
+            .any(|c| c.name == column && want.is_none_or(|w| w(&c.col_type)))
+        {
+            let score = table.len();
+            if best.as_ref().is_none_or(|(s, _, _)| score > *s) {
+                best = Some((score, table.clone(), column.to_string()));
+            }
+        }
+    }
+    best.map(|(_, table, column)| (table, column))
+}
+
+/// `indexes/` 里有文件、登记表里却没有条目的索引: 名字认得出表和列的, 补上登记项。
+///
+/// 0.18.6 及更早的 Rust API（`create_column_index` / `create_vector_index` /
+/// `create_text_index`）建索引不登记 —— 这样的索引 `SHOW INDEXES` 看不到, `DROP INDEX`
+/// 报 "not found", `DROP TABLE` 不清理, 重开时 WAL 重放触发的重建也只认登记项, 索引
+/// 停在落盘时的样子。打开数据库时调一次; 之后登记项随元数据落盘, 不再需要。
+///
+/// 名字对不上任何表和列的不动: 手工 `insert_text` 维护的全文索引, 或者旧版本
+/// `DROP TABLE` 留下的文件。只读模式下不调（登记要写元数据）。返回补上的条目。
+pub(crate) fn adopt_unregistered_indexes(
+    indexes_dir: &Path,
+    index_registry: &IndexRegistry,
+    table_registry: &crate::catalog::TableRegistry,
+) -> Vec<(String, IndexType)> {
+    use crate::types::ColumnType;
+    let mut found: Vec<(String, IndexType)> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(indexes_dir) {
+        for entry in entries.flatten() {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if let Some(n) = name
+                .strip_prefix("column_")
+                .and_then(|n| n.strip_suffix(".idx"))
+            {
+                found.push((n.to_string(), IndexType::Column));
+            } else if let Some(n) = name.strip_prefix("vector_") {
+                found.push((n.to_string(), IndexType::Vector));
+            } else if let Some(n) = name
+                .strip_prefix("text_")
+                .and_then(|n| n.strip_suffix(".fts.d"))
+            {
+                found.push((n.to_string(), IndexType::Text));
+            } else if let Some(n) = name.strip_prefix("ioctree_") {
+                found.push((n.to_string(), IndexType::Octree));
+            }
+        }
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut adopted = Vec::new();
+    for (name, index_type) in found {
+        if index_registry.get(&name).is_some() {
+            continue;
+        }
+        let want: Option<fn(&ColumnType) -> bool> = match index_type {
+            IndexType::Column => None,
+            IndexType::Vector => Some(|c| matches!(c, ColumnType::Tensor(_))),
+            IndexType::Text => Some(|c| matches!(c, ColumnType::Text)),
+            IndexType::Octree => Some(|c| matches!(c, ColumnType::Spatial)),
+        };
+        let Some((table_name, column_name)) =
+            resolve_index_name_convention(&name, table_registry, want)
+        else {
+            continue;
+        };
+        let metadata =
+            IndexMetadata::new(name.clone(), table_name, column_name, index_type.clone());
+        if index_registry.register(metadata).is_ok() {
+            adopted.push((name, index_type));
+        }
+    }
+    adopted
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -377,5 +517,99 @@ mod tests {
         // Remove index
         registry.remove("idx_users_age").unwrap();
         assert!(registry.get("idx_users_age").is_none());
+    }
+
+    fn table(
+        registry: &crate::catalog::TableRegistry,
+        name: &str,
+        column: &str,
+        kind: crate::types::ColumnType,
+    ) {
+        registry
+            .create_table(crate::types::TableSchema::new(
+                name.to_string(),
+                vec![crate::types::ColumnDef::new(column.to_string(), kind, 0)],
+            ))
+            .unwrap();
+    }
+
+    #[test]
+    fn index_names_are_resolved_against_existing_tables_longest_table_name_first() {
+        use crate::types::ColumnType;
+        let dir = tempdir().unwrap();
+        let tables = crate::catalog::TableRegistry::new(dir.path()).unwrap();
+        table(&tables, "a", "b_c", ColumnType::Integer);
+        table(&tables, "a_b", "c", ColumnType::Integer);
+        // `a_b_c` is column `c` of table `a_b`, not column `b_c` of table `a`
+        assert_eq!(
+            resolve_index_name_convention("a_b_c", &tables, None),
+            Some(("a_b".to_string(), "c".to_string()))
+        );
+        assert_eq!(resolve_index_name_convention("t.c", &tables, None), None);
+
+        // "{表}.{列}" is the spelling of create_column_index
+        table(&tables, "t", "c", ColumnType::Text);
+        assert_eq!(
+            resolve_index_name_convention("t.c", &tables, None),
+            Some(("t".to_string(), "c".to_string()))
+        );
+        // … and only for a column of the wanted type
+        let integers: Option<fn(&ColumnType) -> bool> = Some(|k| matches!(k, ColumnType::Integer));
+        assert_eq!(
+            resolve_index_name_convention("t.c", &tables, integers),
+            None
+        );
+
+        assert_eq!(
+            resolve_index_name_convention("no_such_table_c", &tables, None),
+            None
+        );
+    }
+
+    #[test]
+    fn index_files_without_a_registry_entry_are_adopted_when_table_and_column_exist() {
+        use crate::types::ColumnType;
+        let dir = tempdir().unwrap();
+        let db = dir.path();
+        let tables = crate::catalog::TableRegistry::new(db).unwrap();
+        table(&tables, "docs", "embedding", ColumnType::Tensor(4));
+        table(&tables, "articles", "content", ColumnType::Text);
+        table(&tables, "t", "c", ColumnType::Integer);
+        table(&tables, "p", "pt", ColumnType::Spatial);
+        let indexes = db.join("indexes");
+        for name in [
+            "vector_docs_embedding",
+            "text_articles_content.fts.d",
+            "text_articles_content.dict.d",
+            "ioctree_p_pt",
+            // of a table that no longer exists
+            "vector_gone_embedding",
+            // … and a vector index over a TEXT column
+            "vector_articles_content",
+        ] {
+            std::fs::create_dir_all(indexes.join(name)).unwrap();
+        }
+        std::fs::write(indexes.join("column_t.c.idx"), b"x").unwrap();
+
+        let registry = IndexRegistry::new(db);
+        let mut adopted = adopt_unregistered_indexes(&indexes, &registry, &tables);
+        adopted.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            adopted,
+            vec![
+                ("articles_content".to_string(), IndexType::Text),
+                ("docs_embedding".to_string(), IndexType::Vector),
+                ("p_pt".to_string(), IndexType::Octree),
+                ("t.c".to_string(), IndexType::Column),
+            ]
+        );
+        assert_eq!(
+            registry.resolve_index_name("t.c"),
+            Some(("t".to_string(), "c".to_string()))
+        );
+        assert!(registry.get("gone_embedding").is_none());
+
+        // Every one of them is registered now: a second pass finds nothing
+        assert!(adopt_unregistered_indexes(&indexes, &registry, &tables).is_empty());
     }
 }
