@@ -1081,8 +1081,8 @@ impl QueryExecutor {
         // evaluated later in the projected-scan fallback via eval_expr_on_row.
         // (`has_computed_sel` is computed above, before the IN-set fast path.)
 
-        // Full scan (no WHERE): SelectColumnar with bounded compaction.
-        // Compacts to single segment (first query ~32ms), then zero-copy scan.
+        // Full scan (no WHERE): SelectColumnar zero-copy scan over a single
+        // segment (a table with several segments is scanned as it is, see below).
         // Skip this zero-copy path when LIMIT/OFFSET/DISTINCT is set —
         // SelectColumnar does not carry those, so they'd be silently dropped.
         // Also skip for computed expressions (see note above).
@@ -1129,14 +1129,10 @@ impl QueryExecutor {
             && !has_computed_sel
             && !has_vector_or_spatial
         {
+            // 🔴 只有一段的表走零拷贝路径。多段的表不再为了它把表合并成一段（0.18.6 里
+            // 每一条不带子句的 `SELECT … FROM t` 都重写整张表）: 走下面按 key 序、每个
+            // key 取最新版本的扫描, 与带 LIMIT 的写法同一条路。
             let _ = store.flush_buffer();
-            let mut _ci = 0;
-            while store.segment_count() >= 2 && _ci < 3 {
-                if store.force_compact_all().is_err() {
-                    break;
-                }
-                _ci += 1;
-            }
             if store.segment_count() <= 1 {
                 let segs = store.segments_snapshot();
                 if let Some(last) = segs.last() {
@@ -1176,79 +1172,7 @@ impl QueryExecutor {
                     });
                 }
             }
-            // Fallback: multi-segment scan if compaction failed.
-            let scanned = store.scan_projected_filtered(None, &out_positions, &|_| true);
-            let result_rows: Vec<Vec<Value>> = scanned
-                .into_iter()
-                .skip(offset)
-                .take(limit)
-                .map(|(_, row)| row)
-                .collect();
-            return Ok(StreamingQueryResult::SelectReady {
-                columns,
-                rows: result_rows,
-            });
-        }
-
-        // Full scan (no WHERE): SelectColumnar with bounded compaction for zero-copy.
-        // (See LIMIT/OFFSET/DISTINCT/computed-expr guard note on the path above.)
-        if where_clause.is_none()
-            && stmt.group_by.is_none()
-            && stmt.order_by.is_none()
-            && stmt.limit.is_none()
-            && stmt.offset.is_none()
-            && !stmt.distinct
-            && !has_computed_sel
-            && !has_vector_or_spatial
-        {
-            let _ = store.flush_buffer();
-            let mut _ci = 0;
-            while store.segment_count() >= 2 && _ci < 3 {
-                if store.force_compact_all().is_err() {
-                    break;
-                }
-                _ci += 1;
-            }
-            if store.segment_count() <= 1 {
-                let segs = store.segments_snapshot();
-                if let Some(last) = segs.last() {
-                    let sst = &last.sst;
-                    // 🔑 Load full keys so row_map.key(i) returns accurate values.
-                    // Without this, the SelectColumnar dedup path in
-                    // materialize_with_hint uses fence-key fallback, which maps
-                    // all rows in a small segment (<2048 rows) to the same key —
-                    // collapsing N rows into 1.
-                    let _ = sst.load_full_keys();
-                    let mut col_segs: Vec<ColumnarSeg> = Vec::with_capacity(out_positions.len());
-                    for &pc in &out_positions {
-                        if pc < sst.column_tags.len() && sst.column_tags[pc].is_fixed() {
-                            if let Ok(f) = sst.read_fixed_i64(pc) {
-                                col_segs.push(ColumnarSeg::Fixed(
-                                    f,
-                                    schema
-                                        .col_types()
-                                        .get(pc)
-                                        .cloned()
-                                        .unwrap_or(ColumnType::Integer),
-                                ));
-                            }
-                        } else if pc < sst.column_tags.len() {
-                            if let Ok(t) = sst.read_text(pc) {
-                                col_segs.push(text_or_blob_seg(&sst.column_tags, pc, t));
-                            }
-                        }
-                    }
-                    return Ok(StreamingQueryResult::SelectColumnar {
-                        columns,
-                        segments: col_segs,
-                        row_indices: None,
-                        num_rows: sst.num_rows,
-                        row_map: sst.row_map.clone(),
-                        order_by: None,
-                    });
-                }
-            }
-            // Fallback: multi-segment scan.
+            // Multi-segment table: scan it as it is.
             let scanned = store.scan_projected_filtered(None, &out_positions, &|_| true);
             let result_rows: Vec<Vec<Value>> = scanned
                 .into_iter()
@@ -2039,6 +1963,19 @@ impl QueryExecutor {
                         }
                     })
                     .collect();
+                // 🔴 距离键 —— 直接写的 `ORDER BY emb <-> q`, 或者指着一个距离表达式的
+                // 别名 / 序号（上面换成了那个表达式）: 没有向量（点）的行算出来是 NULL,
+                // 排在最后（见 `distance_key_nulls_last`）。
+                let sort_plan: Vec<(SortKey, bool, Option<bool>)> = sort_plan
+                    .into_iter()
+                    .map(|(key, asc, nf)| {
+                        let nf = match &key {
+                            SortKey::Expr(e) => distance_key_nulls_last(e, nf),
+                            SortKey::Col(_) => nf,
+                        };
+                        (key, asc, nf)
+                    })
+                    .collect();
                 // Pre-compute sort keys per row (once each), then sort by keys.
                 let keyed: Vec<(Vec<Value>, Vec<Value>)> = result_rows
                     .into_iter()
@@ -2055,8 +1992,16 @@ impl QueryExecutor {
                             .iter()
                             .map(|(sk, _, _)| match sk {
                                 SortKey::Col(p) => full.get(*p).cloned().unwrap_or(Value::Null),
+                                // 🔴 带子查询的键（相关子查询, 或者指着它的 SELECT
+                                // 别名 / 序号）按相关子查询求值: 先绑定外层列再执行。
+                                // 静态求值器不执行子查询, 键全是 NULL —— 等于没排序。
                                 SortKey::Expr(e) => {
-                                    Self::eval_expr_on_row(e, &full, schema).unwrap_or(Value::Null)
+                                    if Self::expr_contains_subquery(e) {
+                                        self.eval_row_expr(e, &full, schema).unwrap_or(Value::Null)
+                                    } else {
+                                        Self::eval_expr_on_row(e, &full, schema)
+                                            .unwrap_or(Value::Null)
+                                    }
                                 }
                             })
                             .collect();
@@ -2408,7 +2353,9 @@ impl QueryExecutor {
                 Expr::Column(name) => alias_expr(name).unwrap_or_else(|| ob.expr.clone()),
                 _ => ob.expr.clone(),
             };
-            sort_specs.push((expr, ob.asc, ob.nulls_first));
+            // 🔴 距离键（别名已经换成了它所指的表达式）: NULL 排在最后
+            let nulls_first = distance_key_nulls_last(&expr, ob.nulls_first);
+            sort_specs.push((expr, ob.asc, nulls_first));
         }
         let n_keys = sort_specs.len();
 

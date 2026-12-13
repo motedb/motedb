@@ -362,7 +362,22 @@ impl QueryExecutor {
                     JoinOrderKey::Expr(other.clone())
                 }
             };
-            keys.push((key, ob.asc, ob.nulls_first));
+            // 🔴 距离键（见 `distance_key_nulls_last`）: 没有向量（点）的行算出来是
+            // NULL, 排在所有有距离的行之后
+            let distance = match &key {
+                JoinOrderKey::Expr(e) => is_distance_expr(e),
+                JoinOrderKey::ItemExpr(i) => matches!(
+                    stmt.columns.get(*i),
+                    Some(SelectColumn::Expr(e, _)) if is_distance_expr(e)
+                ),
+                JoinOrderKey::Combined(_) => false,
+            };
+            let nulls_first = if distance && ob.nulls_first.is_none() {
+                Some(false)
+            } else {
+                ob.nulls_first
+            };
+            keys.push((key, ob.asc, nulls_first));
         }
         Some(keys)
     }

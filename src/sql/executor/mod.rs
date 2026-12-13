@@ -230,6 +230,55 @@ fn decode_row(data: &[u8], schema: &TableSchema) -> crate::Result<Row> {
     row_format::decode(data, schema.col_types())
 }
 
+/// 🔴 距离表达式: `<->`、`<=>`（向量, 也包括几何点 `loc <-> POINT3D(…)`）、
+/// `ST_DISTANCE(a, b)`。`<#>` 是内积本身（越大越近）, 不算。
+pub(crate) fn is_distance_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::BinaryOp { op, .. } => matches!(
+            *op,
+            crate::sql::ast::BinaryOperator::L2Distance
+                | crate::sql::ast::BinaryOperator::CosineDistance
+        ),
+        Expr::StDistance3D { .. } => true,
+        _ => false,
+    }
+}
+
+/// 🔴 `ORDER BY` 的键是距离表达式时, NULL 键（这一行没有向量 / 点, 算不出距离）排在
+/// 所有有距离的行**后面** —— 升序、降序都是。语句里显式写了 `NULLS FIRST` /
+/// `NULLS LAST` 的照语句。
+///
+/// `ORDER BY` 的缺省规则是升序 NULL 在前, 那是把 NULL 当"最小的值"。对距离这正好反了:
+/// `WHERE … ORDER BY emb <-> q LIMIT k` 返回的会全是没有向量的行（0.18.6: 600 行里
+/// 60 行没有向量, `WHERE id > 500 ORDER BY emb <-> q LIMIT 4` 返回 590、510、520、530,
+/// 而不是 501、502、503、504）。只有不带 WHERE、带 LIMIT 的那种写法躲开了 —— 它走向量
+/// 计划, 自己取近邻。
+pub(crate) fn distance_key_nulls_last(expr: &Expr, nulls_first: Option<bool>) -> Option<bool> {
+    distance_nulls_last(is_distance_expr(expr), nulls_first)
+}
+
+/// [`distance_key_nulls_last`] 的判定与表达式分开的那一半: 调用方已经知道这一项是不是
+/// 距离键（比如 SELECT 列表第 i 项是距离表达式, 输出列 i 的值就是距离）。
+pub(crate) fn distance_nulls_last(is_distance: bool, nulls_first: Option<bool>) -> Option<bool> {
+    if nulls_first.is_none() && is_distance {
+        Some(false)
+    } else {
+        nulls_first
+    }
+}
+
+/// SELECT 列表第 `idx` 项是不是距离表达式 —— 输出列与列表项一一对应时, 那个输出列的值
+/// 就是距离, `ORDER BY <它的别名>`、`ORDER BY <序号>` 是距离键。
+pub(crate) fn select_item_is_distance(
+    select_items: &[crate::sql::ast::SelectColumn],
+    idx: usize,
+) -> bool {
+    matches!(
+        select_items.get(idx),
+        Some(crate::sql::ast::SelectColumn::Expr(e, _)) if is_distance_expr(e)
+    )
+}
+
 #[allow(clippy::type_complexity)]
 type FromScanResult = Result<(Vec<(u64, SqlRow)>, Arc<TableSchema>)>;
 
@@ -1230,6 +1279,21 @@ impl StreamingQueryResult {
         let mut specs: Vec<(OrderByKey, bool, Option<bool>)> =
             Vec::with_capacity(order_clauses.len());
         for clause in order_clauses {
+            // 🔴 距离键（直接写, 或者指着一个距离表达式的别名 / 序号）: NULL 排最后
+            // 🔴 距离键（见 `distance_key_nulls_last`）: 直接写的距离表达式, 或者指着
+            // SELECT 列表里一个距离表达式的输出列名 / 别名 / 序号。NULL 排最后。
+            let key_is_distance = is_distance_expr(&clause.expr)
+                || select_items.is_some_and(|items| {
+                    order_by_projected_index(&clause.expr, columns)
+                        .or_else(|| order_by_select_item_index(&clause.expr, items))
+                        .or_else(|| match &clause.expr {
+                            Expr::Literal(Value::Integer(n)) => {
+                                usize::try_from(*n).ok().and_then(|n| n.checked_sub(1))
+                            }
+                            _ => None,
+                        })
+                        .is_some_and(|idx| select_item_is_distance(items, idx))
+                });
             let key = match order_by_projected_index(&clause.expr, columns).or_else(|| {
                 select_items.and_then(|items| order_by_select_item_index(&clause.expr, items))
             }) {
@@ -1256,7 +1320,11 @@ impl StreamingQueryResult {
                     OrderByKey::Keys(keys)
                 }
             };
-            specs.push((key, clause.asc, clause.nulls_first));
+            specs.push((
+                key,
+                clause.asc,
+                distance_nulls_last(key_is_distance, clause.nulls_first),
+            ));
         }
 
         // Sort via index permutation: expression keys read from precomputed
@@ -1309,6 +1377,7 @@ impl StreamingQueryResult {
     fn try_sort_projected(
         result: &mut StreamingQueryResult,
         order_clauses: &[crate::sql::ast::OrderByExpr],
+        select_items: &[crate::sql::ast::SelectColumn],
     ) {
         let (columns, rows): (&[String], &mut Vec<Vec<Value>>) = match result {
             StreamingQueryResult::SelectReady { columns, rows } => (columns.as_slice(), rows),
@@ -1326,7 +1395,7 @@ impl StreamingQueryResult {
             _ => return,
         };
         // Resolve every key against the projected columns.
-        let mut specs: Vec<(usize, bool)> = Vec::new();
+        let mut specs: Vec<(usize, bool, Option<bool>)> = Vec::new();
         for clause in order_clauses {
             let idx = match &clause.expr {
                 crate::sql::ast::Expr::Column(name) => {
@@ -1347,7 +1416,15 @@ impl StreamingQueryResult {
                 _ => None,
             };
             match idx {
-                Some(i) => specs.push((i, clause.asc)),
+                Some(i) => {
+                    // 🔴 输出列是个距离表达式（`SELECT emb <-> q AS d … ORDER BY d`）:
+                    // 没有向量的行算出来是 NULL, 排在最后（见 `distance_key_nulls_last`）
+                    let nulls_first = distance_nulls_last(
+                        select_item_is_distance(select_items, i),
+                        clause.nulls_first,
+                    );
+                    specs.push((i, clause.asc, nulls_first));
+                }
                 None => return, // a key can't be resolved against projected cols → bail
             }
         }
@@ -1355,12 +1432,11 @@ impl StreamingQueryResult {
             return;
         }
         rows.sort_by(|a, b| {
-            for &(idx, asc) in &specs {
+            for &(idx, asc, nulls_first) in &specs {
                 if idx >= a.len() || idx >= b.len() {
                     continue;
                 }
-                let cmp = order_by_cmp(&a[idx], &b[idx]);
-                let cmp = if asc { cmp } else { cmp.reverse() };
+                let cmp = order_key_cmp(&a[idx], &b[idx], asc, nulls_first);
                 if cmp != std::cmp::Ordering::Equal {
                     return cmp;
                 }
@@ -2778,7 +2854,9 @@ impl QueryExecutor {
                 heap.push(cand);
             }
         }
-        let mut sorted: Vec<(OrderedF32, u64)> = heap.into_iter().collect();
+        // 🔴 距离是 NaN 的行不是近邻（与不走事务时、走索引时同一批行）
+        let mut sorted: Vec<(OrderedF32, u64)> =
+            heap.into_iter().filter(|(d, _)| !d.0.is_nan()).collect();
         sorted.sort_unstable();
         Ok(sorted.into_iter().map(|(_, id)| id).collect())
     }
@@ -6955,6 +7033,14 @@ impl QueryExecutor {
         }) {
             resolved_select_stmt = {
                 let mut s = stmt.clone();
+                // 外层表的 schema: 判断子查询是否相关要用（相关的一律留到按行求值）
+                let outer_schema = stmt.from.as_ref().and_then(|f| {
+                    if let TableRef::Table { name, .. } = f {
+                        self.db.get_table_schema(name).ok()
+                    } else {
+                        None
+                    }
+                });
                 for col in &mut s.columns {
                     if let crate::sql::ast::SelectColumn::Expr(ref mut expr, _) = col {
                         let sub = match expr {
@@ -6964,13 +7050,6 @@ impl QueryExecutor {
                         if let Some(sub) = sub {
                             // 🔑 Skip correlated subqueries — they reference outer
                             // columns and must be evaluated per-row, not pre-resolved.
-                            let outer_schema = stmt.from.as_ref().and_then(|f| {
-                                if let TableRef::Table { name, .. } = f {
-                                    self.db.get_table_schema(name).ok()
-                                } else {
-                                    None
-                                }
-                            });
                             let is_correlated = outer_schema
                                 .as_ref()
                                 .map(|s| Self::is_correlated_subquery(&sub, s))
@@ -7003,9 +7082,16 @@ impl QueryExecutor {
                             // contains a subquery somewhere (e.g. `x IN (SELECT...)`).
                             // materialize_subqueries rewrites IN (SELECT...) into an
                             // InHashset so eval_expr_on_row can evaluate it per row.
-                            // Errors during materialization (e.g. correlated) leave
-                            // the node intact for the normal eval path to surface.
-                            if let Ok(materialized) = self.materialize_subqueries(expr) {
+                            // Errors during materialization leave the node intact for
+                            // the normal eval path to surface.
+                            // 🔴 0.18.7: 相关的子查询要留下来按行求值。此前这里调的是
+                            // 不带 schema 的 `materialize_subqueries` —— 它把相关子查询
+                            // 当不相关的执行, 外层列绑不上:
+                            // `SELECT (SELECT MAX(y.v) FROM t y WHERE y.g = t.g) + v FROM t`
+                            // 每一行算出的都是同一个常数（整张表的最大值）。
+                            if let Ok(materialized) =
+                                self.materialize_subqueries_checked(expr, outer_schema.as_deref())
+                            {
                                 *expr = materialized;
                             }
                         }
@@ -7204,6 +7290,7 @@ impl QueryExecutor {
                                     StreamingQueryResult::try_sort_projected(
                                         &mut result,
                                         order_clauses,
+                                        &stmt.columns,
                                     );
                                 }
                             }
@@ -12589,6 +12676,76 @@ impl QueryExecutor {
             .unwrap_or(false)
     }
 
+    /// 🔴 UPDATE / DELETE 的 WHERE 里还留有子查询节点时（相关子查询、EXISTS ——
+    /// `materialize_subqueries_checked` 特意不换成字面量的那些）, 按行求值: 先把外层行
+    /// 的列绑进子查询, 再执行 —— 与 SELECT 的 `col_segment_general_scan` 同一套。
+    ///
+    /// 此前这两条语句把这样的 WHERE 交给不执行子查询的求值器: 每一行都是 false ——
+    /// `UPDATE … WHERE EXISTS (SELECT …)`、`DELETE … WHERE EXISTS (…)` 报告改了 0 行;
+    /// 相关的标量子查询则被当成不相关的先算成了一个常数。
+    /// 没有子查询节点时返回 None, 调用方照旧。
+    fn subquery_where_matches(
+        &self,
+        where_clause: &Expr,
+        row: &[Value],
+        schema: &TableSchema,
+    ) -> Option<bool> {
+        if !Self::expr_contains_subquery(where_clause) {
+            return None;
+        }
+        let bound = Self::bind_outer_columns(where_clause, row, schema);
+        Some(match self.eval_correlated_expr(&bound, row, schema) {
+            Ok(Value::Bool(b)) => b,
+            Ok(Value::Integer(i)) => i != 0,
+            Ok(Value::Float(f)) => f != 0.0 && !f.is_nan(),
+            _ => false,
+        })
+    }
+
+    /// `UPDATE` 的 SET 求值: 按原来的行算出新行。
+    fn compute_updated_row(
+        &self,
+        assignments: &[(String, Expr)],
+        schema: &TableSchema,
+        row: &Row,
+    ) -> Result<Row> {
+        let mut new_row = row.clone();
+        for (col_name, expr) in assignments {
+            if let Some(cd) = schema.get_column(col_name) {
+                let new_val = self.eval_set_expr(expr, row, schema)?;
+                while new_row.len() <= cd.position {
+                    new_row.push(Value::Null);
+                }
+                new_row[cd.position] = new_val;
+            }
+        }
+        Ok(new_row)
+    }
+
+    /// SET 表达式在一行上的值。
+    /// * 字面量 —— 原样
+    /// * 带子查询 —— 不相关的先算成一个常数; 相关的子查询把外层列绑进去再执行,
+    ///   每行一个值（`SET s = (SELECT MAX(y.v) FROM t y WHERE y.g = t.g)`）。
+    ///   算不出来按 NULL（与此前相同）
+    /// * 其余 —— 逐行求值, 错误上抛（例如除零）
+    fn eval_set_expr(&self, expr: &Expr, row: &Row, schema: &TableSchema) -> Result<Value> {
+        if let Expr::Literal(v) = expr {
+            return Ok(v.clone());
+        }
+        if Self::expr_contains_subquery(expr) {
+            let materialized = self.materialize_subqueries_checked(expr, Some(schema))?;
+            if let Expr::Literal(v) = materialized {
+                return Ok(v);
+            }
+            if Self::expr_contains_subquery(&materialized) {
+                let bound = Self::bind_outer_columns(&materialized, row, schema);
+                return self.eval_correlated_expr(&bound, row, schema);
+            }
+            return Ok(Self::eval_expr_on_row(&materialized, row, schema).unwrap_or(Value::Null));
+        }
+        Self::eval_expr_on_row(expr, row, schema)
+    }
+
     /// Compile a WHERE expression into a `CompiledWhere` with pre-resolved column positions.
     /// Returns `None` if the expression is too complex for the compiled path.
     fn compile_where(expr: &Expr, schema: &TableSchema) -> Option<CompiledWhere> {
@@ -16037,6 +16194,33 @@ impl QueryExecutor {
                     alias_map.insert(alias, idx);
                 }
             }
+            // 🔴 距离键（见 `distance_key_nulls_last`）: 直接写的距离表达式, 或者指着
+            // SELECT 列表里一个距离表达式的别名 / 序号。NULL（没有向量 / 点的行）排最后。
+            let key_nulls_first: Vec<Option<bool>> = order_by
+                .iter()
+                .map(|order| {
+                    let via_select_item = match &order.expr {
+                        Expr::Column(name) => alias_map.get(name).copied(),
+                        Expr::Literal(Value::Integer(n)) => {
+                            usize::try_from(*n).ok().and_then(|n| n.checked_sub(1))
+                        }
+                        _ => None,
+                    }
+                    .and_then(|idx| match stmt.columns.get(idx) {
+                        Some(SelectColumn::Expr(e, _)) => Some(is_distance_expr(e)),
+                        _ => None,
+                    })
+                    .unwrap_or(false);
+                    distance_key_nulls_last(
+                        &order.expr,
+                        if via_select_item && order.nulls_first.is_none() {
+                            Some(false)
+                        } else {
+                            order.nulls_first
+                        },
+                    )
+                })
+                .collect();
 
             // Create temporary rows with full data for sorting.
             // 🔑 携带原始索引: LATEST BY 在排序之后应用, 但 apply_latest_by
@@ -16163,7 +16347,7 @@ impl QueryExecutor {
                 for (i, order) in order_by.iter().enumerate() {
                     let va = &a.0[i];
                     let vb = &b.0[i];
-                    let nulls_first_effective = order.nulls_first.unwrap_or(order.asc);
+                    let nulls_first_effective = key_nulls_first[i].unwrap_or(order.asc);
                     let rank = |v: &Value| -> i8 {
                         if matches!(v, Value::Null) {
                             if nulls_first_effective {
@@ -17121,6 +17305,10 @@ impl QueryExecutor {
                 right: Box::new(self.materialize_subqueries_checked(right, outer_schema)?),
             }),
             Expr::In { .. } => {
+                // 🔴 已知的缺口（0.18.7 没改）: 相关的 `IN (SELECT …)` 在这里按不相关的
+                // 处理 —— 子查询只执行一次, 外层列绑不上（`id IN (SELECT y.id FROM t y
+                // WHERE y.g = t.g AND y.v > 4)` 等同于 `v > 4`）。UPDATE / DELETE 与
+                // SELECT 在这一点上结果一致。
                 // 🔑 Delegate IN (including `IN (SELECT ...)`) to the standard
                 // materialize_subqueries, which has dedicated subquery→HashSet
                 // handling. Recursing into list elements here would hit the
@@ -22744,15 +22932,43 @@ impl QueryExecutor {
         if let Some(ref wc) = stmt.where_clause {
             Self::validate_where_columns(wc, &schema)?;
         }
+        // 🔴 相关子查询留着按行求值（subquery_where_matches）: 不带 schema 的
+        // `materialize_subqueries` 会把它们当不相关的执行 —— 外层列绑不上。
         let resolved_where = if let Some(ref wc) = stmt.where_clause {
             if Self::expr_contains_subquery(wc) {
-                Some(self.materialize_subqueries(wc)?)
+                Some(self.materialize_subqueries_checked(wc, Some(&schema))?)
             } else {
                 stmt.where_clause.clone()
             }
         } else {
             None
         };
+        // SET 里的子查询同理: 不相关的在这里算一次（此前每行重算一遍）, 相关的留着
+        // 按行求值 —— 此前它们被当成不相关的: `SET s = (SELECT MAX(y.v) FROM t y
+        // WHERE y.g = t.g)` 给每一行写同一个常数。
+        let mut resolved_assignments: Vec<(String, Expr)> =
+            Vec::with_capacity(stmt.assignments.len());
+        for (col_name, expr) in &stmt.assignments {
+            if Self::expr_contains_subquery(expr) {
+                let materialized = self.materialize_subqueries_checked(expr, Some(&schema))?;
+                resolved_assignments.push((col_name.clone(), materialized));
+            } else {
+                resolved_assignments.push((col_name.clone(), expr.clone()));
+            }
+        }
+        // 🔴 按行执行子查询的语句: 子查询看到的必须是这条语句开始时的表（SQL 的
+        // 语义）。自动提交下写入本来就在所有行求值之后才落盘; 事务里是逐行记进事务
+        // 缓冲的 —— 后面几行的子查询会看到前面几行的新值。所以先把要写的行都收起来,
+        // 两段循环都结束后再记。
+        let row_subqueries = resolved_where
+            .as_ref()
+            .is_some_and(Self::expr_contains_subquery)
+            || resolved_assignments
+                .iter()
+                .any(|(_, e)| Self::expr_contains_subquery(e));
+        // 事务里推迟记下的写入: (行号, 旧值, 新值)
+        let mut deferred_storage: Vec<(RowId, Row, Row)> = Vec::new();
+        let mut deferred_write_set: Vec<(RowId, Row, Row)> = Vec::new();
 
         let mut affected_rows = 0;
         // 🔑 批量 UPDATE 收集器 (语句级一次 WAL 栅栏)
@@ -22772,33 +22988,38 @@ impl QueryExecutor {
         // buffered NEW value newly matches (storage text didn't) are
         // appended — the loop re-checks every match against the overlaid
         // row, so both directions stay exact.
-        let row_iter: Box<dyn Iterator<Item = Result<(RowId, Row)>>> =
-            match resolved_where.as_ref().zip(compiled_where.as_ref()) {
-                Some((wc, cw)) => {
-                    match self.try_colscan_predicate_row_ids(&stmt.table, &schema, cw) {
-                        Some(mut ids) => {
-                            // Newly-matching buffered values the storage scan
-                            // can't see (device changed INTO the predicate).
-                            for (rid, new_row) in pending_update_rows_u.iter() {
-                                if ids.contains(rid) {
-                                    continue; // re-checked by the loop anyway
-                                }
-                                if Self::compiled_or_eval_row(Some(cw), wc, new_row, &schema) {
-                                    ids.push(*rid);
-                                }
+        let row_iter: Box<dyn Iterator<Item = Result<(RowId, Row)>>> = match resolved_where
+            .as_ref()
+            .zip(compiled_where.as_ref())
+        {
+            Some((wc, cw)) => {
+                match self.try_colscan_predicate_row_ids(&stmt.table, &schema, cw) {
+                    Some(mut ids) => {
+                        // Newly-matching buffered values the storage scan
+                        // can't see (device changed INTO the predicate).
+                        for (rid, new_row) in pending_update_rows_u.iter() {
+                            if ids.contains(rid) {
+                                continue; // re-checked by the loop anyway
                             }
-                            let fetched = self.db.get_table_rows_batch(&stmt.table, &ids)?;
-                            Box::new(
-                                fetched
-                                    .into_iter()
-                                    .filter_map(|(rid, opt)| opt.map(|row| Ok((rid, row)))),
-                            )
+                            if match self.subquery_where_matches(wc, new_row, &schema) {
+                                Some(b) => b,
+                                None => Self::compiled_or_eval_row(Some(cw), wc, new_row, &schema),
+                            } {
+                                ids.push(*rid);
+                            }
                         }
-                        None => Box::new(self.db.scan_table_rows_streaming(&stmt.table)?),
+                        let fetched = self.db.get_table_rows_batch(&stmt.table, &ids)?;
+                        Box::new(
+                            fetched
+                                .into_iter()
+                                .filter_map(|(rid, opt)| opt.map(|row| Ok((rid, row)))),
+                        )
                     }
+                    None => Box::new(self.db.scan_table_rows_streaming(&stmt.table)?),
                 }
-                None => Box::new(self.db.scan_table_rows_streaming(&stmt.table)?),
-            };
+            }
+            None => Box::new(self.db.scan_table_rows_streaming(&stmt.table)?),
+        };
 
         // 🔑 In transaction mode, also process rows from the write_set
         // (uncommitted INSERTs). These rows are NOT in storage yet, so the
@@ -22822,7 +23043,15 @@ impl QueryExecutor {
 
             // WHERE filter using positional evaluation (no HashMap)
             let should_update = if let Some(ref where_clause) = resolved_where {
-                Self::compiled_or_eval_row(compiled_where.as_ref(), where_clause, &row, &schema)
+                match self.subquery_where_matches(where_clause, &row, &schema) {
+                    Some(b) => b,
+                    None => Self::compiled_or_eval_row(
+                        compiled_where.as_ref(),
+                        where_clause,
+                        &row,
+                        &schema,
+                    ),
+                }
             } else {
                 true
             };
@@ -22832,39 +23061,7 @@ impl QueryExecutor {
             }
 
             // Evaluate assignments positionally against the raw Vec<Value>
-            let mut new_row = row.clone();
-            for (col_name, expr) in &stmt.assignments {
-                if let Some(cd) = schema.get_column(col_name) {
-                    let new_val = if let Expr::Literal(v) = expr {
-                        v.clone()
-                    } else if Self::expr_contains_subquery(expr) {
-                        // 🆕 Resolve scalar subqueries in SET expression
-                        // (e.g., `UPDATE t SET v = (SELECT MAX(v) FROM t)`).
-                        // Without this, eval_expr_on_row returns NULL for
-                        // Subquery nodes (it doesn't execute them).
-                        let materialized = self.materialize_subqueries(expr)?;
-                        if let Expr::Literal(v) = materialized {
-                            v
-                        } else {
-                            Self::eval_expr_on_row(&materialized, &row, &schema)
-                                .unwrap_or(Value::Null)
-                        }
-                    } else {
-                        match Self::eval_expr_on_row(expr, &row, &schema) {
-                            Ok(v) => v,
-                            Err(e) => {
-                                // Propagate errors (e.g. division by zero) instead
-                                // of silently writing NULL.
-                                return Err(e);
-                            }
-                        }
-                    };
-                    while new_row.len() <= cd.position {
-                        new_row.push(Value::Null);
-                    }
-                    new_row[cd.position] = new_val;
-                }
-            }
+            let mut new_row = self.compute_updated_row(&resolved_assignments, &schema, &row)?;
 
             // 🔒 M1: inside a transaction, buffer the update — storage is
             // written once at COMMIT. The scan yields STORAGE rows here;
@@ -22876,6 +23073,11 @@ impl QueryExecutor {
                 let pk_changed = Self::txn_update_changes_pk(&schema, &row, &new_row);
                 if !pk_changed {
                     MoteDB::coerce_row_to_schema(&schema, &mut new_row);
+                    if row_subqueries {
+                        deferred_storage.push((row_id, row.clone(), new_row));
+                        affected_rows += 1;
+                        continue;
+                    }
                     let prior = self.db.txn_coordinator.record_pending_update(
                         tid,
                         &stmt.table,
@@ -22912,31 +23114,89 @@ impl QueryExecutor {
             // 前失败 (比旧的"写一半再报错"更接近原子)。
             pending_updates.push((row_id, row.clone(), new_row));
         }
-        if pending_updates.len() == 1 {
-            let (rid, old_row, new_row) = pending_updates.into_iter().next().unwrap();
-            self.db
-                .update_row_in_table_with_schema(&stmt.table, rid, old_row, new_row, &schema)?;
-            affected_rows += 1;
-        } else if !pending_updates.is_empty() {
-            affected_rows +=
-                self.db
-                    .update_rows_batch_with_schema(&stmt.table, pending_updates, &schema)?
-                    as usize;
+        // 🔑 批量写入（含事务里改了主键的回退行）落在哪: 按行执行子查询的语句要等
+        // 下面 write_set 那一段也求值完; 其余语句照旧, 先落盘再处理 write_set。
+        let flush_pending_updates =
+            |pending_updates: &mut Vec<(RowId, Row, Row)>| -> Result<usize> {
+                if pending_updates.len() == 1 {
+                    let (rid, old_row, new_row) =
+                        std::mem::take(pending_updates).into_iter().next().unwrap();
+                    self.db.update_row_in_table_with_schema(
+                        &stmt.table,
+                        rid,
+                        old_row,
+                        new_row,
+                        &schema,
+                    )?;
+                    Ok(1)
+                } else if !pending_updates.is_empty() {
+                    let n = self.db.update_rows_batch_with_schema(
+                        &stmt.table,
+                        std::mem::take(pending_updates),
+                        &schema,
+                    )? as usize;
+                    Ok(n)
+                } else {
+                    Ok(0)
+                }
+            };
+        if !row_subqueries {
+            affected_rows += flush_pending_updates(&mut pending_updates)?;
         }
 
         // 🔑 Process write_set rows (uncommitted INSERTs in this txn).
         for (ws_row_id, ws_row) in &txn_rows {
             let row = ws_row.clone();
             let should_update = if let Some(ref where_clause) = resolved_where {
-                Self::compiled_or_eval_row(compiled_where.as_ref(), where_clause, &row, &schema)
+                match self.subquery_where_matches(where_clause, &row, &schema) {
+                    Some(b) => b,
+                    None => Self::compiled_or_eval_row(
+                        compiled_where.as_ref(),
+                        where_clause,
+                        &row,
+                        &schema,
+                    ),
+                }
             } else {
                 true
             };
             if !should_update {
                 continue;
             }
-            self.apply_update_to_write_set_row(&stmt, &schema, *ws_row_id, &row)?;
+            if row_subqueries && self.is_in_transaction() {
+                // 先只算新值（子查询看到的还是语句开始时的表）, 记录放到两段循环之后
+                let new_row = self.compute_updated_row(&resolved_assignments, &schema, &row)?;
+                deferred_write_set.push((*ws_row_id, row.clone(), new_row));
+            } else {
+                self.apply_update_to_write_set_row(&stmt, &schema, *ws_row_id, &row)?;
+            }
             affected_rows += 1;
+        }
+
+        // 所有行都求值完了, 现在按原来的先后次序写入
+        if row_subqueries {
+            if let Some(tid) = self.current_txn_id() {
+                for (row_id, row, new_row) in deferred_storage {
+                    let prior = self.db.txn_coordinator.record_pending_update(
+                        tid,
+                        &stmt.table,
+                        row_id,
+                        row,
+                        new_row,
+                        txn_stmt_watermark.unwrap_or(0),
+                    )?;
+                    self.db.txn_coordinator.record_pending_snapshot(
+                        tid,
+                        row_id,
+                        &stmt.table,
+                        prior,
+                    )?;
+                }
+            }
+            affected_rows += flush_pending_updates(&mut pending_updates)?;
+            for (ws_row_id, row, new_row) in deferred_write_set {
+                self.apply_new_row_to_write_set_row(&stmt, &schema, ws_row_id, &row, new_row)?;
+            }
         }
 
         Ok(QueryResult::Modification { affected_rows })
@@ -22967,11 +23227,14 @@ impl QueryExecutor {
         // 🔑 Resolve subqueries in WHERE clause before evaluation. Without this,
         // DELETE ... WHERE id NOT IN (SELECT ...) silently matches no rows
         // (the evaluator can't execute subqueries against an SqlRow).
+        // 🔴 相关子查询留着按行求值（subquery_where_matches）: 不带 schema 的
+        // `materialize_subqueries` 会把它们当不相关的执行 —— 外层列绑不上。
+        let schema = self.db.get_table_schema(&stmt.table)?;
         let stmt = if let Some(ref wc) = stmt.where_clause {
             if Self::expr_contains_subquery(wc) {
                 DeleteStmt {
                     table: stmt.table.clone(),
-                    where_clause: Some(self.materialize_subqueries(wc)?),
+                    where_clause: Some(self.materialize_subqueries_checked(wc, Some(&schema))?),
                 }
             } else {
                 stmt
@@ -22979,7 +23242,6 @@ impl QueryExecutor {
         } else {
             stmt
         };
-        let schema = self.db.get_table_schema(&stmt.table)?;
         // 🔴 round-20: bind WHERE columns upfront — a typo'd column in
         // DELETE ... WHERE silently deleted nothing (affected_rows: 0).
         if let Some(ref wc) = stmt.where_clause {
@@ -23125,11 +23387,14 @@ impl QueryExecutor {
                                     continue; // re-checked by the loop anyway
                                 }
                                 let sql_row = row_to_sql_row(new_row, &schema)?;
-                                let m = self
-                                    .evaluator
-                                    .eval(wc, &sql_row)
-                                    .and_then(|val| self.to_bool(&val))
-                                    .unwrap_or(false);
+                                let m = match self.subquery_where_matches(wc, new_row, &schema) {
+                                    Some(b) => b,
+                                    None => self
+                                        .evaluator
+                                        .eval(wc, &sql_row)
+                                        .and_then(|val| self.to_bool(&val))
+                                        .unwrap_or(false),
+                                };
                                 if m {
                                     ids.push(*rid);
                                 }
@@ -23154,6 +23419,17 @@ impl QueryExecutor {
             Vec::new()
         };
 
+        // 🔴 按行执行子查询的语句（WHERE 里留有子查询节点）: 子查询看到的必须是这条
+        // 语句开始时的表。自动提交下删除在循环之后才落盘; 事务里是逐行记进事务缓冲的
+        // —— 后面几行的子查询会看到前面几行已经"删了"。先把要删的行都收起来, 两段循环
+        // 都结束后再记。
+        let row_subqueries = stmt
+            .where_clause
+            .as_ref()
+            .is_some_and(Self::expr_contains_subquery);
+        let mut deferred_storage: Vec<(RowId, Row)> = Vec::new();
+        let mut deferred_write_set: Vec<RowId> = Vec::new();
+
         let mut pending_deletes: Vec<(crate::types::RowId, Vec<Value>)> = Vec::new();
         for result in row_iter {
             let (row_id, mut row) = result?;
@@ -23169,10 +23445,14 @@ impl QueryExecutor {
 
             // Filter rows (WHERE clause)
             let should_delete = if let Some(ref where_clause) = stmt.where_clause {
-                self.evaluator
-                    .eval(where_clause, &sql_row)
-                    .and_then(|val| self.to_bool(&val))
-                    .unwrap_or(false)
+                match self.subquery_where_matches(where_clause, &row, &schema) {
+                    Some(b) => b,
+                    None => self
+                        .evaluator
+                        .eval(where_clause, &sql_row)
+                        .and_then(|val| self.to_bool(&val))
+                        .unwrap_or(false),
+                }
             } else {
                 true
             };
@@ -23185,6 +23465,11 @@ impl QueryExecutor {
             // pending UPDATE for the row — DELETE subsumes it) — storage is
             // tombstoned once at COMMIT.
             if let Some(tid) = self.current_txn_id() {
+                if row_subqueries {
+                    deferred_storage.push((row_id, row));
+                    affected_rows += 1;
+                    continue;
+                }
                 let _ = self
                     .db
                     .txn_coordinator
@@ -23215,14 +23500,24 @@ impl QueryExecutor {
         for (ws_row_id, ws_row) in &txn_rows {
             let sql_row = row_to_sql_row(ws_row, &schema)?;
             let should_delete = if let Some(ref where_clause) = stmt.where_clause {
-                self.evaluator
-                    .eval(where_clause, &sql_row)
-                    .and_then(|val| self.to_bool(&val))
-                    .unwrap_or(false)
+                match self.subquery_where_matches(where_clause, ws_row, &schema) {
+                    Some(b) => b,
+                    None => self
+                        .evaluator
+                        .eval(where_clause, &sql_row)
+                        .and_then(|val| self.to_bool(&val))
+                        .unwrap_or(false),
+                }
             } else {
                 true
             };
             if !should_delete {
+                continue;
+            }
+            if row_subqueries {
+                // 等 write_set 这一段也求值完（见上）
+                deferred_write_set.push(*ws_row_id);
+                affected_rows += 1;
                 continue;
             }
             // Remove from write_set (the row was never committed to storage).
@@ -23233,6 +23528,30 @@ impl QueryExecutor {
                     .remove(&(stmt.table.clone(), *ws_row_id));
             }
             affected_rows += 1;
+        }
+
+        // 所有行都求值完了, 现在按原来的先后次序记下
+        if row_subqueries {
+            if let Some(tid) = self.current_txn_id() {
+                for (row_id, row) in deferred_storage {
+                    let _ = self
+                        .db
+                        .txn_coordinator
+                        .remove_pending_update(tid, &stmt.table, row_id);
+                    let _ = self.db.txn_coordinator.record_pending_delete(
+                        tid,
+                        &stmt.table,
+                        row_id,
+                        row,
+                    )?;
+                }
+                for ws_row_id in deferred_write_set {
+                    let ctx = self.db.txn_coordinator.get_context(tid)?;
+                    ctx.write_set
+                        .write()
+                        .remove(&(stmt.table.clone(), ws_row_id));
+                }
+            }
         }
 
         Ok(QueryResult::Modification { affected_rows })
@@ -23489,27 +23808,21 @@ impl QueryExecutor {
         ws_row_id: RowId,
         row: &Row,
     ) -> Result<()> {
-        let mut new_row = row.clone();
-        for (col_name, expr) in &stmt.assignments {
-            if let Some(cd) = schema.get_column(col_name) {
-                let new_val = if let Expr::Literal(v) = expr {
-                    v.clone()
-                } else if Self::expr_contains_subquery(expr) {
-                    let materialized = self.materialize_subqueries(expr)?;
-                    if let Expr::Literal(v) = materialized {
-                        v
-                    } else {
-                        Self::eval_expr_on_row(&materialized, row, schema).unwrap_or(Value::Null)
-                    }
-                } else {
-                    Self::eval_expr_on_row(expr, row, schema)?
-                };
-                while new_row.len() <= cd.position {
-                    new_row.push(Value::Null);
-                }
-                new_row[cd.position] = new_val;
-            }
-        }
+        let new_row = self.compute_updated_row(&stmt.assignments, schema, row)?;
+        self.apply_new_row_to_write_set_row(stmt, schema, ws_row_id, row, new_row)
+    }
+
+    /// [`Self::apply_update_to_write_set_row`] 的后半段: 新行已经算好, 把它写进事务的
+    /// write_set。按行执行子查询的 UPDATE 先把所有行的新值都算出来（子查询看到的必须是
+    /// 语句开始时的表）, 再逐个调到这里。
+    fn apply_new_row_to_write_set_row(
+        &self,
+        stmt: &UpdateStmt,
+        schema: &crate::types::TableSchema,
+        ws_row_id: RowId,
+        row: &Row,
+        new_row: Row,
+    ) -> Result<()> {
         // 🔑 Update the write_set entry (not storage — the row isn't committed yet).
         if let Some(tid) = self.current_txn_id() {
             // 🔑 Integer PK changed on a buffered row: relocate the
@@ -24163,12 +24476,31 @@ impl QueryExecutor {
 
     /// Execute CREATE INDEX statement
     fn execute_create_index(&self, stmt: CreateIndexStmt) -> Result<QueryResult> {
+        // 名字: 显式给的, 或者 "{表}_{列}"
+        let index_name = if !stmt.index_name.is_empty() {
+            stmt.index_name.clone()
+        } else {
+            // Fallback to default naming: {table}_{column}
+            format!("{}_{}", stmt.table, stmt.column)
+        };
+
+        // 🔴 已经有同名的索引: 动任何东西之前就拒绝。此前登记项是最后才写的（`register`
+        // 报 "already exists"）, 在那之前索引已经建了一遍: 全文索引那边是把内存里的索引
+        // 换成"按目录里落盘的那一份重新打开"再回填 —— 上次落盘之后表里改过的行, 新文本
+        // 从索引里消失了、旧文本还在（实测 2000 行的表改了 667 行之后 MATCH 命中 667 →
+        // 0, 落盘重开之后还是 0）。语句报了错, 索引却坏了。
         // 🆕 IF NOT EXISTS: no-op (with a notice) when the index is already
         // registered — the standard idempotent-migration shape.
-        if stmt.if_not_exists && self.db.index_registry.get(&stmt.index_name).is_some() {
-            return Ok(QueryResult::Definition {
-                message: format!("Index '{}' already exists, skipped", stmt.index_name),
-            });
+        if self.db.index_registry.get(&index_name).is_some() {
+            if stmt.if_not_exists {
+                return Ok(QueryResult::Definition {
+                    message: format!("Index '{}' already exists, skipped", index_name),
+                });
+            }
+            return Err(crate::StorageError::Index(format!(
+                "Index '{}' already exists",
+                index_name
+            )));
         }
         // Get table schema to find column type
         let schema = self.db.get_table_schema(&stmt.table)?;
@@ -24243,84 +24575,19 @@ impl QueryExecutor {
 
         // Create index based on type
         // 🆕 Use user-specified index name or generate default
-        let index_name = if !stmt.index_name.is_empty() {
-            stmt.index_name.clone()
-        } else {
-            // Fallback to default naming: {table}_{column}
-            format!("{}_{}", stmt.table, stmt.column)
-        };
-
         match index_type {
             IndexType::Text => {
-                // 1️⃣ Create empty text index
+                // 1️⃣ Create empty text index（上面已经确认过这个名字还没有索引）
                 self.db
-                    .create_text_index_with_tokenizer(&index_name, stmt.tokenizer.clone())?;
+                    .new_text_index(&index_name, stmt.tokenizer.clone())?;
 
-                // 2️⃣ 🚀 Columnar fast path: bulk build from TextSegment
+                // 2️⃣ 回填表里现有的行（列存整列扫描, 走不通再按批扫行）—— 与 Rust 的
+                // create_text_index 共用同一段
                 let column_pos = schema
                     .get_column_position(&stmt.column)
                     .ok_or_else(|| MoteDBError::ColumnNotFound(stmt.column.clone()))?;
-                let start_time = std::time::Instant::now();
-                let mut backfill_count = 0;
-
-                if let Ok(count) =
-                    self.db
-                        .build_text_index_from_columnar(&index_name, &stmt.table, column_pos)
-                {
-                    debug_log!(
-                        "[CREATE TEXT INDEX] Columnar build: {} docs in {:?}",
-                        count,
-                        start_time.elapsed()
-                    );
-                } else {
-                    // ✅ Fallback: 批量流式扫描（每批10000行，避免内存爆炸）
-                    let batch_iter = self.db.scan_table_rows_batched(&stmt.table, 10000)?;
-
-                    for batch_result in batch_iter {
-                        let batch = batch_result?;
-
-                        // 收集本批次的文本数据
-                        let texts_in_batch: Vec<_> = batch
-                            .iter()
-                            .filter_map(|(row_id, row)| {
-                                row.get(column_pos).and_then(|v| {
-                                    if let Value::Text(text) = v {
-                                        Some((*row_id, text.as_str()))
-                                    } else {
-                                        None
-                                    }
-                                })
-                            })
-                            .collect();
-
-                        // ✅ 一次写锁，批量插入整个batch
-                        if !texts_in_batch.is_empty() {
-                            if let Some(index_arc) = self.db.text_indexes.get(&index_name) {
-                                let mut index = index_arc.write();
-                                for (row_id, text) in texts_in_batch {
-                                    if let Err(e) = index.insert(row_id, text) {
-                                        debug_log!(
-                                            "⚠️ Failed to backfill text index for row {}: {}",
-                                            row_id,
-                                            e
-                                        );
-                                    } else {
-                                        backfill_count += 1;
-                                    }
-                                }
-                                // 锁在此处释放（每10000条释放一次，允许并发查询）
-                            }
-                        }
-                    }
-
-                    if backfill_count > 0 {
-                        debug_log!(
-                            "Built text index in {:?}, indexed {} rows",
-                            start_time.elapsed(),
-                            backfill_count
-                        );
-                    }
-                } // end else (columnar build failed, used row-based fallback)
+                self.db
+                    .backfill_text_index(&index_name, &stmt.table, column_pos)?;
 
                 // 3️⃣ Register metadata
                 let metadata = crate::database::index_metadata::IndexMetadata::new(
@@ -24467,14 +24734,9 @@ impl QueryExecutor {
                     }
                 }
 
-                // 🆕 Register metadata
-                let metadata = crate::database::index_metadata::IndexMetadata::new(
-                    index_name.clone(),
-                    stmt.table.clone(),
-                    stmt.column.clone(),
-                    crate::database::index_metadata::IndexType::Column,
-                );
-                self.db.index_registry.register(metadata)?;
+                // 🆕 登记项由 create_column_index_with_name 写（0.18.7 起那条路径自己
+                // 登记, Rust 的 create_column_index 与 SQL 走的是同一条）。列在这里的
+                // schema 里查到过, 所以登记一定写了; 再登记一遍只会报 "already exists"。
             }
         }
 
@@ -24510,71 +24772,17 @@ impl QueryExecutor {
             Err(e) => return Err(e),
         };
 
-        // 1. Drop column indexes for this table
-        let prefix = format!("{}.", table_name);
-        let index_names: Vec<String> = self
-            .db
-            .column_indexes
-            .iter()
-            .filter(|entry| entry.key().starts_with(&prefix))
-            .map(|entry| entry.key().clone())
-            .collect();
-        for idx_name in index_names {
-            self.db.column_indexes.remove(&idx_name);
-        }
+        // 1. 这张表的索引（内存里的、登记项、磁盘上的文件）在 `MoteDB::drop_table`
+        //    里按登记项逐个删掉。这里原来按名字猜: "`表.`" 开头、或者名字里含
+        //    "`_表名`" —— 自定义名字的索引留在内存里, 别的表名字里恰好带 `_表名`
+        //    的索引反而被摘掉。
 
-        // 2. Drop vector indexes for this table
-        let vector_idx_names: Vec<String> = self
-            .db
-            .vector_indexes
-            .iter()
-            .filter(|entry| {
-                entry.key().starts_with(&prefix)
-                    || entry.key().contains(&format!("_{}", table_name))
-            })
-            .map(|entry| entry.key().clone())
-            .collect();
-        for idx_name in vector_idx_names {
-            self.db.vector_indexes.remove(&idx_name);
-        }
-
-        // 3. Drop text indexes for this table
-        let text_idx_names: Vec<String> = self
-            .db
-            .text_indexes
-            .iter()
-            .filter(|entry| {
-                entry.key().starts_with(&prefix)
-                    || entry.key().contains(&format!("_{}", table_name))
-            })
-            .map(|entry| entry.key().clone())
-            .collect();
-        for idx_name in text_idx_names {
-            self.db.text_indexes.remove(&idx_name);
-        }
-
-        // 4. Drop i-Octree indexes for this table
-        let ioctree_idx_names: Vec<String> = self
-            .db
-            .ioctree_indexes
-            .iter()
-            .filter(|entry| {
-                entry.key().starts_with(&prefix)
-                    || entry.key().contains(&format!("_{}", table_name))
-            })
-            .map(|entry| entry.key().clone())
-            .collect();
-        for idx_name in ioctree_idx_names {
-            self.db.ioctree_indexes.remove(&idx_name);
-        }
-
-        // 5. Drop table metadata (schema, auto_increment, pk_lookup)
+        // 2. Drop table metadata (schema, auto_increment, pk_lookup) — and, inside
+        //    `MoteDB::drop_table`, this table's indexes: the in-memory handles,
+        //    their registry entries and their files
         self.db.drop_table(table_name)?;
 
-        // 6. Remove index registry entries
-        self.db.index_registry.remove_by_table(table_name);
-
-        // 7. Delete data from LSM using range delete (best effort)
+        // 3. Delete data from LSM using range delete (best effort)
         // Composite key = (table_id << 32) | row_id
         // We scan the entire range for this table_id
         let table_id = self.db.table_registry.get_table_id(table_name).unwrap_or(0);
@@ -24593,10 +24801,10 @@ impl QueryExecutor {
             debug_log!("[DROP TABLE] Warning: LSM range delete failed: {}", e);
         }
 
-        // 8. The ColSegmentStore (columnar source of truth), its on-disk
-        // segment files and the write-buffer / synced-sstable aliases are
-        // dropped inside `MoteDB::drop_table` (step 5) so the raw API and
-        // SQL stay in lockstep — see test_create_drop_recreate.
+        // 4. The ColSegmentStore (columnar source of truth), its on-disk
+        //    segment files and the write-buffer / synced-sstable aliases are
+        //    dropped inside `MoteDB::drop_table` (step 2) so the raw API and
+        //    SQL stay in lockstep — see test_create_drop_recreate.
 
         let _ = schema; // used above for validation
 
@@ -24649,6 +24857,25 @@ impl QueryExecutor {
 
         // Remove from index registry (also persists)
         self.db.index_registry.remove(index_name)?;
+
+        // 🔴 0.18.7: 磁盘上的文件也删掉。此前到这里就结束了, 文件留在 `indexes/` 下:
+        // 空间不回收（向量索引的图、全文索引的倒排）; 之后用同一个名字再建全文索引,
+        // 新索引直接接着用目录里的旧倒排 —— 上一次的条目都在里面, 改过、删过的行
+        // 照样搜得到。先从内存里摘掉再删: 索引对象的文件句柄 / 映射要先关掉。
+        let indexes_dir = self.db.path.join("indexes");
+        let paths = meta.paths_on_disk(&indexes_dir);
+        // 名字里带点的全文索引（"a.b"）与 "a" 落在同一个目录上: 另一个还登记着时文件
+        // 是它也在用的, 不删
+        let excluded = [index_name.to_string()];
+        if !self
+            .db
+            .index_registry
+            .paths_shared_with_other_indexes(&indexes_dir, &paths, &excluded)
+        {
+            for path in &paths {
+                crate::database::table::remove_index_files(path);
+            }
+        }
 
         Ok(QueryResult::Definition {
             message: format!("Index '{}' dropped", index_name),
@@ -26007,24 +26234,34 @@ impl QueryExecutor {
                 // into a NULL-filled row (`SELECT id, MATCH(..) AS s` lost
                 // the id too). Plain columns are read directly; score
                 // columns are filled right below.
-                let mut projected: Vec<Value> = Vec::with_capacity(stmt.columns.len());
-                for sel_col in &stmt.columns {
-                    let v = match sel_col {
-                        SelectColumn::Column(name) | SelectColumn::ColumnWithAlias(name, _) => {
-                            let lookup = if name.contains('.') {
-                                name.rsplit('.').next().unwrap_or(name)
-                            } else {
-                                name.as_str()
-                            };
-                            schema
-                                .get_column_position(lookup)
-                                .and_then(|pos| row.get(pos).cloned())
-                                .unwrap_or(Value::Null)
-                        }
-                        _ => Value::Null,
-                    };
-                    projected.push(v);
-                }
+                let mut projected: Vec<Value> = if stmt.columns.len() == 1
+                    && matches!(stmt.columns[0], SelectColumn::Star)
+                {
+                    // 🔴 `SELECT *`: 整行照出。星号不会展开成列（`t.*` 和与别的项
+                    // 并列的 `*` 才展开）, 走下面那个循环的话一个 `Star` 当成"认不出的
+                    // 表达式"只给一个 NULL —— 列名是 id、content, 行却是 [NULL]。
+                    row.to_vec()
+                } else {
+                    let mut projected: Vec<Value> = Vec::with_capacity(stmt.columns.len());
+                    for sel_col in &stmt.columns {
+                        let v = match sel_col {
+                            SelectColumn::Column(name) | SelectColumn::ColumnWithAlias(name, _) => {
+                                let lookup = if name.contains('.') {
+                                    name.rsplit('.').next().unwrap_or(name)
+                                } else {
+                                    name.as_str()
+                                };
+                                schema
+                                    .get_column_position(lookup)
+                                    .and_then(|pos| row.get(pos).cloned())
+                                    .unwrap_or(Value::Null)
+                            }
+                            _ => Value::Null,
+                        };
+                        projected.push(v);
+                    }
+                    projected
+                };
                 // Score-bearing SELECT columns: `MATCH(col) AGAINST(...) AS
                 // score` and the documented `BM25_SCORE(col, 'query')` —
                 // both take this row's BM25 score from the search that drove
@@ -27419,25 +27656,47 @@ impl QueryExecutor {
             // brute_force_vector_knn: buffered rows must not migrate into a
             // new segment between the segment snapshot and the buffer read.
             let _flush_guard = store.flush_lock();
-            for seg in store.segments_snapshot() {
-                if col_pos >= seg.sst.column_tags.len() {
-                    continue;
-                }
-                // row_map.key() 只有在段的 key 数组载入之后才准（此前回退到
-                // fence 估计 —— 同一块里每一行都算成块首行的 key）。
-                let _ = seg.sst.load_full_keys();
-                if let Ok(ts) = seg.sst.read_text(col_pos) {
-                    for i in 0..seg.sst.num_rows {
-                        if let Some(text) = ts.get_str(i) {
-                            matches(seg.sst.row_map.key(i) & 0xFFFF_FFFF, text);
-                        }
-                    }
-                }
+            let segs = store.segments_snapshot();
+            // 每个段的文本列在第一次读到它的行时解码一次; 读不出来的段整段跳过
+            enum TextCol {
+                NotLoaded,
+                Failed,
+                Loaded(crate::storage::lsm::columnar::TextSegment),
             }
-            for (row_id, v) in store.buffered_column_values(col_pos) {
-                if let crate::types::Value::Text(t) = v {
-                    matches(row_id, &t);
-                }
+            let mut texts: Vec<TextCol> = (0..segs.len()).map(|_| TextCol::NotLoaded).collect();
+            // 🔴 每个活行只看一次、只看最新版本（见 `for_each_live_row_of_column`）。此前
+            // 逐段扫每一个版本: 改过的行旧文本照样命中、删掉的行也在命中集合里。
+            let mut buffered: Vec<(u64, String)> = Vec::new();
+            store.for_each_live_row_of_column(
+                &segs,
+                col_pos,
+                &mut |s, i| {
+                    if col_pos >= segs[s].sst.column_tags.len() {
+                        return;
+                    }
+                    if matches!(texts[s], TextCol::NotLoaded) {
+                        texts[s] = match segs[s].sst.read_text(col_pos) {
+                            Ok(t) => TextCol::Loaded(t),
+                            Err(_) => TextCol::Failed,
+                        };
+                    }
+                    let TextCol::Loaded(tseg) = &texts[s] else {
+                        return;
+                    };
+                    if let Some(text) = tseg.get_str(i) {
+                        matches(segs[s].sst.row_map.key(i) & 0xFFFF_FFFF, text);
+                    }
+                },
+                // 写缓冲里的行带的是完整存储 key（table_id << 32 | row_id）; 成员判定拿的
+                // 是行上的 `__row_id__`（低 32 位）, 这里也截成低 32 位。
+                &mut |key, v| {
+                    if let crate::types::Value::Text(t) = v {
+                        buffered.push((key & 0xFFFF_FFFF, t.to_string()));
+                    }
+                },
+            );
+            for (id, text) in buffered {
+                matches(id, &text);
             }
         } else {
             for item in self.db.scan_table_rows_streaming(table)? {
@@ -27488,22 +27747,49 @@ impl QueryExecutor {
             // 🔑 Hold the flush lock so the auto-flush thread can't move
             // buffered rows into a new segment between the two views below.
             let _flush_guard = store.flush_lock();
-            for seg in store.segments_snapshot() {
-                if col_pos >= seg.sst.column_tags.len() {
-                    continue;
-                }
-                for (row_id, g) in seg.sst.read_spatial(col_pos).unwrap_or_default() {
-                    offer(&mut dists, row_id, &g);
-                }
+            let segs = store.segments_snapshot();
+            // 每个段的几何列在第一次读到它的行时解码一次, 按 row_id 取（一个段里 key 唯一）
+            enum Geoms {
+                NotLoaded,
+                Failed,
+                Loaded(std::collections::HashMap<u64, crate::types::Geometry>),
             }
-            // 写缓冲里的行带的是完整存储 key，段里的行是 key 的低 32 位 —— 成员
-            // 判定按后者比（行上的 `__row_id__`），这里也要截成低 32 位。此前带
-            // 完整 key 的缓冲行永远匹配不上。（缓冲行的几何体现在能解出来了，见
-            // decode_buffered_value 的 Spatial 分支，这个错位才开始显形。）
-            for (key, v) in store.buffered_column_values(col_pos) {
-                if let crate::types::Value::Spatial(g) = v {
-                    offer(&mut dists, key as u32 as u64, &g);
-                }
+            let mut geoms: Vec<Geoms> = (0..segs.len()).map(|_| Geoms::NotLoaded).collect();
+            // 🔴 每个活行只看一次、只看最新版本（见 `for_each_live_row_of_column`）。此前
+            // 逐段扫每一个版本: 改过点的行按旧的位置算距离, 删掉的行也在候选里。
+            let mut buffered: Vec<(u64, crate::types::Geometry)> = Vec::new();
+            store.for_each_live_row_of_column(
+                &segs,
+                col_pos,
+                &mut |s, i| {
+                    if col_pos >= segs[s].sst.column_tags.len() {
+                        return;
+                    }
+                    if matches!(geoms[s], Geoms::NotLoaded) {
+                        geoms[s] = match segs[s].sst.read_spatial(col_pos) {
+                            Ok(list) => Geoms::Loaded(list.into_iter().collect()),
+                            Err(_) => Geoms::Failed,
+                        };
+                    }
+                    let Geoms::Loaded(map) = &geoms[s] else {
+                        return;
+                    };
+                    let id = segs[s].sst.row_map.key(i) & 0xFFFF_FFFF;
+                    if let Some(g) = map.get(&id) {
+                        offer(&mut dists, id, g);
+                    }
+                },
+                // 写缓冲里的行带的是完整存储 key，段里的行是 key 的低 32 位 —— 成员
+                // 判定按后者比（行上的 `__row_id__`），这里也要截成低 32 位。此前带
+                // 完整 key 的缓冲行永远匹配不上。
+                &mut |key, v| {
+                    if let crate::types::Value::Spatial(g) = v {
+                        buffered.push((key & 0xFFFF_FFFF, (**g).clone()));
+                    }
+                },
+            );
+            for (id, g) in buffered {
+                offer(&mut dists, id, &g);
             }
         } else {
             for item in self.db.scan_table_rows_streaming(table)? {
@@ -28188,13 +28474,16 @@ impl QueryExecutor {
             // only trims when it creates the store, so this path had no budget
             // choke point before.
             store.trim_col_cache_to_budget();
-            let mut results: Vec<(RowId, f32)> =
-                heap.into_iter().map(|(d, id)| (id, d.0)).collect();
+            // 🔴 距离是 NaN 的行（向量里有 NaN）不是近邻, 不返回: 索引的量化拒收这样的
+            // 向量, 走索引时它们永远不会出现 —— 精确扫描必须给出同一批行（护栏按新鲜度
+            // 在两条路径之间切换）。此前 k 大于行数时精确扫描会把它们排在最后返回。
+            let mut results: Vec<(RowId, f32)> = heap
+                .into_iter()
+                .filter(|(d, _)| !d.0.is_nan())
+                .map(|(d, id)| (id, d.0))
+                .collect();
             // Ascending distance; ties broken by key for deterministic output
-            // (BinaryHeap's into_iter order is unspecified). NaN-aware: a
-            // NaN distance (NaN in a stored vector) must sort AFTER real
-            // distances — plain partial_cmp made it "equal" to everything so
-            // the row-id tiebreak could put it above an exact 0.0 match.
+            // (BinaryHeap's into_iter order is unspecified).
             results.sort_by(|a, b| nan_aware_cmp(a.1 as f64, b.1 as f64).then(a.0.cmp(&b.0)));
             return Ok(results);
         }
