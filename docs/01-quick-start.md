@@ -22,19 +22,22 @@ Python and Node.js users: `pip install motedb-python` / `npm install motedb`
 use motedb::{Database, Result};
 
 fn main() -> Result<()> {
-    // Create or open a database
-    let db = Database::open("myapp.mote")?;
+    // Create a new database
+    let db = Database::create("myapp.mote")?;
 
     Ok(())
 }
 ```
 
-> **Path handling (B-18):** the engine stores a database as a DIRECTORY
-> (holding `meta.bin`, `wal/`, `columnar_ms/`, `lsm/`, `indexes/`). If the
-> path you pass has no `.mote` suffix, one is appended silently
-> (`myapp` → `myapp.mote/`; an existing `myapp.motedb` suffix is rewritten
-> to `myapp.mote`). Pass the exact directory name (with `.mote`) when you
-> need to script backups — copy the whole directory, not a single file.
+The next time the program runs, open the database that exists now:
+`Database::open("myapp.mote")?`.
+
+> **Path handling:** a database is a directory (holding `meta.bin`, `wal/`,
+> `columnar_ms/`, `lsm/`, `indexes/`). A path with a `.mote` suffix is used
+> as it is; for any other path the suffix is put in place of the last one
+> (`myapp` → `myapp.mote/`, `myapp.motedb` → `myapp.mote`). Pass the exact
+> directory name (with `.mote`) when you script backups — copy the whole
+> directory, not a single file.
 
 ### 2. Create Tables
 
@@ -73,16 +76,15 @@ db.execute("INSERT INTO users VALUES
 #### Method 2: API Batch Insert (High Performance)
 
 ```rust
-use motedb::types::{Value, SqlRow};
-use std::collections::HashMap;
+use motedb::types::{SqlRow, Value};
 
-// Batch insert (10-20x faster than SQL)
-let mut rows = Vec::new();
+// Batch insert: one call for many rows
+let mut rows: Vec<SqlRow> = Vec::new();
 for i in 0..1000 {
-    let mut row = HashMap::new();
+    let mut row = SqlRow::new();
     row.insert("id".to_string(), Value::Integer(i));
-    row.insert("name".to_string(), Value::Text(format!("User{}", i)));
-    row.insert("email".to_string(), Value::Text(format!("user{}@example.com", i)));
+    row.insert("name".to_string(), Value::Text(format!("User{}", i).into()));
+    row.insert("email".to_string(), Value::Text(format!("user{}@example.com", i).into()));
     row.insert("age".to_string(), Value::Integer(20 + (i % 40)));
     rows.push(row);
 }
@@ -94,19 +96,25 @@ println!("Inserted {} rows", row_ids.len());
 ### 4. Query Data
 
 ```rust
-// Simple query
-let results = db.query("SELECT * FROM users WHERE age > 25")?;
-println!("Found {} users", results.row_count());
+use motedb::QueryResult;
 
-// Iterate over results
-for row_map in results.rows_as_maps() {
-    if let Some(name) = row_map.get("name") {
-        println!("Name: {:?}", name);
+// Simple query: one Vec<Value> per row, in the order of the SELECT list
+let results = db.query("SELECT * FROM users WHERE age > 25")?;
+println!("Found {} users", results.len());
+
+// With the column names
+let result = db
+    .execute("SELECT name, email FROM users WHERE age > 25")?
+    .materialize()?;
+if let QueryResult::Select { columns, rows } = result {
+    println!("{:?}", columns);
+    for row in &rows {
+        println!("Name: {:?}", row[0]);
     }
 }
 
 // Aggregate query
-let avg_result = db.query("SELECT AVG(age) as avg_age FROM users")?;
+let avg_result = db.query("SELECT AVG(age) AS avg_age FROM users")?;
 ```
 
 ### 5. Update and Delete
@@ -126,12 +134,16 @@ Indexes can significantly improve query performance.
 ### Column Index (Equality/Range Queries)
 
 ```rust
-// Create a column index (40x performance improvement)
 db.execute("CREATE INDEX users_email ON users(email)")?;
 
-// Queries will automatically use the index
 let results = db.query("SELECT * FROM users WHERE email = 'alice@example.com'")?;
 ```
+
+On a table of one million rows this query takes about 5 ms whether or not
+the column has an index — the engine scans the columnar storage either way.
+The index is what `query_by_column` reads, and what answers a
+`SELECT COUNT(*) … WHERE email = …`. The numbers are in
+[Column Index](./07-column-index.md).
 
 ### Vector Index (Similarity Search)
 
@@ -139,22 +151,25 @@ let results = db.query("SELECT * FROM users WHERE email = 'alice@example.com'")?
 // Create a vector index
 db.execute("CREATE VECTOR INDEX docs_embedding ON documents(embedding)")?;
 
-// Vector KNN search
-let query = "SELECT * FROM documents
-             ORDER BY embedding <-> [0.1, 0.2, ..., 0.5]
-             LIMIT 10";
-let results = db.query(query)?;
+// Vector KNN search: the 10 rows nearest to a query vector of the same
+// dimension. A query built in Rust is spliced in as a literal.
+let query: Vec<f32> = (0..128).map(|i| i as f32 / 128.0).collect();
+let literal: Vec<String> = query.iter().map(|x| x.to_string()).collect();
+let results = db.query(&format!(
+    "SELECT * FROM documents ORDER BY embedding <-> [{}] LIMIT 10",
+    literal.join(",")
+))?;
 ```
 
 ### Full-Text Index (Text Search)
 
 ```rust
 // Create a full-text index
-db.execute("CREATE TEXT INDEX articles_content ON articles(content)")?;
+db.execute("CREATE TEXT INDEX documents_content ON documents(content)")?;
 
 // BM25 full-text search
 let results = db.query(
-    "SELECT * FROM articles WHERE MATCH(content, 'rust database')"
+    "SELECT * FROM documents WHERE MATCH(content, 'rust database')"
 )?;
 ```
 
@@ -191,23 +206,22 @@ db.commit_transaction(tx_id)?; // Frank will be preserved
 ## Persistence
 
 ```rust
-// Manually flush to disk
+// Write everything buffered out to the files
 db.flush()?;
 
-// Close the database (auto-flushes)
+// Close the database: it flushes first. Dropping the handle does the same.
 db.close()?;
 ```
 
 ## Complete Example
 
 ```rust
-use motedb::{Database, Result};
-use motedb::types::{Value, SqlRow};
-use std::collections::HashMap;
+use motedb::types::{SqlRow, Value};
+use motedb::{Database, QueryResult, Result};
 
 fn main() -> Result<()> {
-    // 1. Open the database
-    let db = Database::open("demo.mote")?;
+    // 1. Create the database
+    let db = Database::create("demo.mote")?;
 
     // 2. Create a table
     db.execute("CREATE TABLE products (
@@ -218,15 +232,14 @@ fn main() -> Result<()> {
     )")?;
 
     // 3. Batch insert data
-    let mut rows = Vec::new();
+    let mut rows: Vec<SqlRow> = Vec::new();
     for i in 0..100 {
-        let mut row = HashMap::new();
+        let mut row = SqlRow::new();
         row.insert("id".to_string(), Value::Integer(i));
-        row.insert("name".to_string(), Value::Text(format!("Product{}", i)));
+        row.insert("name".to_string(), Value::Text(format!("Product{}", i).into()));
         row.insert("price".to_string(), Value::Float((i as f64) * 9.99));
-        row.insert("category".to_string(), Value::Text(
-            if i % 2 == 0 { "Electronics" } else { "Books" }.to_string()
-        ));
+        let category = if i % 2 == 0 { "Electronics" } else { "Books" };
+        row.insert("category".to_string(), Value::Text(category.into()));
         rows.push(row);
     }
     db.batch_insert_map("products", rows)?;
@@ -235,19 +248,25 @@ fn main() -> Result<()> {
     db.execute("CREATE INDEX products_category ON products(category)")?;
 
     // 5. Query data
-    let results = db.query("SELECT * FROM products WHERE category = 'Electronics' AND price < 200")?;
-    println!("Found {} products", results.row_count());
+    let results = db.query(
+        "SELECT * FROM products WHERE category = 'Electronics' AND price < 200"
+    )?;
+    println!("Found {} products", results.len());
 
     // 6. Aggregate query
-    let avg_result = db.query("SELECT category, AVG(price) as avg_price FROM products GROUP BY category")?;
-    for row_map in avg_result.rows_as_maps() {
-        println!("Category: {:?}, Avg Price: {:?}",
-            row_map.get("category"),
-            row_map.get("avg_price"));
+    let avg_result = db
+        .execute(
+            "SELECT category, AVG(price) AS avg_price FROM products GROUP BY category",
+        )?
+        .materialize()?;
+    if let QueryResult::Select { rows, .. } = avg_result {
+        for row in &rows {
+            println!("Category: {:?}, Avg Price: {:?}", row[0], row[1]);
+        }
     }
 
-    // 7. Persist data
-    db.flush()?;
+    // 7. Write everything out and close
+    db.close()?;
 
     Ok(())
 }
@@ -255,10 +274,10 @@ fn main() -> Result<()> {
 
 ## Performance Tips
 
-1. **Prefer batch operations**: Use `batch_insert_map()` instead of row-by-row inserts (10-20x faster)
-2. **Use indexes wisely**: Create indexes on frequently queried columns (40x performance improvement)
-3. **Use transactions**: Group multiple operations in a single transaction for better performance
-4. **Flush periodically**: Ensure data persistence
+1. **Prefer batch operations**: 10,000 single-row `INSERT` statements take 38 s — each one waits for its own fsync; one statement with 10,000 value tuples takes 15 ms, and `batch_insert_map()` 12 ms (Apple M4, release build)
+2. **Create indexes after a bulk load**: the index is built over the table once, instead of being updated row by row
+3. **Use transactions** for statements that belong together; they also share one fsync
+4. **Durability is the default**: a committed write is synced before it is acknowledged, and `close()` — or dropping the handle — writes everything out
 
 ## Next Steps
 
@@ -270,13 +289,19 @@ fn main() -> Result<()> {
 ## FAQ
 
 **Q: Should I use SQL or the API?**
-A: Prefer the SQL API, unless you need maximum-performance batch inserts, in which case use `batch_insert_map()`.
+A: SQL for everything it can express; `batch_insert_map()` when many rows go in at
+once and the rows are built in Rust anyway.
 
 **Q: When should I create indexes?**
-A: You can create indexes after data insertion, or create them before insertion (they will be incrementally updated automatically).
+A: Either. An index created after the rows are in is built from the table in one
+pass; one created before them is kept current as rows are written. For a bulk load,
+creating the indexes afterwards is the faster order.
 
 **Q: How do I ensure no data is lost?**
-A: Use transactions combined with periodic `flush()` calls, or call `flush()` after critical operations.
+A: A committed write is in the write-ahead log, and with the default
+`DurabilityLevel::GroupCommit` it is fsynced before it is acknowledged. `close()`
+— or dropping the handle — writes everything out; `flush()` does that at a point
+of your choosing.
 
 ---
 

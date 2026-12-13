@@ -1,21 +1,25 @@
 # Index System Overview
 
-MoteDB supports five major index types, each optimized for different query scenarios.
+MoteDB has four kinds of index — column, vector, full-text and spatial — and
+answers time range predicates on a `TIMESTAMP` column without one. Each guide
+says what its index changes, with measurements on a stated table (release
+build on an Apple M4 unless the guide says otherwise).
 
 ## Index Types Summary
 
-| Index Type | Use Case | Performance Boost | Applicable Scenarios |
+| Index Type | Answers | Applicable Scenarios |
 |---------|------|---------|---------|
-| [Column Index](#column-index-column) | Equality/range queries | 40x | WHERE clauses, JOINs |
-| [Vector Index](#vector-index-vector) | KNN similarity search | 100x | RAG, recommendation systems |
-| [Full-text Index](#full-text-index-text) | BM25 text search | 50x | Document retrieval, log analysis |
-| [Spatial Index](#spatial-index-spatial) | Geolocation queries | 30x | LBS, trajectory analysis |
-| [Time Series](#time-series-index-timestamp) | Time range queries | 20x | Logs, sensor data |
+| [Column Index](#column-index-column) | `query_by_column`, and `COUNT(*)` with an equality predicate | Lookups by value |
+| [Vector Index](#vector-index-vector) | Nearest neighbours by similarity | RAG, recommendation systems |
+| [Full-text Index](#full-text-index-text) | `MATCH`, ranked by BM25 | Document retrieval, log analysis |
+| [Spatial Index](#spatial-index-spatial) | 3D k-nearest, radius and box queries | Robotics, point clouds |
+| [Time Ranges](#time-ranges-timestamp) | Range predicates on a `TIMESTAMP` column | Logs, sensor data |
 
 ## Column Index (COLUMN)
 
 ### Overview
-LSM-Tree-based column index supporting fast equality and range queries.
+
+A B+-Tree from a column's values to the row ids that hold them.
 
 ### Creating an Index
 
@@ -27,35 +31,29 @@ db.execute("CREATE INDEX users_email ON users(email)")?;
 db.create_column_index("users", "email")?;
 ```
 
-### Use Cases
+Either way the index is registered: `SHOW INDEXES` lists it, `DROP INDEX`
+removes it, and `DROP TABLE` removes it with the table. The API names the
+index after the table and the column — `users.email` — so dropping it by
+name takes the name in quotes: `DROP INDEX "users.email"`.
 
-```rust
-// WHERE equality query (40x performance boost)
-db.query("SELECT * FROM users WHERE email = 'alice@example.com'")?;
+### What the Index Changes
 
-// WHERE range query
-db.query("SELECT * FROM users WHERE age >= 20 AND age <= 30")?;
+On a table of one million rows:
 
-// JOIN query optimization
-db.query("
-    SELECT u.name, o.order_id
-    FROM users u
-    JOIN orders o ON u.id = o.user_id
-    WHERE u.email = 'alice@example.com'
-")?;
-```
-
-### Performance Data
-- **Equality query**: 40x improvement (100ms -> 2.5ms)
-- **Range query**: 25x improvement
-- **Memory usage**: ~500KB per 10,000 rows
+- `query_by_column` returns the 1,000 row ids of a value in 0.003 ms. It
+  needs the index; without one it returns an error.
+- `SELECT COUNT(*) … WHERE cat = 'c500'` is answered from the index.
+- Fetching rows by a predicate — equality, a range, `IN`, a join, `GROUP BY`
+  — is a scan of the columnar storage, 5–15 ms with an index and without.
 
 **Detailed documentation**: [Column Index Guide](./07-column-index.md)
 
 ## Vector Index (VECTOR)
 
 ### Overview
-DiskANN-based vector index supporting high-performance KNN similarity search.
+
+An approximate nearest neighbour index — a DiskANN-based graph — for a
+`VECTOR` column.
 
 ### Creating an Index
 
@@ -63,37 +61,42 @@ DiskANN-based vector index supporting high-performance KNN similarity search.
 // Method 1: SQL
 db.execute("CREATE VECTOR INDEX docs_embedding ON documents(embedding)")?;
 
-// Method 2: API
+// Method 2: API — the name is the table and the column
 db.create_vector_index("docs_embedding", 128)?;
 ```
 
 ### Use Cases
 
 ```rust
-// KNN search (find the 10 most similar vectors)
+// The 10 most similar rows
 db.query("
     SELECT * FROM documents
     ORDER BY embedding <-> [0.1, 0.2, ..., 0.5]
     LIMIT 10
 ")?;
 
-// Three supported distance metrics
+// Three distance metrics
 // <->  L2 Distance (Euclidean)
-// <#>  Inner Product
+// <#>  Inner Product — the inner product itself, so larger is closer:
+//      order DESC to list the most similar rows first
 // <=>  Cosine Distance
 ```
 
 ### Performance Data
-- **Query latency**: < 5ms (100K vectors)
-- **Recall**: 95%+ (@k=10)
-- **Throughput**: 74,761 vectors/sec (bulk insert)
+
+1,000 rows with a 128-dimensional vector: 9 ms through
+`batch_insert_with_vectors_map`, the same through `batch_insert_map`. Recall
+and query latency depend on the data: the guide has them for a defined
+corpus.
 
 **Detailed documentation**: [Vector Index Guide](./08-vector-index.md)
 
 ## Full-text Index (TEXT)
 
 ### Overview
-BM25 algorithm-based full-text index supporting Chinese and English tokenization and keyword search.
+
+A BM25 index with pluggable tokenizers — whitespace, n-gram and Jieba for
+Chinese text.
 
 ### Creating an Index
 
@@ -101,20 +104,23 @@ BM25 algorithm-based full-text index supporting Chinese and English tokenization
 // Method 1: SQL
 db.execute("CREATE TEXT INDEX articles_content ON articles(content)")?;
 
-// Method 2: API
+// Method 2: API — the name is the table and the column
 db.create_text_index("articles_content")?;
 ```
+
+The index is built over the rows that are in the table when it is created;
+rows written later are indexed as they are written.
 
 ### Use Cases
 
 ```rust
-// Full-text search
+// Rows that match
 db.query("
     SELECT * FROM articles
     WHERE MATCH(content, 'rust database')
 ")?;
 
-// Sorted by BM25 score
+// Ranked by BM25 score
 db.query("
     SELECT *, BM25_SCORE(content, 'rust database') as score
     FROM articles
@@ -124,89 +130,74 @@ db.query("
 ")?;
 ```
 
-### Performance Data
-- **Query latency**: < 10ms (10,000 documents)
-- **Index size**: ~6.78MB (10,000 documents)
-- **Chinese and English tokenization**: jieba tokenizer
-
 **Detailed documentation**: [Full-text Index Guide](./09-text-index.md)
 
 ## Spatial Index (SPATIAL)
 
 ### Overview
-R-Tree-based spatial index supporting two-dimensional spatial range queries.
+
+An i-Octree over the 3D points of a `GEOMETRY` column. `SPATIAL` and `OCTREE`
+name the same index; it takes no bounds.
 
 ### Creating an Index
 
 ```rust
-use motedb::BoundingBox;
-
-// Define spatial bounds
-let bounds = BoundingBox {
-    min_x: -180.0,
-    min_y: -90.0,
-    max_x: 180.0,
-    max_y: 90.0,
-};
-
-// Method 1: SQL (requires bounds to be set via API first)
-db.create_spatial_index("locations_coords", bounds)?;
+// `coords` must be a GEOMETRY column (a VECTOR column is rejected with
+// "requires SPATIAL column")
 db.execute("CREATE SPATIAL INDEX locations_coords ON locations(coords)")?;
-
-// Method 2: API
-db.create_spatial_index("locations_coords", bounds)?;
 ```
+
+`CREATE … INDEX` on a name that already has an index fails with "already
+exists" before anything is touched; `CREATE … INDEX IF NOT EXISTS …` creates
+it only when it does not exist yet.
 
 ### Use Cases
 
 ```rust
-// Bounding box range query
+// Bounding box
 db.query("
     SELECT * FROM locations
-    WHERE ST_WITHIN(coords, 116.0, 39.0, 117.0, 40.0)
+    WHERE ST_WITHIN_3D(coords, 116.0, 39.0, 0.0, 117.0, 40.0, 10.0)
 ")?;
 
-// Distance query
+// The 10 nearest points
 db.query("
-    SELECT *, ST_DISTANCE(coords, 116.4, 39.9) as distance
-    FROM locations
-    WHERE ST_DISTANCE(coords, 116.4, 39.9) < 10.0
-    ORDER BY distance ASC
+    SELECT * FROM locations
+    WHERE ST_KNN_3D(coords, 116.4, 39.9, 0.0, 10)
 ")?;
 ```
 
-### Performance Data
-- **Query latency**: < 5ms (50,000 points)
-- **Bulk insert**: 50,000 points in ~85ms
-- **Memory usage**: ~2MB (50,000 points)
-
 **Detailed documentation**: [Spatial Index Guide](./10-spatial-index.md)
 
-## Time Series Index (TIMESTAMP)
+## Time Ranges (TIMESTAMP)
 
 ### Overview
-Index optimized for time series data, supporting efficient time range queries.
+
+A range predicate on a `TIMESTAMP` column is evaluated as part of the table's
+columnar scan. There is no index to create.
 
 ### Creating an Index
 
 ```rust
-// Automatically supported when a table includes a TIMESTAMP field
+// Nothing to create: a table with a TIMESTAMP column answers time range
+// queries as soon as it has rows. `timestamp` is a keyword — name the
+// column `ts` or `created_at`.
 db.execute("CREATE TABLE sensor_data (
-    id INT,
+    id INT PRIMARY KEY,
     sensor_id INT,
     value FLOAT,
-    timestamp TIMESTAMP
+    ts TIMESTAMP
 )")?;
 ```
 
 ### Use Cases
 
 ```rust
-// Time range query
+// Time range
 db.query("
     SELECT * FROM sensor_data
-    WHERE timestamp >= 1609459200
-      AND timestamp <= 1640995200
+    WHERE ts >= '2021-01-01 00:00:00'
+      AND ts <= '2021-01-02 00:00:00'
 ")?;
 
 // Combined with aggregation
@@ -216,17 +207,19 @@ db.query("
         AVG(value) as avg_value,
         COUNT(*) as count
     FROM sensor_data
-    WHERE timestamp >= 1609459200
-      AND timestamp <= 1640995200
+    WHERE ts >= '2021-01-01 00:00:00'
+      AND ts <= '2021-01-02 00:00:00'
     GROUP BY sensor_id
 ")?;
 ```
 
 ### Performance Data
-- **Query latency**: < 8ms (100,000 data points)
-- **Range query**: 20x improvement
 
-**Detailed documentation**: [Time Series Index Guide](./11-timestamp-index.md)
+On a table of one million rows — one row per second — a `COUNT(*)` over an
+hour or a day takes 1.1 ms and `GROUP BY sensor_id` with `AVG(value)` over
+the same windows 5.1–5.6 ms.
+
+**Detailed documentation**: [Timestamp Index Guide](./11-timestamp-index.md)
 
 ## Index Selection Guide
 
@@ -234,23 +227,22 @@ db.query("
 
 ```rust
 db.execute("CREATE TABLE users (
-    id INT,
+    id INT PRIMARY KEY,
     email TEXT,
     age INT,
     created_at TIMESTAMP
 )")?;
 
-// Create column index (email is frequently used in WHERE)
-db.execute("CREATE INDEX users_email ON users(email)")?;
-
-// TIMESTAMP field automatically supports time range queries
+// Rows by email are a scan of the table — a few milliseconds per million
+// rows. A column index is for code that calls `query_by_column`:
+db.create_column_index("users", "email")?;
 ```
 
 ### Scenario 2: Document Retrieval System (RAG)
 
 ```rust
 db.execute("CREATE TABLE documents (
-    id INT,
+    id INT PRIMARY KEY,
     title TEXT,
     content TEXT,
     embedding VECTOR(768),
@@ -268,41 +260,31 @@ db.execute("CREATE TEXT INDEX docs_content ON documents(content)")?;
 
 ```rust
 db.execute("CREATE TABLE pois (
-    id INT,
+    id INT PRIMARY KEY,
     name TEXT,
     category TEXT,
-    coords VECTOR(2)
+    coords GEOMETRY
 )")?;
 
-// Spatial index (geolocation queries)
-let bounds = BoundingBox {
-    min_x: -180.0, min_y: -90.0,
-    max_x: 180.0, max_y: 90.0
-};
-db.create_spatial_index("pois_coords", bounds)?;
-
-// Column index (category filtering)
-db.execute("CREATE INDEX pois_category ON pois(category)")?;
+// Spatial index (k-nearest, radius and box queries)
+db.execute("CREATE SPATIAL INDEX pois_coords ON pois(coords)")?;
 ```
 
 ### Scenario 4: IoT Sensor Data
 
 ```rust
 db.execute("CREATE TABLE sensor_readings (
-    id INT,
+    id INT PRIMARY KEY,
     sensor_id INT,
     value FLOAT,
-    location VECTOR(2),
-    timestamp TIMESTAMP
+    location GEOMETRY,
+    ts TIMESTAMP
 )")?;
 
-// Column index (query by sensor ID)
-db.execute("CREATE INDEX readings_sensor ON sensor_readings(sensor_id)")?;
-
 // Spatial index (query by location)
-db.create_spatial_index("readings_location", bounds)?;
+db.execute("CREATE SPATIAL INDEX readings_location ON sensor_readings(location)")?;
 
-// TIMESTAMP (time range queries) automatically supported
+// Time range queries need no index
 ```
 
 ## Index Management
@@ -319,6 +301,10 @@ let result = db.query("SHOW INDEXES FROM users")?;
 db.execute("DROP INDEX users_email ON users")?;
 ```
 
+`DROP INDEX` removes the index, its registry entry and its files under `indexes/`;
+creating an index again under the same name builds it from the rows that are in the
+table at that point. `DROP TABLE` does the same for every index of the table.
+
 ### Index Statistics
 
 ```rust
@@ -326,40 +312,25 @@ db.execute("DROP INDEX users_email ON users")?;
 let stats = db.vector_index_stats("docs_embedding")?;
 println!("Total vectors: {}", stats.total_vectors);
 
-// Spatial index statistics
-let stats = db.spatial_index_stats("locations_coords")?;
-println!("Total spatial points: {}", stats.total_entries);
+println!("Dimension: {}", stats.dimension);
+println!("Memory usage: {} bytes", stats.memory_usage);
 ```
 
-## Performance Comparison
+`vector_index_stats()` returns an error when no vector index of that name is loaded.
+There is no statistics call for column, full-text or spatial indexes.
 
-### Without Index vs. With Index
+## Bulk Insert Performance
 
-```rust
-// Test data: 10,000 records
-
-// Without index: 100ms (full table scan)
-db.query("SELECT * FROM users WHERE email = 'alice@example.com'")?;
-
-// With column index: 2.5ms (40x performance improvement)
-db.execute("CREATE INDEX users_email ON users(email)")?;
-db.query("SELECT * FROM users WHERE email = 'alice@example.com'")?;
-```
-
-### Bulk Insert Performance
-
-| Data Type | Count | Insert Time | Throughput |
-|---------|-------|---------|--------|
-| Regular data | 10,000 | 14ms | 737,112 rows/sec |
-| Vector data (128-dim) | 1,000 | 13ms | 74,761 vectors/sec |
-| Spatial data | 50,000 | 85ms | 588,235 points/sec |
+10,000 rows of four columns take 12 ms through `batch_insert_map()` — 850,000
+rows per second; a statement per row takes 38 s. 1,000 rows with a
+128-dimensional vector take 9 ms through `batch_insert_with_vectors_map()`.
+[Batch Operations](./04-batch-operations.md) has the comparison.
 
 ## Best Practices
 
-1. **Insert data first, create indexes later** (for large datasets)
-2. **Use indexes judiciously**: more is not always better; indexes consume memory
-3. **Regularly review statistics**: monitor index performance
-4. **Prefer batch operations**: use `batch_insert_map()` for better performance
+1. **Insert data first, create indexes later**: an index is built over the table in one pass instead of being updated row by row
+2. **Create the index a search needs**: vector, full-text and spatial searches scan the whole table without one; a column index is for `query_by_column` and equality counts
+3. **Prefer batch operations**: use `batch_insert_map()` and its variants
 
 ## Next Steps
 
@@ -367,7 +338,7 @@ db.query("SELECT * FROM users WHERE email = 'alice@example.com'")?;
 - [Vector Index Guide](./08-vector-index.md)
 - [Full-text Index Guide](./09-text-index.md)
 - [Spatial Index Guide](./10-spatial-index.md)
-- [Time Series Index Guide](./11-timestamp-index.md)
+- [Timestamp Index Guide](./11-timestamp-index.md)
 
 ---
 

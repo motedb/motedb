@@ -79,12 +79,17 @@ pub fn create_with_config<P: AsRef<Path>>(
 **Example**:
 ```rust
 let config = DBConfig {
-    memtable_size_mb: 16,
-    row_cache_size: 10000,
+    row_cache_size: Some(10_000),
+    max_result_rows: Some(500_000),
     ..Default::default()
 };
 let db = Database::create_with_config("myapp.mote", config)?;
 ```
+
+A configuration that is not valid (`num_partitions` is not a power of two,
+`lsm_config.memtable_size_limit` is 0, …) is rejected with an error. The
+fields are listed under [DBConfig](#dbconfig); the presets are compared in
+[Installation & Configuration](./02-installation.md#presets).
 
 ### open
 
@@ -113,7 +118,31 @@ let db = Database::open("myapp.mote")?;
 > `.lock` file: the second process's open fails with "Database is
 > already open by another process".
 
-### flush### flush
+### open_with_config
+
+Open an existing database with a configuration.
+
+```rust
+pub fn open_with_config<P: AsRef<Path>>(path: P, config: DBConfig) -> Result<Self>
+```
+
+**Example**:
+```rust
+let db = Database::open_with_config("myapp.mote", DBConfig::for_edge())?;
+```
+
+### open_readonly / open_shared_readonly
+
+`open_readonly(container)` opens a MOTESNAP container file read-only: it is
+extracted once into a cache directory under the system temp dir, every write
+is refused, and any number of readers can share it.
+
+`open_shared_readonly(path)` opens a database directory with a shared lock,
+so that several processes read it while no process has it open for writing.
+It requires a clean close beforehand and errors otherwise — open the database
+once in write mode and close it, or run `CHECKPOINT`.
+
+### flush
 
 Flush all data to disk.
 
@@ -152,6 +181,25 @@ let db = Database::open("/mnt/usb/robot_backup")?;
 snapshot is opened from the exact path passed in. `dest` must not already
 exist. If a flush/checkpoint is in progress the call errors — retry.
 
+### checkpoint
+
+Write out the WAL and merge the tail segments of every table. What it
+rewrites — and what it leaves on disk — is described in
+[Transaction Management](./05-transactions.md#wal--checkpoint).
+
+```rust
+pub fn checkpoint(&self) -> Result<()>
+```
+
+**Example**:
+```rust
+db.execute("INSERT INTO users VALUES (1, 'Alice', 25)")?;
+db.checkpoint()?;
+```
+
+`checkpoint_full()` also rebuilds the indexes; it is the slower variant that
+`close()` uses to make sure the indexes are complete.
+
 ### close
 
 Close the database (explicit call; normally handled automatically by Drop).
@@ -164,33 +212,66 @@ pub fn close(&self) -> Result<()>
 
 ### query
 
-Execute a SQL query and return results.
+Execute a `SELECT` and return its rows — shorthand for
+`execute(sql)?.materialize()` with the `Select` rows taken out.
 
 ```rust
-pub fn query(&self, sql: &str) -> Result<QueryResult>
+pub fn query(&self, sql: &str) -> Result<Vec<Vec<Value>>>
 ```
 
 **Example**:
 ```rust
-let results = db.query("SELECT * FROM users WHERE age > 18")?;
+let rows = db.query("SELECT id, name FROM users WHERE age > 18")?;
+for row in &rows {
+    println!("{:?} {:?}", row[0], row[1]);
+}
 ```
+
+**Returns**: one `Vec<Value>` per row, in the order of the SELECT list; an
+empty `Vec` for a statement that returns no rows.
 
 ### execute
 
-Execute a SQL statement (INSERT/UPDATE/DELETE/CREATE/DROP).
+Execute any SQL statement.
 
 ```rust
-pub fn execute(&self, sql: &str) -> Result<QueryResult>
+pub fn execute(&self, sql: &str) -> Result<StreamingQueryResult>
 ```
+
+`execute` returns a streaming result; `materialize()` collects it into a
+`QueryResult` (an enum — see [QueryResult](#queryresult)):
 
 **Example**:
 ```rust
 db.execute("CREATE TABLE users (id INT, name TEXT)")?;
 db.execute("INSERT INTO users VALUES (1, 'Alice')")?;
-db.execute("UPDATE users SET name = 'Bob' WHERE id = 1")?;
+let result = db.execute("UPDATE users SET name = 'Bob' WHERE id = 1")?.materialize()?;
+println!("{} row(s) changed", result.affected_rows());
 ```
 
-## Transaction Management
+A large `SELECT` can be consumed row by row without materializing it:
+
+```rust
+use motedb::StreamingControl;
+
+let outcome = db
+    .execute("SELECT id, name FROM users")?
+    .for_each(
+        |_columns, row| {
+            println!("{:?}", row);
+            Ok(StreamingControl::Continue)
+        },
+        None,
+    )?;
+println!("{} row(s)", outcome.rows_processed);
+```
+
+The callback sees the column names and one row; return
+`Ok(StreamingControl::Break)` to stop early. The third argument caps the
+number of rows (`None` = no cap); `outcome.rows_processed` is how many rows
+the callback saw. The statement set is described in
+[SQL Operations](./03-sql-operations.md).
+
 
 ### begin_transaction
 
@@ -301,7 +382,7 @@ let mut rows = Vec::new();
 for i in 0..1000 {
     let mut row = HashMap::new();
     row.insert("id".to_string(), Value::Integer(i));
-    row.insert("name".to_string(), Value::Text(format!("User{}", i)));
+    row.insert("name".to_string(), Value::Text(format!("User{}", i).into()));
     rows.push(row);
 }
 
@@ -321,13 +402,15 @@ pub fn batch_insert_with_vectors_map(
 ) -> Result<Vec<RowId>>
 ```
 
-**Example**:
+**Example** (table `documents` with an `embedding VECTOR(128)` column):
 ```rust
+use motedb::types::ArcVec;
+
 let mut rows = Vec::new();
 for i in 0..1000 {
     let mut row = HashMap::new();
     row.insert("id".to_string(), Value::Integer(i));
-    row.insert("embedding".to_string(), Value::Vector(vec![0.1; 128]));
+    row.insert("embedding".to_string(), Value::Vector(ArcVec::new(vec![0.1; 128])));
     rows.push(row);
 }
 
@@ -366,22 +449,23 @@ types, VECTOR or SPATIAL values are lists of Python objects (`None` for NULL).
 
 ### create_column_index
 
-Create a column index (for fast equality and range queries).
+Create a column index on a column — the same index as
+`CREATE INDEX users.email ON users (email)`. It is registered under the name
+`users.email`: `SHOW INDEXES FROM users` lists it and `DROP INDEX "users.email"`
+removes it. Called for a column that already has a column index, it does
+nothing.
 
 ```rust
-pub fn create_column_index(
-    &self,
-    table_name: &str,
-    column_name: &str
-) -> Result<()>
+pub fn create_column_index(&self, table_name: &str, column_name: &str) -> Result<()>
 ```
 
 **Example**:
 ```rust
 db.create_column_index("users", "email")?;
 
-// Queries will automatically use the index (40x performance improvement)
-let results = db.query("SELECT * FROM users WHERE email = 'alice@example.com'")?;
+// Reads the index
+let row_ids = db
+    .query_by_column("users", "email", &Value::Text("alice@example.com".into()))?;
 ```
 
 ### create_vector_index
@@ -389,24 +473,37 @@ let results = db.query("SELECT * FROM users WHERE email = 'alice@example.com'")?
 Create a vector index (for KNN similarity search).
 
 ```rust
+// Database
+pub fn create_vector_index(&self, index_name: &str, dimension: usize) -> Result<()>
+
+// MoteDB — the metric is None (L2) or Some("cosine")
 pub fn create_vector_index(
     &self,
     index_name: &str,
-    dimension: usize
+    dimension: usize,
+    metric: Option<&str>
 ) -> Result<()>
 ```
 
-**Example**:
+The name follows the `{table}_{column}` convention — that is how the table and
+the column are resolved; the longest table name wins, so table names with
+underscores work. Like the SQL form, the index is registered: `SHOW INDEXES`
+lists it and `DROP INDEX` removes it.
+
+**Example** (table `docs` with an `embedding VECTOR(128)` column):
 ```rust
 db.create_vector_index("docs_embedding", 128)?;
 
-// SQL vector search
-let results = db.query("
-    SELECT * FROM docs
-    ORDER BY embedding <-> [0.1, 0.2, ..., 0.5]
-    LIMIT 10
-")?;
+// SQL vector search; the query vector has the column's dimension
+let query: Vec<f32> = (0..128).map(|i| i as f32 / 128.0).collect();
+let literal: Vec<String> = query.iter().map(|x| x.to_string()).collect();
+let results = db.query(&format!(
+    "SELECT * FROM docs ORDER BY embedding <-> [{}] LIMIT 10",
+    literal.join(",")
+))?;
 ```
+
+Tuning and the rebuild rules: [Vector Index](./08-vector-index.md).
 
 ### create_text_index
 
@@ -416,57 +513,58 @@ Create a full-text index (for BM25 text search).
 pub fn create_text_index(&self, index_name: &str) -> Result<()>
 ```
 
-**Example**:
+The name follows the `{table}_{column}` convention — that is how the table and
+the column are resolved. The rows the table already has are indexed, as with
+the statement; the index is registered, so `SHOW INDEXES` lists it and
+`DROP INDEX` removes it. Calling it for a name that already exists does
+nothing. A name that matches no table and column gives an index of its own,
+maintained by hand with `insert_text` / `delete_text`; it is not registered,
+and it is gone after a reopen.
+
+**Example** (table `articles` with a `content TEXT` column):
 ```rust
 db.create_text_index("articles_content")?;
 
-let results = db.query("
-    SELECT * FROM articles
-    WHERE MATCH(content, 'rust database')
-")?;
+let results = db.query(
+    "SELECT * FROM articles WHERE MATCH(content, 'rust database')"
+)?;
 ```
 
-### create_spatial_index
+Tokenizers and the statement form: [Text Index](./09-text-index.md).
 
-Create a spatial index (for geographic location queries).
+### create_ioctree_index
+
+Create a spatial (i-Octree) index for a column of 3D points. The name follows
+the `{table}_{column}` convention — that is how the table and the column are
+resolved. The SQL form `CREATE SPATIAL INDEX name ON table (column)` takes an
+explicit name and column and is what most applications use.
 
 ```rust
-pub fn create_spatial_index(
-    &self,
-    index_name: &str,
-    bounds: BoundingBox
-) -> Result<()>
+pub fn create_ioctree_index(&self, index_name: &str) -> Result<()>
 ```
 
-**Example**:
+**Example** (table `locations`, `GEOMETRY` column `coords`):
 ```rust
-use motedb::BoundingBox;
+db.create_ioctree_index("locations_coords")?;
 
-let bounds = BoundingBox {
-    min_x: -180.0,
-    min_y: -90.0,
-    max_x: 180.0,
-    max_y: 90.0,
-};
-db.create_spatial_index("locations_coords", bounds)?;
-
-let results = db.query("
-    SELECT * FROM locations
-    WHERE ST_WITHIN(coords, 116.0, 39.0, 117.0, 40.0)
-")?;
+let results = db.query(
+    "SELECT * FROM locations WHERE ST_KNN_3D(coords, 116.0, 39.0, 0.0, 10)"
+)?;
 ```
 
-### drop_index
+The queries are listed in [Spatial Index](./10-spatial-index.md).
 
-Drop an index.
+### drop an index
+
+There is no Rust method for this; use SQL:
 
 ```rust
-pub fn drop_index(
-    &self,
-    table_name: &str,
-    index_name: &str
-) -> Result<()>
+db.execute("DROP INDEX users_email")?;   // ON <table> may follow the name
 ```
+
+`DROP INDEX` removes the index, its entry in the index registry and its files
+under `indexes/`; an index created again under that name starts empty. It
+cannot run inside a transaction.
 
 ## Query API
 
@@ -483,8 +581,14 @@ pub fn query_by_column(
 ) -> Result<Vec<RowId>>
 ```
 
+Both this and `query_by_column_range` read the column index of the column:
+create one first (`create_column_index` or `CREATE INDEX`), otherwise they
+return an error.
+
 **Example**:
 ```rust
+db.create_column_index("users", "email")?;
+
 let row_ids = db.query_by_column(
     "users",
     "email",
@@ -508,6 +612,8 @@ pub fn query_by_column_range(
 
 **Example**:
 ```rust
+db.create_column_index("users", "age")?;
+
 let row_ids = db.query_by_column_range(
     "users",
     "age",
@@ -565,29 +671,6 @@ for (row_id, score) in results {
 }
 ```
 
-### spatial_search
-
-Spatial bounding box query.
-
-```rust
-pub fn spatial_search(
-    &self,
-    index_name: &str,
-    bbox: &BoundingBox
-) -> Result<Vec<RowId>>
-```
-
-**Example**:
-```rust
-let bbox = BoundingBox {
-    min_x: 116.0,
-    min_y: 39.0,
-    max_x: 117.0,
-    max_y: 40.0,
-};
-let results = db.spatial_search("locations_coords", &bbox)?;
-```
-
 ### query_timestamp_range
 
 Time-series range query.
@@ -600,10 +683,10 @@ pub fn query_timestamp_range(
 ) -> Result<Vec<RowId>>
 ```
 
-**Example**:
+**Example** (`TIMESTAMP` values are microseconds since the Unix epoch):
 ```rust
-let start_ts = 1609459200;  // 2021-01-01 00:00:00
-let end_ts = 1640995200;    // 2022-01-01 00:00:00
+let start_ts = 1_609_459_200_000_000;  // 2021-01-01 00:00:00 UTC
+let end_ts = 1_640_995_200_000_000;    // 2022-01-01 00:00:00 UTC
 let row_ids = db.query_timestamp_range(start_ts, end_ts)?;
 ```
 
@@ -620,41 +703,27 @@ pub fn vector_index_stats(
 ) -> Result<VectorIndexStats>
 ```
 
+Returns an error when no vector index of that name is loaded (dropped, or failed to
+load at open).
+
 **Returns**:
 ```rust
 pub struct VectorIndexStats {
     pub total_vectors: usize,
     pub dimension: usize,
-    pub avg_neighbors: f32,
-    pub memory_usage_mb: f64,
+    pub cache_hit_rate: f32,
+    pub memory_usage: usize,
+    pub disk_usage: usize,
 }
 ```
+
+`memory_usage` and `disk_usage` are in bytes.
 
 **Example**:
 ```rust
 let stats = db.vector_index_stats("docs_embedding")?;
 println!("Total vectors: {}", stats.total_vectors);
-println!("Average neighbors: {}", stats.avg_neighbors);
-```
-
-### spatial_index_stats
-
-Get spatial index statistics.
-
-```rust
-pub fn spatial_index_stats(
-    &self,
-    index_name: &str
-) -> Result<SpatialIndexStats>
-```
-
-**Returns**:
-```rust
-pub struct SpatialIndexStats {
-    pub total_entries: usize,
-    pub tree_height: usize,
-    pub memory_usage_mb: f64,
-}
+println!("Memory usage: {} bytes", stats.memory_usage);
 ```
 
 ### transaction_stats
@@ -668,9 +737,11 @@ pub fn transaction_stats(&self) -> TransactionStats
 **Returns**:
 ```rust
 pub struct TransactionStats {
-    pub active_transactions: usize,
+    pub active_transactions: u64,
     pub total_committed: u64,
-    pub total_aborted: u64,
+    pub total_versions: u64,
+    pub total_rows_with_versions: u64,
+    pub avg_versions_per_row: f64,
 }
 ```
 
@@ -723,26 +794,25 @@ if let Some(row) = db.get_row_map("users", 1)? {
 }
 ```
 
-### update_row_map
+### update_row
 
-Update a row (using HashMap).
+Update a row by its row id.
 
 ```rust
-pub fn update_row_map(
+pub fn update_row(
     &self,
     table_name: &str,
     row_id: RowId,
-    new_sql_row: SqlRow
+    new_row: Row
 ) -> Result<()>
 ```
 
 **Example**:
 ```rust
-let mut new_row = HashMap::new();
-new_row.insert("id".to_string(), Value::Integer(1));
-new_row.insert("name".to_string(), Value::Text("Bob".into()));
+// `Row` is `Vec<Value>` in column order: (id, name)
+let new_row = vec![Value::Integer(1), Value::Text("Bob".into())];
 
-db.update_row_map("users", 1, new_row)?;
+db.update_row("users", 1, new_row)?;
 ```
 
 ## Data Types
@@ -754,11 +824,27 @@ pub enum Value {
     Null,
     Integer(i64),
     Float(f64),
-    Text(String),
+    Text(ArcString),
     Bool(bool),
-    Vector(Vec<f32>),
-    Timestamp(i64),
+    Vector(ArcVec),
+    Tensor(Box<Tensor>),
+    Spatial(Box<Geometry>),
+    TextDoc(Box<Text>),
+    Blob(ArcBytes),
+    Timestamp(Timestamp),
+    Date(Date),
 }
+```
+
+`Text`, `Vector` and `Blob` hold their data behind an `Arc`. The usual way
+to build them:
+
+```rust
+use motedb::types::{ArcVec, Geometry, Point3D, Value};
+
+Value::Text("Alice".into());                        // &str or String
+Value::Vector(ArcVec::new(vec![0.1, 0.2, 0.3]));
+Value::Spatial(Box::new(Geometry::Point3D(Point3D::new(1.0, 2.0, 3.0))));
 ```
 
 ### SqlRow
@@ -767,69 +853,148 @@ pub enum Value {
 pub type SqlRow = HashMap<String, Value>;
 ```
 
+A row keyed by column name — the format of `insert_row_map`,
+`batch_insert_map` and `get_row_map`. `update_row` takes the row as a
+`Vec<Value>` in column order instead.
+
 ### BoundingBox
 
 ```rust
 pub struct BoundingBox {
-    pub min_x: f32,
-    pub min_y: f32,
-    pub max_x: f32,
-    pub max_y: f32,
+    pub min_x: f64,
+    pub min_y: f64,
+    pub max_x: f64,
+    pub max_y: f64,
 }
 ```
 
 ### QueryResult
 
+What `execute(sql)?.materialize()?` returns:
+
 ```rust
-pub struct QueryResult {
-    pub columns: Vec<String>,
-    pub rows: Vec<SqlRow>,
-    pub affected_rows: usize,
+pub enum QueryResult {
+    Select {
+        columns: Vec<String>,
+        rows: Vec<Vec<Value>>,
+    },
+
+    Modification { affected_rows: usize },
+
+    Definition { message: String },
 }
 ```
+
+`result.affected_rows()` is the number of rows a write changed (0 for
+anything else), `result.select_rows()` is `Some((&columns, &rows))` for a
+`SELECT`, and `result.row_count()` is the number of rows returned or
+changed.
 
 ## DBConfig
 
 ```rust
 pub struct DBConfig {
-    pub memtable_size_mb: usize,
-    pub row_cache_size: usize,
-    pub lsm_max_levels: usize,
-    pub compression: bool,
-    pub enable_wal: bool,
-    pub auto_flush_interval: u64,
-    pub durability_level: DurabilityLevel,
-    pub bloom_filter_bits: usize,
+    pub read_only: bool,
+    pub strict_clean_open: bool,
+    pub wal_config: WALConfig,
+    pub num_partitions: u8,
+    pub lsm_config: LSMConfig,
+    pub row_cache_size: Option<usize>,
+    pub pk_lookup_capacity: usize,
+    pub column_index_buffer_size: usize,
+    pub max_result_rows: Option<usize>,
+    pub compact_storage: bool,
+    pub index_update_strategy: IndexUpdateStrategy,
+    pub query_timeout_secs: Option<u64>,
+    pub auto_checkpoint: Option<AutoCheckpointConfig>,
+    pub columnar_config: ColumnarConfig,
+    pub col_cache_budget_mb: Option<usize>,
+    pub vector_cache_budget_mb: Option<usize>,
 }
 ```
 
-**Default values**:
+Build one with a struct literal and `..Default::default()`, or start from a
+preset — `for_financial`, `for_general`, `for_testing`, `for_edge`,
+`for_robotics` and `for_embodied`.
+
+| Field | Default | Description |
+|---|---|---|
+| `wal_config` | group commit | `WALConfig`; `durability_level` is the part the engine reads |
+| `num_partitions` | `4` | Number of write partitions; must be a power of two |
+| `lsm_config` | `LSMConfig::default()` | `memtable_size_limit` (4 MiB), bloom filter and SSTable compression settings |
+| `row_cache_size` | `Some(2000)` | Rows held in the row cache; `None` = 10,000 |
+| `pk_lookup_capacity` | `5_000` | Primary-key → row id entries held per table |
+| `column_index_buffer_size` | `4 * 1024 * 1024` | Write buffer of each column index, in bytes |
+| `max_result_rows` | `Some(100_000)` | Rows a single `SELECT` returns at most; `None` = no limit |
+| `compact_storage` | `false` | zstd-compress segment files |
+| `col_cache_budget_mb` | `None` (64 MB) | Decoded column data held in memory, per table |
+| `vector_cache_budget_mb` | `None` (64 MB) | Decoded `VECTOR` columns held in memory, per table |
+| `auto_checkpoint` | `Some(AutoCheckpointConfig::default())` | When a checkpoint runs by itself; `None` switches it off |
+| `columnar_config` | `ColumnarConfig::default()` | Columnar store that `TIMESERIES` tables are written to |
+| `index_update_strategy` | `BatchOnly` | Which index kinds a write updates at once: `BatchOnly`, `Hybrid { realtime_index_types }`, `Realtime` |
+| `read_only`, `strict_clean_open` | `false` | Set by `open_readonly` and `open_shared_readonly`; leave them at the default |
+| `query_timeout_secs` | `Some(30)` | Not enforced — see below |
+
+**Accepted, but not read by the engine in 0.18**: `query_timeout_secs` — no
+query is cancelled, there is no timeout error — and the `WALConfig` fields
+`wal_dir`, `max_wal_size` and `enable_compression`; the WAL always lives in
+`<database>/wal`. They are kept so that struct literals written against
+older releases keep compiling.
+
+## WALConfig
+
 ```rust
-impl Default for DBConfig {
-    fn default() -> Self {
-        Self {
-            memtable_size_mb: 8,
-            row_cache_size: 10000,
-            lsm_max_levels: 4,
-            compression: true,
-            enable_wal: true,
-            auto_flush_interval: 60,
-            durability_level: DurabilityLevel::Full,
-            bloom_filter_bits: 10,
-        }
-    }
+pub struct WALConfig {
+    pub durability_level: DurabilityLevel,
+    pub wal_dir: String,
+    pub max_wal_size: u64,
+    pub enable_compression: bool,
 }
 ```
+
+`WALConfig::for_financial()`, `for_general()`, `for_logging()` and
+`for_testing()` return the synchronous, group-commit, periodic (100 ms) and
+no-sync settings. The levels are explained under
+[DurabilityLevel](#durabilitylevel).
 
 ## DurabilityLevel
 
 ```rust
 pub enum DurabilityLevel {
-    None,    // No durability guarantee (fastest)
-    Memory,  // Memory-only flush
-    Full,    // Full durability (safest)
+    Synchronous,
+    GroupCommit {
+        max_batch_size: usize,
+        max_wait_us: u64,
+    },
+    Periodic {
+        interval_ms: u64,
+    },
+    NoSync,
 }
 ```
+
+The default is `GroupCommit { max_batch_size: 1000, max_wait_us: 1000 }`.
+
+| Level | A committed write is … | A crash loses |
+|---|---|---|
+| `Synchronous` | fsynced before it is acknowledged | nothing that was acknowledged |
+| `GroupCommit` | fsynced together with the writes committed alongside it | nothing that was acknowledged |
+| `Periodic` | synced every `interval_ms` | up to `interval_ms` of writes |
+| `NoSync` | handed to the operating system only | whatever it has not written — tests and benchmarks |
+
+## AutoCheckpointConfig
+
+```rust
+pub struct AutoCheckpointConfig {
+    pub max_wal_size_bytes: u64,   // default 16 MiB
+    pub min_interval_secs: u64,    // default 60
+    pub max_segment_count: usize,  // default 32
+}
+```
+
+Every `min_interval_secs` seconds a checkpoint runs when the WAL directory
+has grown to `max_wal_size_bytes`, or the tables hold `max_segment_count`
+segments in total.
 
 ---
 

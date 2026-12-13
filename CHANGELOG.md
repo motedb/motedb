@@ -338,37 +338,567 @@ MySQL 一致，两种执行器、各条路径（SELECT 列表、`WHERE`、`ON`�
 
 依赖旧行为的查询（两侧同名列、靠碰巧取对一侧）需要补上表名或别名。
 
+### 🔴 表里有 NULL 向量、删过或改过行之后，每条向量查询都触发一次全量重建
+
+`ORDER BY emb <-> q` 走向量索引之前有一道"新鲜度护栏": 索引里缺的行超过
+`MOTE_VEC_REBUILD_RATIO`（默认 5%）就判索引不新鲜 —— 这条查询退回精确扫描，再在后台
+把索引整个重建一遍。0.18.6 里"缺的行"是按"各段行数之和 + 写缓冲里的行数 − 索引里的
+向量数"算的。没有向量的行永远入不了图，墓碑和被 UPDATE / DELETE 盖住的旧版本又各算
+一行，于是表里一有这类行，每条查询都判不新鲜。已发布的 0.18.6 上复现（向量化执行器
+开 / 关都一样，`tests/test_vector_index_freshness_guard_semantics.rs`）:
+
+- 2 万 × 16 维、10% 的行 emb 是 NULL: 5 条查询触发 5 次后台全量重建（每次约 5 s）。
+  重建期间拿着索引的写锁，其间到达的一条查询 3.3 s 才返回（平时 0.8 ms）
+- 逐行删掉 2,000 行之后护栏数出 22,000 个"活行"（墓碑各算一行）: 删到 5% 起每条
+  查询都不新鲜; 逐行改向量同样
+- `WHERE KNN_SEARCH(…)` 是另一半: 它没有护栏，只要索引存在就读图。0.18.6 上表里
+  一有 NULL 向量、删过或改过 10% 的行，重建进行中到达的 `WHERE KNN_SEARCH(emb, q, 1)`
+  返回 **0 行**（索引被换成空的在建）; 从索引里摘掉 60 行之后 `WHERE KNN_SEARCH(…)`
+  一直少给这 60 行 —— 同一张表上 `ORDER BY emb <-> q` 退回了精确扫描，它却照旧少行
+
+修复:
+
+- "缺的行" = 表里有向量、索引却没收的行。两个下界取大的: 喂索引失败的次数（写路径
+  只打日志的那些错误），以及表侧下界 —— 各段里"非 NULL、未删除"的向量条目数，减去
+  可能盖住旧条目的新条目数（第 2 段起的条目 + 写缓冲里的条目），再减去索引里"该有"
+  的向量数。只读每个段开头的 NULL 位图（每行 1 位），不解码列
+- NULL 向量、墓碑、被盖住的旧版本不再算; 没有向量、维度不对、含 NaN 的向量索引
+  收不了，也不算（见下面 NaN 那一节）
+- `WHERE KNN_SEARCH(…)` 过同一道护栏: 索引缺行时这条查询走精确近邻，行不少
+- 阈值的分母是"表里带向量的行数"的估计（索引里该有的 + 缺的）。此前拿各段行数之
+  和当分母: 删掉九成的表上阈值虚高到活行数的一半，真缺了一半的行也判成新鲜
+- 后台重建按状态去重: 同一个状态（索引里的向量数、喂索引失败的次数）只重建一次。
+  一个重建修不好的状态不再让每条查询都来一次; 写入、删除、又一次喂索引失败之后
+  才会再建
+- 重建期间到达的查询不会读到建到一半的图: 索引还空着的时候护栏判它不新鲜、这条
+  查询走精确扫描; 建图那段拿着索引的写锁，查询等它写完
+
+实测（release 构建、2 万 × 16 维，各 200 次）: NULL 10% / 逐行删 10% / 批量改 20%
+三种场景后台重建都是 0 次; p50 —— `ORDER BY emb <-> q LIMIT 10` 127 / 225 / 136 µs，
+`WHERE KNN_SEARCH(…) LIMIT 10` 81 / 92 / 83 µs，`vector_search` 69 / 74 / 70 µs。
+
+### 🔴 按距离排序: 没有向量的行排在最前面
+
+0.18.6 里只有一种写法把"没有向量的行"排除在近邻之外 —— 没有 WHERE、升序、带 LIMIT
+的 `SELECT … FROM t ORDER BY emb <-> q LIMIT k`（它走向量计划，自己取近邻）。其余
+写法都交给通用的排序，那里 `emb <-> q` 是普通表达式: 没有向量的行算出来是 NULL，
+而 `ORDER BY` 的缺省规则是升序 NULL 在前。已发布的 0.18.6 上复现（向量化执行器
+开 / 关都一样，`tests/test_vector_order_by_null_semantics.rs`; 600 行里 60 行没有
+向量）:
+
+- `WHERE id > 500 ORDER BY emb <-> q LIMIT 4` 返回 590、510、520、530 —— 全是没有
+  向量的行，而不是 501、502、503、504
+- 同样: 按输出别名排（`SELECT emb <-> q AS d … ORDER BY d`）、不带 LIMIT、多个排序
+  键、`<=>`、几何距离（`WHERE … ORDER BY pt <-> POINT3D(…)`）、派生表、CTE —— 套件里
+  的 12 种写法有 9 种（0.18.6）把没有向量的行排在最前面; 事务里、JOIN 里同样
+
+规则（排序键是距离表达式时）: 没有向量 / 点的行没有距离，升序、降序都排在所有有
+距离的行**之后**；语句里显式写了 `NULLS FIRST` / `NULLS LAST` 的照语句。认的是排序
+键本身 —— 直接写的 `<->` / `<=>` / `ST_DISTANCE`，或者同一句 SELECT 里它们的别名 /
+序号。`emb <-> q` 的值不变（NULL），`WHERE emb <-> q < 5` 也不匹配这样的行（三值
+逻辑照旧）。`<#>` 是内积本身（越大越近），不是距离，照 `ORDER BY` 的缺省规则。
+
+不在范围内、行为未变的两种形状: 距离先在派生表里算成列、外层按列名排
+（`SELECT … FROM (SELECT emb <-> q AS d …) x ORDER BY d`），以及 `UNION` 之后按输出
+列排 —— 外层看到的只是一列普通的值。
+
+### 向量里有 NaN: `CREATE VECTOR INDEX` 失败
+
+索引把向量量化成 8 位码，含 NaN 的向量在量化时被拒收 —— 行留在表里，不进图。但建图
+用的 id 和入口点取的是**输入批次**的: `CREATE VECTOR INDEX` 把入口点设在扫描到的第
+一行，表的第一行向量含 NaN 时整次建图报 `Failed to get medoid vector`。已发布的
+0.18.6 上复现: 60 行里第一行含 NaN，`CREATE VECTOR INDEX` 报错; 先建索引、再多行
+INSERT 且第一行含 NaN，语句不报错，索引却没建起来 —— `WHERE KNN_SEARCH(emb, q, 1)`
+返回 0 行。
+
+修复:
+
+- 入口点和建图只认真的写进向量库的行（有被拒收的才逐个查）; 一行都收不了就不建图
+- 收不了的行记下来，护栏不再把它们算成缺口（此前这样的行超过 5% 时每条查询都判不
+  新鲜）。多行 INSERT 的一批里、`CREATE VECTOR INDEX` 扫描时各记一次; 之后改回正常
+  向量的行回到索引里、删掉的行离开表，账跟着走
+- 含 NaN 的向量不进索引，向量搜索也从不返回它 —— 精确扫描给出同一批行。此前 k 大于
+  行数时 `WHERE KNN_SEARCH(…)`、不带 LIMIT 那种写法的精确扫描会把它们排在最后返回，
+  走索引时却没有
+
+`ORDER BY emb <-> q`（升序，通用排序）里这样的行排在最后，与 0.18.6 相同。
+
+### `<#>` 的文档写反了
+
+docs/06 和 docs/08 把 `<#>` 列在"距离"里，示例是 `ORDER BY embedding <#> […] LIMIT 10`。
+`<#>` 返回的是内积本身（越大越近），升序排出来的是最**不**相似的 10 行 —— 运算符一直
+是这样（0.18.6 上 3 行的小表验证: 内积 1 / 2 / −1 的三行，升序返回 −1 那一行在前）。
+文档改成: 它是内积，不是距离; 最相似的行排在前面要写 `ORDER BY … <#> … DESC`。运算符
+的语义没有变。
+
+### 🔴 `CREATE TEXT INDEX`: 改过、删过的行，旧文本照样搜得到
+
+UPDATE 不改老的段 —— 新版本写在后面的段里，老版本原地不动、也没有删除标记。建全文
+索引却是一个段一个段地扫，段里每个没打删除标记的行都拿去索引: 表里有两个段、又有
+行被改过时，同一行的新旧两个文本都在索引里; 删掉的行，老段里那份文本也在。已发布
+的 0.18.6 上复现（向量化执行器开 / 关都一样，
+`tests/test_text_index_multisegment_semantics.rs`; 600 行分两批写入、各 flush 一次，
+然后 `UPDATE … SET body = 'beta doc' WHERE id % 7 = 0`、`DELETE … WHERE id % 11 =
+5`、`UPDATE … SET body = 'gamma doc' WHERE id % 49 = 0`，再建索引）:
+
+- `SELECT id FROM d WHERE MATCH(body, 'beta') ORDER BY id` 的结果里有 0、98 —— 这些行
+  当前的文本是 `gamma doc`
+- `MATCH(body, 'alpha')` 命中所有已经改成 beta 或 gamma 的行
+
+同样的内容先合并成一段再建索引，结果是对的（套件拿它当对照）。现在建索引按 key 升序
+走一遍各段，每个 key 只取最新版本，墓碑跳过 —— 与合并之后建出来的索引一样; 删掉的行
+不进索引。索引建好之后的增量维护本来就是对的，没有动。
+
+### 🔴 `DROP INDEX` 不删文件: 同名再建的全文索引接着用旧的倒排
+
+`DROP INDEX` 只把索引从内存里摘掉、抹掉登记项，`indexes/` 下的文件一个不动;
+`DROP TABLE` 也一样，而且它靠名字猜哪些索引属于这张表（"`表.`" 开头、或者名字里含
+"`_表名`"）。`TextFTSIndex` 打开一个目录时是"有就接着用": 用原来的名字再建全文索引，
+新索引先把上一次落盘的倒排和词典装进来，再回填当前的行。已发布的 0.18.6 上复现
+（向量化执行器开 / 关都一样，`tests/test_drop_index_semantics.rs`; 2000 行的表，建好
+索引、关库重开，然后 `UPDATE … SET txt = 'changed text' WHERE id % 3 = 0`、`DELETE …
+WHERE id % 5 = 1`、INSERT 一行，再 `DROP INDEX` + `CREATE TEXT INDEX`）:
+
+- `SELECT id FROM a WHERE MATCH(txt, 'some3')` 返回 230 行，表里含这个词的只有 153 行:
+  改过、删掉的行按旧文本照样命中
+- 四种索引的文件都留在盘上（2000 行 × 4 维的向量索引，`graph.bin` 一个文件 59 MB），
+  空间不回收; 重开时按目录加载回来 —— 删掉的向量索引又在了
+- `DROP TABLE ta`（`ta` 上有个叫 `vi` 的向量索引，另一张表 `tb` 上有个叫 `k_ta` 的）:
+  `vi` 留在内存里，`k_ta` 反而被摘掉 —— 之后的查询走不带索引的路径，直到重开
+
+同一类的还有两处，不用 DROP 就能撞上:
+
+- **`CREATE TEXT INDEX` 遇到已有的同名索引**: 它先把索引建了一遍（把内存里的索引换成
+  "按目录里落盘的那一份重新打开"再回填），最后登记时才报 "already exists"。语句报了错，
+  索引却坏了: 同一张表上 `MATCH(txt, 'some3')` 变成 230 行
+- **Rust API `db.create_text_index("a_txt")` 遇到已有的索引**（启动脚本里"每次打开都建
+  一遍"的写法）: 同样换成落盘的那一份，上次落盘之后的更新全没了 —— 套件里
+  `MATCH(txt, 'some3')` 给出 229 行，应当 153; 另测 `MATCH(txt, 'changed')` 从 667 行变成
+  0，flush、重开之后还是 0
+
+修复:
+
+- `DROP INDEX` 删掉这个索引在磁盘上的文件; `DROP TABLE` 按登记项逐个删掉这张表的索引
+  （内存、登记项、文件），不再按名字猜
+- 新建全文索引时目录里残留的文件先清掉 —— 0.18.6 及更早的版本留在目录里的那一份（升级
+  之后用原来的名字再建索引）也不会被新索引接着用
+- `CREATE … INDEX` 发现名字已经有索引，在动任何东西之前就报 "already exists"（`IF NOT
+  EXISTS` 照旧跳过）; 四种索引都是
+- `db.create_text_index(name)` 遇到已有的索引什么都不做
+- 删文件之前看一眼这批路径是否还有别的登记着的索引在用（见下面"没有改的"第一条）:
+  有就不删
+
+另外三种索引（列、向量、空间）新建时本来就是从空文件开始，同名再建、在残留文件上建都
+是对的（套件里一并守住）; 它们的 Rust API（`create_column_index` 等）遇到已有的索引会
+重建一遍，结果也是对的，没有动。
+
+没有改的:
+
+- 全文索引的目录名是从 `text_{name}` 换后缀得来的，名字里带点时（SQL 里要带引号才写得
+  出来: `CREATE TEXT INDEX "a.b" …`）`a.b` 与 `a` 落在同一个目录上 —— 两个索引共用
+  一份倒排; 重开时按目录名认回来的是不带点的那个。现在的处理只是删其中一个时不把
+  另一个的文件删掉
+- 0.18.6 及更早的版本留在盘上的索引文件（那时 DROP 不删）不会在升级时被清掉: 重开时
+  向量 / 空间索引按目录加载，已经删掉的那些还会被加载回来; 用原来的名字再建时全文
+  索引从空目录开始，其余三种本来就从空文件开始
+- Rust API `db.create_text_index(name)` 建出来的索引不进登记表（`SHOW INDEXES` 里
+  没有），也不回填已有的行
+
+### 🔴 `UPDATE` / `DELETE` 的 WHERE 里有 `EXISTS` 或相关子查询: 一行都不动
+
+UPDATE 和 DELETE 把 WHERE 交给一个不执行子查询的求值器。不相关的子查询（`IN (SELECT
+…)`、`v < (SELECT AVG(v) FROM t)`）在求值之前已经换成了常数，所以没事; 留有子查询节点
+的形状则每一行都不匹配。相关的标量子查询更隐蔽 —— 被当成不相关的先算成了一个常数。
+已发布的 0.18.6 上复现（向量化执行器开 / 关都一样，40 行的表，
+`tests/test_subquery_correlation_semantics.rs`）:
+
+- `WHERE EXISTS (SELECT 1 FROM t y WHERE y.g = t.g AND y.v < 3)`: 同一个条件 SELECT
+  选出 40 行，`DELETE` 删了 **0 行**。`UPDATE` 一样; 相关的 `NOT EXISTS`、不相关的
+  `EXISTS`、`AND` / `OR` 里的 `EXISTS`、引用另一张表的 `EXISTS (SELECT 1 FROM u WHERE
+  u.k = t.g)` 也都是 0 行。探针里的 16 种 WHERE 写法有 7 种 UPDATE / DELETE 动的行数
+  与 SELECT 对不上
+- `WHERE v < (SELECT AVG(y.v) FROM t y WHERE y.g = t.g)`: 应当改 20 行，改了 18 行
+  —— 每一组自己的平均值被换成了整张表的平均值
+- `SET s = (SELECT MAX(y.v) FROM t y WHERE y.g = t.g)`: 每一行写同一个常数（全是 6）;
+  子查询引用另一张表时（`WHERE u.k = t.g`）报 "Column not found: t.g"
+
+修复:
+
+- UPDATE / DELETE 的 WHERE 里留有子查询节点时（`EXISTS`、相关标量子查询），每一行
+  先把外层列绑进子查询再执行，与 SELECT 的同一个条件取同一批行
+- 相关的子查询看到的是**这条语句开始时的表**（SQL 的语义）。自动提交下写入本来就在
+  所有行求值之后才落盘; 事务里改成先求值完、再记进事务缓冲 —— 同一事务里此前未提交
+  的行照常可见
+- `SET col = (子查询)`: 不相关的仍然只执行一次，相关的逐行求值; WHERE 和 SET 里都有
+  相关子查询时，新值按旧行算
+
+没有改的: 相关的 `IN (SELECT …)` 仍按不相关的子查询处理 —— 只执行一次，外层列绑不上，
+SELECT 与 UPDATE / DELETE 给出同一个（不对的）结果。逐行执行子查询的代价是"行数 ×
+子查询"，相关子查询在 WHERE 里没有缓存。
+
+### 🔴 SELECT 列表里嵌在算式中的相关子查询按不相关的算
+
+```sql
+SELECT id, (SELECT MAX(y.v) FROM t y WHERE y.h = t.h) + v FROM t ORDER BY id
+```
+
+0.18.6 把 SELECT 列表里的子查询一律提前求值、换成常数 —— 相关的也是: 这一句里每个
+`h` 组的最大值本该各不相同，结果每一行用的都是整张表的最大值。已发布的 0.18.6 上
+复现（`tests/test_subquery_correlation_semantics.rs`，两种模式一样）: `h = 0` 的一组
+（组内最大值 3）前 7 行给的是 6…12，应当是 3…9。
+
+现在只有不相关的子查询提前求值; 嵌在算式里的相关子查询逐行执行，`ORDER BY` 它的输出
+别名时也按逐行的值排（此前 `ORDER BY s DESC` 按那个常数排）。探针里 SELECT 列表带相关
+子查询的 16 种写法，0.18.6 上全错; 现在 10 种对。
+
+没有改的（0.18.6 与现在相同）:
+
+- 相关子查询出现在 JOIN 的 SELECT 列表里（含在 `COALESCE` 里）: 按不相关的算成一个
+  常数，或者整列 NULL
+- 相关子查询单独占一个 SELECT 项，而这条语句的 WHERE 里也有相关子查询: 那一列是
+  NULL（选出的行是对的）
+- `ORDER BY` 直接写相关表达式、不写它的别名: SELECT 里同一个表达式那一列是 NULL
+
+### checkpoint 和 `close()`: 写了两行，整张表重写一遍
+
+0.18.6 里 checkpoint 和 `close()` 对每张有两个以上段的表一律 `force_compact_all` —— 所有
+段合并成一段。写缓冲每 flush 一次就是一个新段，所以"大表 + 每次写一小点 + 每次
+checkpoint（自动 checkpoint 也走这一条）/ 每次关库"的形状下，每次的代价都是整张表。
+
+现在两处都只合并尾巴: 最老的一段当"底"，其余当"尾巴"，尾巴不到底的一半时只合并尾巴
+自己（写了多少合并多少; 尾巴只有一段就什么都不做），墓碑留着遮住底里的旧版本。尾巴不比
+底小、或者各段差不多大（批量导入那种，没有可以留守的底）时仍然全部合并成一段、清掉
+墓碑。底里的旧版本和墓碑留到下一次整体合并 —— 尾巴长到底的一半之后的下一次 checkpoint、
+`VACUUM`，或者一条查询发现表里已有三段以上且尾巴已经这么大。重开读多段的表: 崩溃恢复
+之后本来就是多段的。
+
+实测（release 构建、同一台机器、同一时段背靠背; 表 `id INT PRIMARY KEY, v INT, txt
+TEXT`，每轮都是"批量导入 → `CHECKPOINT` → 插入 2 行 → 操作"）:
+
+| | 0.18.6 | 之后 |
+|---|---|---|
+| `CHECKPOINT`，10 万行的表 | 52 ms | 16–20 ms |
+| `CHECKPOINT`，100 万行的表 | 3.3–3.4 s | 15–22 ms |
+| `CHECKPOINT`，批量导入刚结束时（10 万 / 100 万行） | 46 / 438 ms | 44–46 / 345–445 ms |
+| `CHECKPOINT`，没有新写入时 | 0.05 ms | 0.06–0.11 ms |
+| `close()`，10 万 / 100 万行的表 | 139 ms / 3.45 s | 97 ms / 128 ms |
+| 重开，10 万 / 100 万行的表 | 12–13 ms | 16 / 66 ms |
+
+之后表是两段: 100 万行的是 `[(501, 1000000), (506, 6)]`（三轮各插 2 行），0.18.6 是
+`[(507, 1000006)]`。重开多段的表要加载两个段，100 万行上多 50 ms 左右。批量导入本身
+没有变慢（100 万行分 500 条 INSERT 写入: 4.40–4.46 s，0.18.6 是 4.49–4.50 s）。
+
+`tests/test_checkpoint_small_write_semantics.rs`（checkpoint 之后底段原样不动、尾巴自己并成
+一段、尾巴长到一半才整体合并、每一步的结果与合并后的表相同、干净重开之后同样;
+0.18.6 上 1 / 4）; `close()` 的用例在下面那个套件里。
+
+### 读多段的表: 一条查询重写整张表
+
+0.18.6 的好几条读路径在真正读之前先调一次 `sync_col_segment_to_sstables`: 表里的段不是
+一个就把所有段合并成一段（整张表重写），再把这个段登记成"这张表的 SSTable"给只认
+"一个 SSTable = 整张表"的旧读路径用。上一节修好 checkpoint 之后，每次小写入留下的是
+"一段大的底 + 一小段尾巴" —— 正好让下一条这类语句把整张表重写一遍。已发布的 0.18.6
+上复现（`tests/test_multisegment_read_no_rewrite_semantics.rs`、
+`tests/test_multisegment_live_rows_semantics.rs`，向量化执行器开 / 关都一样; 1,200 行的
+底段加一小段尾巴，每条语句之前先恢复成这个形状）:
+
+哪些语句会这样，取决于它走的是哪条路。逐条实测（每条语句一张新表: 20,000 行的底段，
+写缓冲里留 1 行）:
+
+- 合并了整张表的: 表达式上的聚合（`SUM(v * 2)`、`AVG(v + 1)`、`COUNT(DISTINCT v % 7)`、
+  `STDDEV(v)`）、带这种聚合或 `AVG` 的 `GROUP BY`、四种 JOIN（自连接、带 WHERE 的、LEFT
+  JOIN + `GROUP BY`、与另一张表 JOIN + `GROUP BY`）、WHERE 里的标量子查询（`v < (SELECT
+  AVG(v) FROM t)`）、没有全文索引时的 `MATCH`（3 种写法）、没有空间索引时的 `ORDER BY
+  pt <-> …`、`CREATE VECTOR INDEX` / `CREATE SPATIAL INDEX`（写缓冲非空时）、几种
+  UPDATE / DELETE（`SET` 里的相关子查询、WHERE 里的 `EXISTS`、WHERE 里有文本列等值的
+  DELETE）、行扫描（`scan_table_rows_streaming`）
+- 这个形状下没有合并的: `COUNT(*)`、`SUM(v)`、`MIN` / `MAX`、`GROUP BY name` +
+  `COUNT(*)`、`IN (SELECT …)`、`EXISTS`、派生表、`DISTINCT`、按 id 排序和不带子句的
+  SELECT、`CREATE INDEX` / `CREATE TEXT INDEX`。套件的形状（1,200 行的底段加一小段尾巴，
+  表里没有向量 / 几何列）下，不带 `WHERE` / `ORDER BY` / `LIMIT` 的 `SELECT … FROM t` 也
+  合并 —— 那是零拷贝路径自己先做的
+
+修复:
+
+- 这些读路径改成直接读 `ColSegmentStore` 的各个段: 按 key 升序的游标 `KeyOrderCursor`
+  （每个行取最新版本、跳过墓碑; 段的 key 范围不重叠时顺序走，否则用堆归并）。全文索引
+  上面"改过、删过的行"那一节也是它
+- 老视图里的条目只在表恰好一段时存在; 段数不是 1 就拿掉。读路径调用它时只 flush 写
+  缓冲，不再合并
+- 不带子句的 `SELECT … FROM t`: 只有一段的表走零拷贝路径，多段的表按 key 序扫（与带
+  `LIMIT` 的写法同一条路），不再合并
+- 查询入口的整理（`prepare_for_query`）保留: 三段以上时把尾巴并成一段; 尾巴长到底的
+  一半才整体合并 —— 代价被摊到写入这些尾巴的时间里
+- `CREATE VECTOR INDEX` 直接按段读向量列，不再先合并; 全文索引见上面; 列索引在这个
+  形状下本来就不合并，套件里一并守住
+
+实测（同一台机器、release; 0.18.6 与之后背靠背。表 10 万 / 100 万行，`CHECKPOINT`
+之后插入 1 行、留在写缓冲里，再执行语句 —— 0.18.6 上这条语句先重写整张表）:
+
+| 语句 | 0.18.6 | 之后 |
+|---|---|---|
+| 10 万行: `SELECT SUM(v * 2) FROM t` | 172 ms | 86 ms |
+| 10 万行: `SELECT COUNT(DISTINCT v % 7) FROM t` | 177 ms | 92 ms |
+| 10 万行: `SELECT g, SUM(v * 2) FROM t GROUP BY g` | 225 ms | 121 ms |
+| 10 万行: `SELECT STDDEV(v) FROM t` | 78 ms | 19 ms |
+| 10 万行: JOIN + `GROUP BY` | 166 ms | 101 ms |
+| 10 万行: 自连接 `SELECT COUNT(*) …` | 457 ms | 301 ms |
+| 100 万行: `SELECT SUM(v * 2) FROM t` | 5,160 ms | 775 ms |
+| 100 万行: `SELECT COUNT(DISTINCT v % 7) FROM t` | 5,801 ms | 787 ms |
+| 100 万行: `SELECT g, SUM(v * 2) FROM t GROUP BY g` | 6,581 ms | 1,121 ms |
+| 100 万行: `SELECT STDDEV(v) FROM t` | 3,858 ms | 115 ms |
+| 100 万行: JOIN + `GROUP BY` | 4,536 ms | 984 ms |
+| 100 万行: 自连接 `SELECT COUNT(*) …` | 6,392 ms | 3,299 ms |
+| 100 万行: `SELECT g, COUNT(*) FROM t GROUP BY g` | 3,786 ms | 127 ms |
+
+两头都要说清楚:
+
+- 多段的表上，有快路径的语句比单段时慢: 100 万行上 `SELECT g, COUNT(*) … GROUP BY g`
+  合并成一段之后 7 ms、底 + 尾巴两段 127 ms，`COUNT(*)` 0.2 ms 对 10 ms，`SUM(v)` 5 ms
+  对 28 ms。只读为主、两次写入之间要跑很多这类查询的表，`VACUUM` 一下回到单段。0.18.6
+  的单段是靠每次写入之后第一条这类语句先把整张表重写一遍（3.4–3.8 s）换来的
+- 表达式上的聚合、JOIN 在多段的表上走的是逐行物化的那条路（上面剩下的 0.8–3.3 s），
+  没有在这一轮里优化
+
+### 自己引入、又修掉的一处: 没有索引时 `MATCH` / 空间近邻读到旧版本
+
+把查询时的合并去掉之后，全量矩阵（向量化执行器开启的那一遍）报出
+`test_txn_read_your_writes_matrix` 3 条失败: 事务里 `UPDATE t SET s = 'zz' WHERE id % 9 = 1`
+提交之后，`SELECT COUNT(*) FROM t WHERE MATCH(s, 'x1')` 是 10，应当是 6。没有全文索引
+时，聚合 / 复合谓词下面的 `MATCH` 先把命中行集一次算出来（`text_match_row_ids`）: 它逐段
+扫每一个版本，改过的行旧文本照样命中，删掉的行也在集合里。没有空间索引时的近邻
+（`spatial_knn_row_ids`）是同一类: 改过点的行按旧位置算距离。0.18.6 里这两处被"查询先把
+表并成一段"盖住了，是这一轮去掉合并之后才露出来的。
+
+现在两处都走 `ColSegmentStore::for_each_live_row_of_column`: 每个活行只看一次、只看最新
+版本 —— 写缓冲里的新版本盖住段里的旧版本，缓冲里的墓碑遮住段里的活行。写缓冲里的行
+以前带着完整的存储 key 进命中集合，成员判定却按行上的 `__row_id__`（低 32 位）比，现在
+两边一致。库内守卫 `key_order_cursor_tests::a_live_row_is_visited_once_with_its_newest_value`
+（段之间 key 重叠 + 段里的墓碑 + 写缓冲里的新版本 / 新行 / 墓碑，与整表合并之后的扫描逐行
+相同）; `tests/test_multisegment_live_rows_semantics.rs` 里的两条用例在换回旧扫描的代码上
+两种模式都失败，修复后通过。
+
+### 🔴 Rust API 建的索引没有登记: `SHOW INDEXES` 看不见, `DROP INDEX` 删不掉, `DROP TABLE` 把它留在内存里
+
+`create_column_index`、`create_vector_index`、`create_text_index` 建完索引不写索引登记表
+（`meta.bin` 里的 `IndexMetadata`）; `CREATE … INDEX` 写。凡是按登记表走的逻辑 —— `SHOW
+INDEXES`、`DROP INDEX`、`DROP TABLE` 的清理、WAL 重放之后的重建 —— 都不知道这些索引。已发布
+的 0.18.6 上复现（`tests/test_rust_index_api_semantics.rs`，14 条里 3 条通过 —— 通过的 3 条是守卫: 名字里没有表名、
+表不存在时不登记，以及 SQL 建的列索引不被重复建;
+向量化执行器开 / 关一样）:
+
+- `SHOW INDEXES` 不列出它们; `DROP INDEX` 报找不到
+- `DROP TABLE` 之后列索引还在内存里、文件还在 `indexes/` 下。向量 / 全文 / 空间三种另有一套
+  按名字猜的清理: 把索引名按"表名_列名"拆，表名里带下划线时拆错（`my_docs` 的 `emb`
+  列、索引名 `my_docs_emb` 被拆成表 `my`）
+- 同名重建表之后 `query_by_column` 还从旧索引回答，给出旧表的行号（0.18.6 上这一步报错）
+- 进程被 kill 之后重开: 列索引不重建，重开之前落盘的插入不在索引里 ——
+  `query_by_column` 给出的行号取出来是 NULL
+- `create_text_index`: 建索引时表里已有的行不进索引，`MATCH` 找不到它们的文本
+- `create_vector_index_with` 指定的 metric 不随索引保存: 余弦距离建的索引重开之后按 L2 排序
+
+修复:
+
+- 三个 create 都登记; 向量索引的登记带上 metric
+- 索引名按已有的表名拆（`resolve_index_target`），最长的表名优先; 列索引是 `表.列`
+- 打开数据库时把 0.18.6 留下的、没登记的索引文件认领进登记表 —— 表和列都在、列的类型
+  对得上才认领; 只读打开和 `strict_clean_open` 不写 `meta.bin`，不认领
+- 认领来的索引在这一次打开时按表重建一遍（一次性的）: 它的文件可能是 `DROP TABLE` 留下的
+  —— 同名的表重建之后，旧表的点还在索引里，`KNN_SEARCH` / `ST_KNN_3D` 按旧位置排序取
+  新表的行; 全文索引则由此才索引到建索引之前写入的行（"行数对不上"的检查只在没有干净
+  关闭标记时才看，而 0.18.6 的库是干净关闭的）
+- `create_text_index` 回填表里已有的行（与 SQL 的那条路共用一个回填）
+- 这一列已经有列索引时再调 `create_column_index` 什么都不做（SQL 建的也算）
+
+中途自己引入过一处: `DROP TABLE` 的清理改成只按登记表走之后，0.18.6 建的、没登记的列索引
+不再被摘掉 —— 同一进程里 `DROP TABLE` 再建同名表之后 `query_by_column` 返回旧表的行号。
+提交之前被这个套件拦下: 三个 create 都登记、打开时认领旧文件，`DROP TABLE` 再把没登记的
+列索引清一遍。
+
+### 🔴 `SELECT *` 配 `MATCH`: 每个命中行只返回一个 NULL
+
+`SELECT * FROM articles WHERE MATCH(content, 'database')` 走全文检索的快路径，这条路径只认
+SELECT 列表里的具名列: 单独一个 `*` 被当成一个认不得的表达式，每个命中行出来只有一个
+NULL 单元格，列名却还是表的列名。写明列名、`t.*`、`MATCH` 之外再带一个 `AND` 条件（走
+别的路）都是对的。已发布的 0.18.6 上复现（`tests/test_select_star_match_semantics.rs`，
+4 条都失败; 其中 3 条全文检索的用例是这个现象，1 条是向量 / 空间谓词配 `SELECT *` 的
+守卫）。修复后快路径里单独一个 `*` 输出整行; 事务里、重开之后、`db.query` 同样。
+
+### 🔴 空间列逐行读是平方级: 合并两个 32,000 点的段要 3.3 秒
+
+读空间列的一格（`read_var_value_at`）是把整列解码出来、再从头线性找到这一行的行号 ——
+每一格都线性于段里的行数，逐行读完一列就是平方级。0.18.6 里合并走的就是这条路。实测
+（debug 构建; 每个数字一张新表: 两批各 N 行、各一次 checkpoint，第二次 checkpoint 把两个段
+合并; 对照的文本表行数相同、`GEOMETRY` 列换成 `TEXT`）:
+
+| 每段行数 | 0.18.6 空间 | 0.18.6 文本 | 之后 空间 | 之后 文本 |
+|---|---|---|---|---|
+| 16,000 | 885 ms | 91 ms | 124 ms | 97 ms |
+| 32,000 | 3,303 ms | 168 ms | 232 ms | 168 ms |
+| 64,000 | 12,684 ms | 325 ms | 459 ms | 324 ms |
+
+0.18.6 上行数翻一倍、时间翻近四倍; 之后是线性的，只比文本表慢一点。release 构建、两棵源码树
+背靠背，加载之后的 `CHECKPOINT`: 50 万个点（每批 5 万、10 个段）4,133 ms 对 225 ms，20 万个点
+（每批 5 万）1,654 ms 对 91 ms。
+
+这一轮把流式扫描、按段的读、空间索引的回填改成逐行读段之后（上面"读多段的表"一节），
+这几条路也落到了同一个查找上: 修复前，同一张 50 万个点的表上流式扫描约 48 s、
+`CREATE SPATIAL INDEX` 约 65 s。0.18.6 上这两条不慢 —— 它读之前先把表并成一段、整列解码
+（背靠背实测 69 ms / 1.1 s，两边相同）。
+
+修复: 解码出来的列按行序存，段里的行按 key 升序、同一张表的 key 高 32 位相同，所以行号
+升序 —— 改成二分。之后流式扫描 69 ms、`CREATE SPATIAL INDEX` 1.1 s。
+
+回归: `tests/test_spatial_column_read_semantics.rs`（3 条）—— 每一行读到自己的点: 乱序写入
+的 key、NULL、改过的点、改过别的列的行、删掉的行、几个段、写缓冲里 / checkpoint 之后 /
+流式扫描 / 重开 / 建了空间索引之后，以及没有整数 key 的表（这两条在 0.18.6 上也通过: 它
+读得对，只是慢）; 合并一个空间表的代价与合并一个文本表相当（0.18.6 上 19 倍，失败）。
+
+### 段的 key / 时间戳数组: 并发的第一批扫描抢着发布（数据竞争）
+
+段从盘上打开的时候，key 数组和时间戳数组都不读进来（点查询只用稀疏的围栏 key），第一次
+扫描到它的线程经 `load_full_keys` / `load_all_timestamps` 读进来。这两个函数发布结果的
+写法是"先看是不是已经有了、没有就从文件读、再看一次、然后通过 `unsafe` 指针写进去"。前一次
+查看与写入之间没有同步，后一次查看与写入也不是原子的两步: 一个线程在写、另一个线程在
+查，就是一次数据竞争; 两个线程都查到"还没有"就各写一次，后写的赋值把先写的那份释放掉，
+而已经看到先写那份的线程还在读它。
+
+走到这两个函数的调用方: 合并游标 `MergeCursor`（`store.scan()`: 带复杂 `WHERE` 的扫描、
+建索引、合并），和这一轮新加的 `KeyOrderCursor`（多段的表上每一条读语句建一个，见上面
+"读多段的表"）。重开一个多段的表之后几个线程同时跑第一批查询，就是这个形状。前者 0.18.6
+里就有，后者是这一轮的逐行读加进来的。
+
+ThreadSanitizer（nightly，`-Zsanitizer=thread`）下 8 个线程同时做第一次加载、再逐行核对
+读到的 key 与时间戳 —— 库内单元测试 `concurrent_first_scans_publish_lazy_arrays_once`:
+
+- 修复前: 报 data race，落点都在 `load_all_timestamps` —— 对 `timestamps_data` 的写入，对另一个
+  线程在同一个地址上的查看（一次运行 2–4 处）
+- `load_full_keys` 是同一个形状，却没有被报出来。原因在工具: 它发布的是一个 40 字节的
+  结构体，整份赋值编译成 `memcpy`，这个配置下的 ThreadSanitizer 不查这种写入。对照程序
+  是同一次竞争（一个线程写、另一个线程读同一个字）: 按字段写时报出来，整份赋值时
+  3,000 轮 0 报告。所以它不是没有竞争，只是这个工具看不见
+- 修复后（换成 `OnceLock`: 发布与读取都是原子的，同时到达的几个线程只有一份被发布，其余的
+  丢掉自己那份）: 引擎代码里 0 处。还会报 2 处，落点是 `RowMap::timestamp_loaded` 读
+  `OnceLock` 里的值，对 `OnceLock::initialize` 里的写入 —— 那是标准库自己的锁，标准库没有
+  插桩，ThreadSanitizer 看不见它里面的同步。一个只用 std `OnceLock` 的对照程序（别的线程
+  `set`、本线程随后 `get`）在同样的配置下报出同一条; 引擎里原有的 `static OnceLock<bool>`
+  （`vector_exec::vec_enabled`）第一次被并发读到时报的也是它
+
+引擎一层没有观测到这处竞争。重开一个两段的表（900 行 + 40 行的尾巴，尾巴里是前面 40 个 key
+的新版本），8 个线程同时跑 12 种查询（`GROUP BY`、带 `WHERE` 的聚合、`ORDER BY … LIMIT`、
+`IN`、JOIN、相关子查询），每种 15 遍，结果逐条相同; 修复前这样跑了 24 次（其中 6 次是不带
+主键的表），ThreadSanitizer 也只有 `vec_enabled` 那一条 —— 查询路径上并发的是
+`load_full_keys`（上面说的工具看不见的那一种），时间戳数组只有合并游标读。追踪打印看得到并发的形状: 8 个
+线程的第一批查询里，4 个线程在同一微秒进入同一个段的 `load_full_keys`，一个线程写入，
+另外三个读到"已加载"。这条测试在普通构建下修复之前也通过; 后果（读到被释放的缓冲、两份
+里只有一份留得下来）是照代码推的，没有做出出错的结果来。
+
+公开类型上的变化: `RowMap` 和嵌着它的 `ColumnarScanIterator`、`TableRowStreamingIterator`、
+`StreamingQueryResult` 不再实现 `Freeze`（`OnceLock` 里有 `UnsafeCell`）; `Send` / `Sync` /
+`UnwindSafe` 没有变。`RowMap::key` 每次调用多一次 acquire 读: 只读 key 的空循环里看得出来
+（200 万次 0.56 ms 对 1.81 ms，release），实际的查询里看不出来 —— 100 万行上
+`GROUP BY … ORDER BY` 3.67 ms、`GROUP BY` 带 `AVG` 5.5 ms、带 `WHERE` 的 `GROUP BY`
+6.9 ms，把这几条路径改成每个段只取一次 key、逐行不再有原子读之后还是这些数（Apple M4），
+所以那一版没有留。
+
 ### 测试
 
-本轮的每个修复都先在未修改的 0.18.6（`240a91d`，即已发布的 v0.18.6）上复现、后
-修复。10 个新回归套件在 0.18.6 上两种执行器模式下全部失败，修复后全部通过:
+本轮的每个修复都先在未修改的 0.18.6（`240a91d`，即已发布的 v0.18.6）上复现、后修复;
+例外有两类: "自己引入、又修掉的那几处"是这一轮的改动引出来的，见对应的小节; 上面
+key / 时间戳数组那一处的证据是 ThreadSanitizer 在单元测试这一层的报告（引擎一层没有观测
+到），不是一条失败的用例。21 个新回归
+套件在 0.18.6 上都有失败的用例，修复后两种模式下全部通过。括号里是 0.18.6 上的通过数 /
+用例数（两种模式相同）:
 
 - `test_crash_recovery_index_semantics` — kill -9 之后向量 / 空间索引看得到全部行
   （子进程写入后被 SIGKILL，父进程重开逐项核对; 0.18.6 上两种模式各 166 处不符）
+  （1 / 2）
 - `test_vector_index_connectivity_semantics` — 建完索引、多行 INSERT 的每一批之后、
   单行 INSERT / UPDATE / DELETE 之后、干净重开之后，每一行都走得到; 默认参数的索引上
-  每一行是自己的最近邻（0.18.6: 0 / 8，两种模式一样; 建图、多行 INSERT、删除、
-  单行写入各有失败，例如 `max_degree = 8` 建完 100 行里 51 行走不到、2600 行的索引上
-  978 行走不到）
+  每一行是自己的最近邻（0 / 8; 建图、多行 INSERT、删除、单行写入各有失败，例如
+  `max_degree = 8` 建完 100 行里 51 行走不到、2600 行的索引上 978 行走不到）
 - `test_join_ambiguous_column_semantics` — JOIN 之后两侧同名的裸列报错; 限定的、
-  单侧的列照常（0.18.6: 0 / 2）
-- `test_empty_table_query_semantics` — 空表上的距离查询不再弄坏之后的写入
-- `test_distance_order_txn_semantics` — 事务里按距离排序（含分页）
+  单侧的列照常（0 / 2）
+- `test_empty_table_query_semantics` — 空表上的距离查询不再弄坏之后的写入（0 / 2）
+- `test_distance_order_txn_semantics` — 事务里按距离排序（含分页）（0 / 2）
 - `test_join_index_predicate_semantics` — JOIN 里的 `KNN_SEARCH` / `ST_KNN_3D` / `MATCH`
-- `test_vector_search_function_semantics` — `VECTOR_SEARCH` 谓词
-- `test_geometry_distance_operator_semantics` — 几何列上的 `<->`
-- `test_distance_order_qualifier_semantics` — 带限定的列、`KNN_DISTANCE`
-- `test_limit_offset_semantics` — 81 条查询 × 10 页的翻页一致性
+  （0 / 5）
+- `test_vector_search_function_semantics` — `VECTOR_SEARCH` 谓词（0 / 2）
+- `test_geometry_distance_operator_semantics` — 几何列上的 `<->`（0 / 4）
+- `test_distance_order_qualifier_semantics` — 带限定的列、`KNN_DISTANCE`（0 / 3）
+- `test_limit_offset_semantics` — 81 条查询 × 10 页的翻页一致性（0 / 2）
+- `test_vector_index_freshness_guard_semantics` — 护栏不再把没有向量的行、墓碑、被盖住
+  的旧版本算成缺口，后台不再反复重建; 索引真的缺行时 `WHERE KNN_SEARCH(…)` 不少给行、
+  缺的行在后台补回来; 向量含 NaN 时 `CREATE VECTOR INDEX` 不失败（0 / 8）
+- `test_vector_order_by_null_semantics` — 按距离排序时没有向量的行排在最后: `WHERE`、
+  输出别名、不带 `LIMIT`、多个排序键、`<=>`、几何距离、派生表、CTE、事务、JOIN 共 12
+  种写法（3 / 7; 通过的 3 条是行为没变的: 显式 `NULLS FIRST`、`<#>`、距离本身仍是
+  NULL）
+- `test_checkpoint_small_write_semantics` — 小写入之后的 checkpoint 不重写底段; 尾巴自己
+  并成一段; 尾巴长到底的一半才整体合并、清掉墓碑; `VACUUM` 整表回收; 每一步的结果都
+  与合并后的表相同（1 / 4; 通过的那一条是"各段差不多大时并成一段"，0.18.6 也一样）
+- `test_multisegment_read_no_rewrite_semantics` — 多段的表上读语句不改底段: 聚合 /
+  `DISTINCT` / `GROUP BY` / JOIN / `IN (SELECT …)` / 派生表、带子查询的 UPDATE / DELETE、
+  列 / 向量 / 全文 / 空间四种索引的建立、行扫描; 结果与合并成一段的对照表相同
+  （1 / 5; 通过的那一条是 `ALTER TABLE ADD COLUMN` 与 `VACUUM` —— 有意重写）
+- `test_multisegment_live_rows_semantics` — 没有索引时的 `MATCH` 与空间近邻只看每个活行
+  的最新版本（含只在写缓冲里的行、新版本还在缓冲里的更新）; 不带子句的 `SELECT …
+  FROM t` 不合并表; `close()` 写了两行之后不重写底段、重开之后行数对（0 / 4; 0.18.6 上
+  前三组的第一条语句就把底段并掉了，`close()` 把 `0000000007.sst` 换成了
+  `0000000009.sst`）
+- `test_text_index_multisegment_semantics` — 改、删之后建全文索引，只索引当前文本; 与
+  合并成一段后建的索引逐条相同; 全量 checkpoint、重开之后同样（0 / 2）
+- `test_subquery_correlation_semantics` — UPDATE / DELETE / SELECT 的同一个 WHERE 取同
+  一批行（15 种写法 × 自动提交 / 事务里含未提交的行）; 子查询依赖的正是这条语句在改的
+  数据时，看到的是语句开始时的表; `SET` 里 8 种相关 / 不相关的子查询; SELECT 列表里
+  嵌在算式中的相关子查询（0 / 5）
+- `test_drop_index_semantics` — DROP INDEX / DROP TABLE 之后 `indexes/` 下不留这个索引的
+  文件、重开不会把它加载回来、别的表的索引不被摘掉; 同名再建的四种索引按当前的行建
+  （改过、删掉的行不出现）, 在 0.18.6 留下的文件上建也是; 落盘重开之后改过表再
+  DROP + 建全文索引, 只有现在的文本（0.18.6 上 230 行对 153）; `CREATE … INDEX` 遇到
+  已有的名字报错且索引不动; Rust API `create_text_index` 遇到已有的索引什么都不做;
+  共用一个目录的两个全文索引删掉其中一个，文件留着（6 / 17; 通过的 6 条是"另外三种
+  索引 + 全文索引在残留文件上建"、"表与索引用原来的名字重建"和最后这一条 —— 这些写法
+  在 0.18.6 上结果本来就对，守住它一直对）
+- `test_rust_index_api_semantics` — Rust API 建的列 / 向量 / 全文索引: `SHOW INDEXES` 列出、
+  `DROP INDEX` 删得掉、`DROP TABLE` 连文件一起清、kill -9 之后重开时按表重建、同名重建表
+  之后 `query_by_column` 给的是新表的行号; 表名带下划线时找得到列; 余弦 metric 重开之后还在;
+  `create_text_index` 索引表里已有的行; 打开时认领来的四种索引按表重建（3 / 14; 通过的
+  3 条是守卫: 名字里没有表名、表不存在时不登记、SQL 建的列索引不重复建）
+- `test_select_star_match_semantics` — `SELECT *` 配 `MATCH` 输出整行（事务里、重开之后、
+  `db.query`）; 向量 / 空间谓词配 `SELECT *`（0 / 4; 其中 3 条是 `MATCH` 的现象，1 条是守卫）
+- `test_spatial_column_read_semantics` — 每一行读到自己的点（乱序的 key、NULL、改过的点、
+  改过别的列的行、删掉的行、几个段、写缓冲 / checkpoint / 流式扫描 / 重开 / 空间索引、
+  没有整数 key 的表）; 合并一个空间表的代价与合并一个文本表相当（2 / 3; 见上面空间列
+  那一节）
 
-中间 7 个套件共 20 条用例，0.18.6 上两种模式都是 0 / 20。
+`index_metadata` 里新增两条（`index_names_are_resolved_against_existing_tables_longest_table_name_first`、
+`index_files_without_a_registry_entry_are_adopted_when_table_and_column_exist`）守的是这一轮新写的
+名字拆法与打开时的认领。
 
-库内单元测试，在 0.18.6 的源码上各 0 / 1: `index::vamana::diskann_index::tests` 下的
-`batch_insert_keeps_every_node_reachable`（并行批量建图之后每个节点可达）、
-`delete_keeps_every_remaining_node_reachable`（先删入口点，再逐个删，每删一个都可达）、
-`entry_point_survives_flush_and_reload`（入口点落盘、重开之后读回）、
-`single_row_ops_keep_every_node_reachable`（单行 INSERT / UPDATE / DELETE 各
-200 / 150 / 100 次，每次之后可达）; `database::indexes::vector::opts_tests`（旋钮
-重开 / 重建后仍在，2 条）0 / 2。
+库内单元测试:
+
+- `index::vamana::diskann_index::tests` 下，在 0.18.6 的源码上各 0 / 1:
+  `batch_insert_keeps_every_node_reachable`（并行批量建图之后每个节点可达）、
+  `delete_keeps_every_remaining_node_reachable`（先删入口点，再逐个删，每删一个都可达）、
+  `entry_point_survives_flush_and_reload`（入口点落盘、重开之后读回）、
+  `single_row_ops_keep_every_node_reachable`（单行 INSERT / UPDATE / DELETE 各
+  200 / 150 / 100 次，每次之后可达）、`a_batch_of_only_rejected_vectors_builds_nothing`
+  （一批向量全被向量库拒收时不建图、不设入口点）、
+  `build_and_batch_insert_skip_vectors_the_store_rejects`（建图与多行 INSERT 都跳过被拒收
+  的行; 后两条各 0 / 1）; `database::indexes::vector::opts_tests`
+  （旋钮重开 / 重建后仍在，2 条）0 / 2
+- `database::indexes::vector::coverage_tests`（7 条）测的是这一轮新写的"该在索引里却不在
+  的行"那段代码（0.18.6 里没有，谈不上先失败）: 没有向量的行、删掉的行、改过的行不算
+  缺口; 从索引里摘掉的行、喂索引失败的行是缺口; 索引收不了的行不算; 同一个状态不重复重建
+- `storage::col_segment::store::key_order_cursor_tests`（3 条）守的是新加的 `KeyOrderCursor`
+  与 `for_each_live_row_of_column`: 四段 key 区间重叠 + 墓碑的表上游标走出来的活行 =
+  `MergeCursor`（合并 / 压缩用的那个）= 整表合并之后再扫; 游标可以随时停、再接着走;
+  每个活行的某一列只给一次、是最新值（段之间 key 重叠 + 段里的墓碑 + 写缓冲里的新版本 /
+  新行 / 墓碑，与合并之后的扫描逐行相同）
+- `storage::lsm::columnar::tests::concurrent_first_scans_publish_lazy_arrays_once`: 刚打开的
+  段上 8 个线程同时加载 key / 时间戳数组，再逐行核对读到的值（见上面 key / 时间戳数组
+  那一节; 普通构建下修复之前也通过，那处竞争要 ThreadSanitizer 才看得见）
 
 落盘时的两处扫描改成带缓冲读，各有一条守卫:
 `disk_graph::tests::sidecar_keeps_the_latest_record_of_every_node` 与
@@ -394,26 +924,112 @@ MySQL 一致，两种执行器、各条路径（SELECT 列表、`WHERE`、`ON`�
   不了的记录。子进程退出之后把残尾截掉（那一条没有被确认过，由"至多丢一条 ack"的
   候选状态覆盖）。改后 30 轮在两种模式下各 4 / 4 通过
 
-回归（已提交的源码; 每个二进制内 `--test-threads=1`，与 CI 同一份跳过清单）:
-`cargo test --workspace --all-features` 的全量矩阵，354 个测试二进制 + 文档测试，向量化
-执行器关 / 开各一遍 —— 各 4,508 条通过、0 失败（219 条是既有的 ignored）。
+回归（本轮提交的源码; 每个二进制内 `--test-threads=1`，与 CI 同一份跳过清单）:
+`cargo test --workspace --all-features` 的全量矩阵，365 个测试二进制 + 文档测试，
+向量化执行器关 / 开各一遍 —— 各 4,596 条通过、0 失败（219 条是既有的 ignored; 文档测试
+各 1 条通过）。这一遍是带上 key / 时间戳数组那一处修复之后跑的; 它的前一遍里
+`test_m5_mines` 偶发失败了一次，见下面"已知的"。中途
+自己引入过三处问题（去掉查询时的合并之后 `MATCH` / 空间近邻读到旧版本; 落盘扫描的一版把
+记录长度算错; `DROP TABLE` 不再摘掉没登记的列索引），另有两条读路径落到空间列那个本来就是
+平方级的查找上，都被全量矩阵和既有测试拦下来修掉了，见上面对应的小节。
 
-CI 的"向量化执行器关闭"回归矩阵加入这 10 个套件。
+
+CI 的"向量化执行器关闭"回归矩阵加入这 21 个套件。
 
 ### 文档
 
-- docs/03: 新增 "LIMIT and OFFSET"（分页在每条查询形状上的含义）与 "Column Names
-  in a JOIN"（两侧同名的列必须带限定）
-- docs/05: 事务里"读己之写"补上按距离排序（`<->`、`<=>`、`ST_DISTANCE_3D`，
-  含 `LIMIT` / `OFFSET`）与带索引谓词的 JOIN
-- docs/08: `VECTOR_SEARCH` 与 `KNN_SEARCH`、`KNN_DISTANCE` 与 `<->` 的等价写法与
-  限定名; `KNN_SEARCH` 的 `LIMIT n OFFSET m`、JOIN 里的语义、SELECT 列表里的逐行
-  标志; 新增 "After a crash"; "Every row stays reachable" 按这一轮的修复重写（并行
-  建图、单行写入、删除、入口点，各自的保证与实测代价，可达与召回的区别）; 旋钮随
-  索引保存
+- docs/03: `UPDATE` / `DELETE` 的 `WHERE` 与 `SET` 里的子查询（相关的按行求值、语句
+  开始时的表、相关 `IN` 的缺口）; 新增 "LIMIT and OFFSET"（分页在每条查询形状上的
+  含义）与 "Column Names in a JOIN"（两侧同名的列必须带限定）
+- docs/05: 新增 "What a checkpoint rewrites"（checkpoint / `close()` / `VACUUM` 各重写
+  什么，查询不再重写）; 事务里"读己之写"补上按距离排序（`<->`、`<=>`、
+  `ST_DISTANCE_3D`，含 `LIMIT` / `OFFSET`）与带索引谓词的 JOIN
+- docs/08: `CREATE VECTOR INDEX` 在多段的表上读各段、不合并; `VECTOR_SEARCH` 与
+  `KNN_SEARCH`、`KNN_DISTANCE` 与 `<->` 的等价写法与限定名; `KNN_SEARCH` 的
+  `LIMIT n OFFSET m`、JOIN 里的语义、SELECT 列表里的逐行标志; 新增 "After a crash";
+  "Every row stays reachable" 按这一轮的修复重写（并行建图、单行写入、删除、入口点，
+  各自的保证与实测代价，可达与召回的区别）; 旋钮随索引保存
+- docs/09: `CREATE TEXT INDEX` 只索引每一行的当前文本、不合并段
 - docs/10: `ST_KNN_3D` / `ST_RADIUS_3D` / `ST_WITHIN_3D` 的分页、`ORDER BY
   ST_DISTANCE_3D` 的排序与分页、SELECT 列表里的标志、限定名、`<->` 在 SELECT /
   WHERE / DESC 里的用法; 新增 "After a crash"
+- docs/16: 新增 "Does a checkpoint rewrite the whole table?" 与 "I dropped an index and
+  created it again under the same name — why did `MATCH` still find rows by their old
+  text?"; 去掉不存在的 `ANALYZE`、`VACUUM TEXT INDEX`、`spatial_index_stats()`、
+  `create_spatial_index()`
+- 文档里推荐过的、其实不存在的语句和 API，这一轮顺手清掉（都是先在代码和实测里核对
+  过的）: 任何以 `VACUUM` 开头的语句都是整库 `VACUUM`（重写表，不碰索引）, 没有
+  `VACUUM INDEX` / `VACUUM TEXT INDEX` / `VACUUM SPATIAL INDEX` / `REBUILD TEXT INDEX`;
+  没有 `ANALYZE`; 没有 `spatial_index_stats()`、`drop_index()`、`spatial_search()`、
+  `create_spatial_index()`、`update_row_map()`。逐篇:
+  - docs/05: "What a checkpoint rewrites" 里哪些语句在 0.18.6 上会合并按探针实测重写
+    （原来把四种建索引都算了进去，实测只有向量、空间两种）; 多段的表读起来比单段慢多少
+    与 `VACUUM` 的取舍; 新增 "Dropping an index or a table"
+  - docs/06: `<#>` 是内积（见上面那一节）; `CREATE INDEX IF NOT EXISTS` 与 "already
+    exists"; `DROP INDEX` / `DROP TABLE` 删掉索引的文件; `vector_index_stats` 的字段按
+    实际的写; 空间索引一节按实际写（`GEOMETRY` 列、用 SQL 建、不带 bounds）
+  - docs/07: 去掉 `ANALYZE`
+  - docs/08: "Monitoring and Maintenance" 按 `VectorIndexStats` 实际的字段写; 重建索引
+    是 `DROP INDEX` + 再建
+  - docs/09: "Data Import and Refresh" 不再让人执行不存在的 `REBUILD TEXT INDEX`（批量
+    导入时每一行写入即进索引）; 重建 = `DROP INDEX` + 再建、`IF NOT EXISTS`、
+    "already exists"; `DROP INDEX` 之后同名再建从空开始; 去掉 `VACUUM TEXT INDEX`
+  - docs/10: 去掉 `VACUUM SPATIAL INDEX`、不存在的 Rust `spatial_search()`; 写入示例
+    改成 `GEOMETRY` 点
+  - docs/12: "Index Maintenance" 与监控指标按实际的写
+  - docs/14: `VectorIndexStats` 的字段; 不存在的五个条目改成实际有的（`create_ioctree_index`、
+    SQL `DROP INDEX`、`update_row`）或删掉
+  - docs/15: 运维与监控两节同上
+
+文档对照实际的 API 和实测逐篇改写（这一轮的后半段; 每一条都先在代码或实测里核对过）:
+
+- 建库与打开: `Database::create` 建库，`open` 打开不存在的路径报错 —— docs/01、docs/README、
+  docs/08 的示例原本在全新的路径上 `open`
+- 行与值: `SqlRow::new()`; `Value::Text` 由 `&str` / `String` `.into()`; 向量用 `ArcVec`;
+  `Value` 没有实现 `Display`; `QueryResult::Select { columns, rows }`（docs/01、04、13、14）
+- 配置（docs/02、14、15）: 按实际的 `DBConfig` —— 16 个字段，三个预设逐项列值; 标出接受
+  但不读的 `query_timeout_secs` 与 `wal_config.wal_dir / max_wal_size / enable_compression`;
+  持久性级别带实测（单线程逐条 INSERT: `Synchronous` 260 条/秒、默认的 `GroupCommit` 256、
+  `Periodic` 约 23 万、`NoSync` 约 33 万）
+- `timestamp` 是关键字，不能做列名（docs/04、06）; 时间范围查询没有索引可建; docs/11 重写
+  （微秒、ISO 字符串、没有 `TIMESTAMP '…'` 字面量）
+- 性能数字全部换成这一台机器上的实测（release, Apple M4; docs/01、04、06、07、08、09、10、
+  11、12、16、README）: 批量写入（逐条 38 s / 多值元组 14.6 ms / `batch_insert_map`
+  11.8 ms）; 列索引在 100 万行上改变了什么; 向量索引 10 万 × 128 维（召回 87.8%，0.21 ms，
+  精确扫描 3.4 ms）; 全文索引 10 万篇（0.70 ms，没有索引时 480 ms; 索引是文本的 14 倍）;
+  空间索引 5 万 / 50 万个点; 时间范围查询。去掉没有出处的 "40x / 100x / 50x / 30x / 20x"、
+  内存占用与索引大小
+- 不存在的语句、函数和旋钮: `ANALYZE`、`column_index_stats`、`spatial_search`、向量索引的
+  `R` / `alpha` / PQ（docs/06、07、08）; "空间索引 (R-Tree)" → i-Octree（docs/README、CLI 的
+  帮助文本）; docs/04 完整示例里保留字做列名 → `observed_at`; docs/09 重复的小节标题、示例里
+  不存在的列、"停用词表"
+- Rust API 建的索引怎么删（名字是 `表.列`，要加引号: `DROP INDEX "users.email"`; docs/06、07）
+- 源码里的文档注释: `DBConfig` 各字段的默认值（`pk_lookup_capacity` 5,000、
+  `column_index_buffer_size` 4 MiB、`max_result_rows` 100,000、`vector_cache_budget_mb`
+  64 MB）、三个预设的取值、`create_table` 与 `create_with_config` 的示例换成实际的 API;
+  `DurabilityLevel` 的吞吐换成实测
+
+已知的、这一轮没有动的:
+
+- 全文索引占磁盘: 10 万篇文档上是文本的 14–16 倍（37 MB 文本 → 570 MB，137 MB → 2.0 GB），
+  1 万篇上是 2.7 倍 —— 随语料变大（docs/09 有数）
+- 列索引几乎不被执行器选中: 取行的语句在有索引时也是列存扫描; `cat = … AND n = …` 这种两个
+  等值的查询有索引时反而慢（100 万行上 5.1 ms → 9.1 ms）（docs/07）
+- `ST_RADIUS_3D` 的出序: 有空间索引时由近到远，没有时按 key 序; `ST_KNN_3D` 两种情况都是
+  由近到远
+- 50 万个点上空间范围查询的尾延迟: p50 0.06 ms，p95 13–18 ms。逐条看 40 次: 盒查询
+  25 次不到 0.2 ms、11 次 1–3 ms、4 次 8–80 ms; 半径查询 30 次不到 0.6 ms、10 次 3–17 ms
+- 配置里接受但不读的字段（见上）; `DurabilityLevel::expected_throughput()` 返回的仍是原来
+  没有出处的区间
+- 名字里没有表名的全文索引（`insert_text` 手工维护的那种）重开之后就没有了（0.18.6 一样）
+- 0.18.6 及更早 `DROP TABLE` 留在 `indexes/` 下的文件，重开时照样加载; 0.18.7 起 DROP 删文件，
+  表和列都对得上的那些在打开时被认领并重建（见上），对不上的只是占着磁盘
+- 多段的表上，表达式上的聚合与 JOIN 走逐行物化的那条路（上面"读多段的表"一节）
+- `test_m5_mines::concurrent_reads_no_params_correct` 在全量矩阵里偶发失败过一次（向量化
+  执行器关闭的那一半: 8 个线程各 200 条 `GROUP BY`，断言里有 19,485 处计数不符）。同一个
+  二进制单独跑 6 次、同样的场景加压 220 轮（其中 156 轮与别的重负载套件同时跑）都没有再
+  出现; ThreadSanitizer 下照原样跑过一轮，0 报告。那张表只有一个段，上面 key / 时间戳
+  数组那处竞争不在它的结果里。原因没有找到
 
 ## [0.18.6] — 2026-12-07
 

@@ -154,15 +154,13 @@ MoteDB v{} - 高性能嵌入式数据库引擎
   motedb /path/to/database
 
 支持的索引类型:
-  • B-Tree 索引 (主键)
-  • LSM-Tree 索引 (高吞吐写入)
-  • 全文搜索索引 (FTS)
+  • 列索引 (B+-Tree: 列值 → 行号)
   • 向量索引 (DiskANN)
-  • 空间索引 (R-Tree)
-  • 时间序列索引 (Timestamp)
-  • 列值索引 (Column Value)
+  • 全文搜索索引 (BM25)
+  • 空间索引 (i-Octree)
+  TIMESTAMP 列上的范围查询不需要索引。
 
-更多信息: https://github.com/yourusername/motedb
+更多信息: https://github.com/motedb/motedb
 "#,
         VERSION
     );

@@ -8,73 +8,76 @@ A summary of key configurations and operational patterns that affect MoteDB perf
 
 | Mode | Use Case | Characteristics |
 |------|----------|-----------------|
-| `batch_insert_map()` | Large structured datasets | Throughput up to 737k rows/sec |
-| `batch_insert_with_vectors_map()` | RAG / embedding pipelines | Automatically triggers vector indexing |
+| `batch_insert_map()` | Many rows built in Rust | 10,000 rows in 12 ms; a statement per row takes 38 s (Apple M4, release build) |
+| `batch_insert_with_vectors_map()` | Rows with `VECTOR` columns | Same, with the vector columns named in the last argument |
 
 **Recommendation**: Use batches of 1k~10k rows and build indexes after insertion.
 
-### Memtable & Flush
+### Write Buffer and Flush
 
-- `memtable_size_mb`: Increase to reduce flush frequency (16~64MB when memory is sufficient)
-- `auto_flush_interval`: Increase to 120s for write-heavy, read-light workloads
-- Call `db.flush()?` manually to control peak memory usage
+- Rows are buffered in memory and written to the table's files when the buffer is full, at `db.flush()`, and at a checkpoint
+- `lsm_config.memtable_size_limit` is the size limit of the LSM memtable (bytes; default 4 MiB)
+- `auto_checkpoint` decides when a checkpoint runs by itself; `None` if you run `CHECKPOINT` yourself
+- Call `db.flush()?` to write the buffer out at a point of your choosing
 
 ## 2. Read Queries
 
 ### Row Cache
 
-- `row_cache_size`: Default is 10k; adjust based on the size of your hot data
-- Set a higher cache for hot tables and run `ANALYZE` periodically
+- `row_cache_size` (rows; default 2,000): raise it for a hot working set
+- `col_cache_budget_mb` and `vector_cache_budget_mb`: decoded column data held in memory per table (64 MB each by default)
 
 ### Indexes
 
-- Column indexes: essential for WHERE/ORDER BY/JOIN operations
-- Vector indexes: combine with reranking and PQ to balance recall and latency
-- Text/Spatial indexes: verify their existence via `SHOW INDEXES`
+- Column indexes: `query_by_column` and `SELECT COUNT(*) … WHERE col = ?` read them; fetching rows by a predicate is a columnar scan either way — 5–15 ms on a table of one million rows, with or without an index ([Column Index](./07-column-index.md))
+- Vector indexes: see [Vector Index](./08-vector-index.md) for the knobs that trade recall against latency
+- `SHOW INDEXES FROM <table>` lists the indexes a table has
 
 ## 3. Data Types and Encoding
 
-- Use `Value::Integer` instead of `Text` for storing enums/booleans
-- For large-scale floating-point writes, consider `Value::Tensor`/PQ for dimensionality reduction
-- Use `Value::Vector([lon, lat])` for coordinates to facilitate spatial indexing
+- Use `Value::Integer` instead of `Text` for enums and booleans
+- A `GEOMETRY` column with `POINT3D(x, y, z)` values for spatial data — a `VECTOR` column is not indexed by the spatial index
 
 ## 4. Concurrent Transactions
 
 - Split large transactions into multiple batch operations
 - Use `transaction_stats()` to observe conflicts and identify hotspots
-- During write peaks, temporarily lower `DurabilityLevel` to `Memory`, then switch back to `Full` after the batch completes
+- For a bulk load, open the database with `wal_config: WALConfig::for_logging()` (writes are synced every 100 ms instead of before each acknowledgement) and reopen it with the default afterwards
 
 ## 5. Index Maintenance
 
-| Operation | Recommended Frequency | Effect |
-|-----------|----------------------|--------|
-| `VACUUM INDEX <name>` | Daily | Clean up deleted entries |
-| `REBUILD TEXT INDEX` | After bulk imports | Rebuild inverted index structure |
-| `ANALYZE` | After schema changes or data doubling | Refresh statistics |
+| Operation | When | Effect |
+|-----------|------|--------|
+| `VACUUM` | After many `UPDATE` / `DELETE` on a large table | Every table becomes one segment again; superseded row versions and tombstones are dropped |
+| `CREATE INDEX …` again under a dropped name | To rebuild an index | The index is built from the rows that are in the table at that point |
+
+Any statement that starts with `VACUUM` runs the whole-database `VACUUM` — there is no
+`VACUUM INDEX`, `VACUUM TEXT INDEX`, `REBUILD TEXT INDEX` or `ANALYZE` statement. See
+"What a checkpoint rewrites" in [Transactions](./05-transactions.md).
 
 ## 6. Monitoring Metrics
 
 ```rust
 let txn = db.transaction_stats();
 let vec_stats = db.vector_index_stats("docs_embedding")?;
-let spatial_stats = db.spatial_index_stats("locations_coords")?;
 ```
 
 Key metrics:
 - `txn.active_transactions`: should be below CPU cores x 2
-- `vec_stats.avg_neighbors`: low values indicate a sparse graph
-- `spatial_stats.tree_height`: >12 indicates a rebuild is needed
+- `vec_stats.total_vectors`: nodes in the index — the number of rows that have a vector
+- `vec_stats.cache_hit_rate`: hit rate of the index's caches
+- `vec_stats.memory_usage` / `vec_stats.disk_usage`: bytes, in that order
 
 ## 7. Hardware Recommendations
 
 - NVMe SSD (>2GB/s) for better flush performance
-- When memory is abundant, increase `row_cache_size` and enable column compression
+- When memory is abundant, increase `row_cache_size`, `col_cache_budget_mb` and `vector_cache_budget_mb`; `compact_storage: true` zstd-compresses the segment files
 - For vector workloads, prefer CPUs with AVX512/NEON support
 
 ## 8. Tuning Workflow
 
-1. Run benchmarks with `cargo bench`/`run_perf_test.sh`
-2. Enable tracing (`MOTEDB_LOG_LEVEL=debug`)
+1. Run benchmarks with `cargo bench` and the programs under `examples/bench_*.rs`
+2. Enable tracing: install a logger in the application (`env_logger::init()`) and run with `RUST_LOG=motedb=debug`
 3. Adjust `DBConfig` parameters one at a time and record metrics
 4. Finalize the configuration and write it into README/deployment scripts
 

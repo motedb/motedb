@@ -38,11 +38,11 @@ db.execute("CREATE TABLE documents (
     created_at TIMESTAMP
 )")?;
 
-// With spatial field
+// With a spatial column: points, written as POINT3D(x, y, z)
 db.execute("CREATE TABLE locations (
     id INT,
     name TEXT,
-    coords VECTOR(2),
+    coords GEOMETRY,
     category TEXT
 )")?;
 ```
@@ -259,6 +259,39 @@ db.execute("DELETE FROM users WHERE age < 18 OR is_active = FALSE")?;
 db.execute("DELETE FROM users")?;
 ```
 
+`WHERE` may contain a subquery — `IN (SELECT …)`, a scalar comparison,
+`EXISTS (SELECT …)` — correlated or not. It selects the same rows the same
+condition selects in a `SELECT`, and the subquery sees the table as it was
+when the statement started (inside a transaction too: no row of the statement
+itself is visible to the subqueries of its later rows):
+
+```sql
+-- Rows of groups that have no row above 100
+DELETE FROM metrics WHERE NOT EXISTS
+    (SELECT 1 FROM metrics m WHERE m.host = metrics.host AND m.v > 100);
+
+-- Rows above the average of their own group
+UPDATE metrics SET flag = 1 WHERE v >
+    (SELECT AVG(m.v) FROM metrics m WHERE m.host = metrics.host);
+
+-- SET from a subquery: uncorrelated ones run once, correlated ones per row
+UPDATE emp SET avg_dept =
+    (SELECT AVG(salary) FROM emp e2 WHERE e2.dept_id = emp.dept_id);
+```
+
+Known gap: a **correlated** `IN (SELECT …)` — the inner query referring to
+the outer row — is still evaluated as an uncorrelated subquery, once, with
+the outer reference unbound; `SELECT`, `UPDATE` and `DELETE` agree on that
+result. Write it as `EXISTS (SELECT 1 FROM … WHERE inner.k = outer.k AND …)`
+instead. A correlated subquery runs once per row; there is no caching.
+
+Before 0.18.7 an `UPDATE` / `DELETE` whose `WHERE` contained `EXISTS (…)` or
+a correlated scalar subquery touched **no row at all** (18 rows selected, 0
+updated), a correlated scalar was replaced by one table-wide constant, and
+`SET col = (correlated subquery)` wrote that same constant into every row or
+failed with `Column not found`. Regression:
+`tests/test_subquery_correlation_semantics.rs`.
+
 ## SELECT Queries
 
 ### Basic Queries
@@ -380,6 +413,13 @@ Supported operators:
 >   are case-insensitive. Quote table names exactly as created.
 > * `ORDER BY ... NULLS FIRST/LAST` is honored on every sort path
 >   (default: NULLs first on ASC, last on DESC).
+> * One exception to that default: when the sort key is a distance
+>   (`<->`, `<=>`, `ST_DISTANCE`), rows without a vector / point have no
+>   distance and sort **after** every row that has one, in either
+>   direction — `WHERE … ORDER BY emb <-> q LIMIT k` lists the k nearest
+>   rows that have a vector, not the k rows without one (as before 0.18.7).
+>   An explicit `NULLS FIRST` / `NULLS LAST` still wins. `<#>` is an inner
+>   product (larger is closer), not a distance, and keeps the default.
 > * On a `GROUP BY` query, `ORDER BY` may be any expression over the
 >   aggregates or the grouping columns, whether or not it is in the SELECT
 >   list: `ORDER BY SUM(v) * 2 DESC`, `ORDER BY ROUND(AVG(v), 2)`,
@@ -483,6 +523,28 @@ to the subquery's own FROM table/alias is an inner reference; any other
 prefix (resolvable in the outer scope) binds to the outer row, per row.
 Unqualified columns take the **innermost** scope (in `b.k = k`, `k` is
 `b.k`). Regression: `tests/test_correlated_subquery.rs`.
+
+A correlated subquery nested in an expression of the `SELECT` list is
+evaluated per row as well:
+
+```sql
+-- Each row gets the maximum of its own group, not of the whole table
+SELECT id, (SELECT MAX(y.v) FROM t y WHERE y.h = t.h) + v AS m
+FROM t ORDER BY m DESC;
+```
+
+Before 0.18.7 every subquery in a `SELECT` list was evaluated once, as an
+uncorrelated one, so this returned the table-wide maximum for every row.
+Regression: `tests/test_subquery_correlation_semantics.rs`.
+
+Still evaluated as uncorrelated, or NULL — the same as in 0.18.6: a
+correlated `IN (SELECT …)` (see UPDATE above); a correlated subquery in the
+`SELECT` list of a `JOIN` (also inside `COALESCE`); a correlated subquery
+that is a whole `SELECT` item while the statement's `WHERE` holds a
+correlated subquery too; and `ORDER BY` written as the correlated expression
+itself rather than as its alias — the matching `SELECT` item then comes out
+NULL. Write these with `EXISTS`, put the correlated subquery into the
+`WHERE`, or give the expression an alias for the `ORDER BY`.
 
 #### `LATEST BY` — one row per group
 

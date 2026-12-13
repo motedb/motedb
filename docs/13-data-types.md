@@ -6,18 +6,24 @@ MoteDB uses the `Value` enum to unify all storage-layer types. The SQL layer pas
 
 ```rust
 pub enum Value {
+    Null,
     Integer(i64),
     Float(f64),
+    Text(ArcString),
     Bool(bool),
-    Text(String),
-    Vector(Vec<f32>),
-    Tensor(Tensor),
-    Spatial(Geometry),
-    TextDoc(Text),
+    Vector(ArcVec),
+    Tensor(Box<Tensor>),
+    Spatial(Box<Geometry>),
+    TextDoc(Box<Text>),
+    Blob(ArcBytes),
     Timestamp(Timestamp),
-    Null,
+    Date(Date),
 }
 ```
+
+`Text`, `Vector` and `Blob` keep their data behind an `Arc`; the enum is
+`#[non_exhaustive]` — a `match` needs a `_` arm. The types live in
+`motedb::types`.
 
 ### Integer / Float / Bool
 
@@ -40,35 +46,43 @@ pub enum Value {
 ### Vector
 
 - SQL: `VECTOR(n)`
-- Rust: `Value::Vector(vec![0.1; 128])`
-- Compatible with vector indexes and spatial indexes (2D recommended for spatial use cases)
+- Rust: `Value::Vector(ArcVec::new(vec![0.1; 128]))`
+- Compatible with vector indexes. A spatial column is a `GEOMETRY` column,
+  not a `VECTOR(n)` one
 
 ### Tensor (FP16)
 
-- Legacy type, used for backward compatibility with historical FP16 tensors
-- Rust: `Value::Tensor(Tensor::from_vec_f16(...))`
+- Legacy type, kept for compatibility; the values are stored as `f32`
+- Rust: `Value::Tensor(Box::new(Tensor::new(vec![0.1; 128])))`
 
 ### Spatial
 
-```rust
-use motedb::types::{Geometry, Point, BoundingBox};
+- SQL: `GEOMETRY`; values are written as `POINT3D(x, y, z)`, or `POINT(x, y)`
+  which is lifted to `z = 0`
 
-let point = Geometry::Point(Point::new(116.4, 39.9));
-let value = Value::Spatial(point);
+```rust
+use motedb::types::{Geometry, Point3D, Value};
+
+// A point of the ground plane is stored with z = 0
+let point = Geometry::Point3D(Point3D::new(116.4, 39.9, 0.0));
+let value = Value::Spatial(Box::new(point));
 ```
 
-- Supports `Point`, `LineString`, `Polygon`
-- `BoundingBox` is used for creating spatial indexes and range queries
+- `Geometry` can also hold `Point`, `LineString` and `Polygon` values; the
+  spatial index and the spatial queries take `Point3D` points
+- Queries and the index: [Spatial Index](./10-spatial-index.md)
 
 ### TextDoc
 
 - Legacy type for full-text indexing (used when mixing multiple fields)
+- Rust: `Value::TextDoc(Box::new(Text::new("…".to_string())))`
 - Recommended approach: use `TEXT` + `CREATE TEXT INDEX` directly
 
 ### Timestamp
 
 ```rust
 use motedb::types::Timestamp;
+
 let ts = Timestamp::from_secs(1_700_000_000);
 let value = Value::Timestamp(ts);
 ```
@@ -95,6 +109,13 @@ let value = Value::Timestamp(ts);
 | `Row` | `Vec<Value>` | Storage engine native row (internal use) |
 | `SqlRow` | `HashMap<String, Value>` | API/SQL layer (recommended) |
 
+```rust
+use motedb::types::SqlRow;
+
+let mut row = SqlRow::new();
+row.insert("id".to_string(), Value::Integer(1));
+```
+
 The `*_map` API methods automatically convert between the two, for example:
 
 ```rust
@@ -107,14 +128,23 @@ let maybe_row = db.get_row_map("users", row_id)?;
 Specify types via SQL DDL or `TableSchema`:
 
 ```rust
-use motedb::types::{TableSchema, ColumnDef, ColumnType};
+use motedb::types::{ColumnDef, ColumnType, TableSchema};
 
-let schema = TableSchema::new("users")
-    .with_column(ColumnDef::new("id", ColumnType::Integer))
-    .with_column(ColumnDef::new("embedding", ColumnType::Vector(128)));
+let schema = TableSchema::new(
+    "users".to_string(),
+    vec![
+        ColumnDef::new("id".to_string(), ColumnType::Integer, 0),
+        ColumnDef::new("embedding".to_string(), ColumnType::Tensor(128), 1),
+    ],
+);
+
+db.create_table(schema)?;
 ```
 
-> Common `ColumnType` values: `Integer`, `Float`, `Bool`, `Text`, `Vector(usize)`, `Timestamp`, `Spatial`.
+The last argument of `ColumnDef::new` is the column's position, counting from
+0. The `ColumnType` values: `Integer`, `Float`, `Boolean`, `Text`,
+`Tensor(usize)` (a `VECTOR(n)` column), `Timestamp`, `Date`, `Spatial`
+(`GEOMETRY`), `Blob`.
 
 ## Type Conversion and Comparison
 

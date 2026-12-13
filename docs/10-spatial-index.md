@@ -1,6 +1,8 @@
 # Spatial Index
 
-A hybrid R-Tree (`SpatialHybridIndex`) providing millisecond-level range queries for two-dimensional coordinates, suitable for LBS, robot localization, IoT trajectory tracking, and similar scenarios.
+An i-Octree index over columns of 3D points (`GEOMETRY`): nearest-neighbour,
+radius and box queries for SLAM, robotics and 3D perception — and for
+two-dimensional points stored with `z = 0`.
 
 ## Data Modeling
 
@@ -29,15 +31,19 @@ CREATE SPATIAL INDEX locations_coords ON locations(coords);
 ## Write Example
 
 ```rust
-use motedb::types::{Value, SqlRow};
+use motedb::types::{Geometry, Point3D, SqlRow, Value};
 use std::collections::HashMap;
 
 let mut rows = Vec::new();
 for i in 0..5000 {
     let mut row = HashMap::new();
     row.insert("id".into(), Value::Integer(i));
-    row.insert("name".into(), Value::Text(format!("POI {}", i)));
-    row.insert("coords".into(), Value::Vector(vec![116.0 + i as f32 * 0.01, 39.0]));
+    row.insert("name".into(), Value::Text(format!("POI {}", i).into()));
+    let point = Point3D::new(116.0 + i as f64 * 0.01, 39.0, 0.0);
+    row.insert(
+        "coords".into(),
+        Value::Spatial(Box::new(Geometry::Point3D(point))),
+    );
     row.insert("category".into(), Value::Text("restaurant".into()));
     rows.push(row);
 }
@@ -56,14 +62,7 @@ FROM locations
 WHERE ST_WITHIN(coords, 116.0, 39.0, 117.0, 40.0);
 ```
 
-### Rust API
-
-```rust
-use motedb::types::BoundingBox;
-
-let bbox = BoundingBox::new(116.0, 39.0, 117.0, 40.0);
-let ids = db.spatial_search("locations_coords", &bbox)?;
-```
+There is no Rust spatial-search method; these queries are SQL only.
 
 `ST_KNN_3D(pt, x, y, z, k)` keeps the k nearest rows. Without `ORDER BY` the
 rows come out nearest first, with or without a spatial index; `ORDER BY`,
@@ -108,24 +107,41 @@ without `close()` flushes the index first.
 
 ## Performance
 
-| Dataset | P95 Query Latency | Memory | Build Time |
-|---------|-------------------|--------|------------|
-| 50k points | 3.4 ms | 18 MB | 85 ms |
-| 500k points | 6.8 ms | 146 MB | 1.1 s |
+Points picked uniformly at random in a 1000 × 1000 × 1000 cube, inserted in
+`batch_insert_map` calls of 10,000 rows; 200 queries at random positions.
+Release build on an Apple M4; latencies are p50 / p95.
+
+| Table | Load | `CREATE SPATIAL INDEX` | Index on disk | `ST_KNN_3D`, k = 10 | `ST_WITHIN_3D`, box of 100³ | `ST_RADIUS_3D`, r = 100 |
+|---|---|---|---|---|---|---|
+| 50,000 points | 0.06 s | 0.10 s | 5 MB | 0.10 ms / 0.11 ms | 0.01 ms / 0.13 ms | 0.01 ms / 0.18 ms |
+| 500,000 points | 0.62 s | 1.3 s | 49 MB | 1.0 ms / 1.1 ms | 0.06 ms / 13 ms | 0.07 ms / 18 ms |
+
+The box matches about 57 rows at 50,000 points and about 490 at 500,000. At
+500,000 points the latencies spread: of 40 box queries, 25 took under 0.2 ms,
+11 took 1–3 ms and 4 took 8–80 ms; of 40 radius queries, 30 took under 0.6 ms
+and 10 took 3–17 ms.
+
+Before 0.18.7 a merge paid, for every spatial cell, a lookup that grew with
+the segment's row count. On the table of 500,000 points the `CHECKPOINT`
+after the load took 4.0 s; it takes 0.2 s now.
 
 ## Maintenance
 
-- Periodically run `VACUUM SPATIAL INDEX locations_coords` to reclaim fragmented space
-- Use `db.spatial_index_stats()` to observe tree height, node count, and cache hit rate
+- To build the index from scratch again, `DROP INDEX` it and create it again: dropping
+  removes the index's files and the new index starts empty. There is no `VACUUM SPATIAL
+  INDEX` statement; any statement that starts with `VACUUM` runs the whole-database
+  `VACUUM`, which rewrites tables
+- There is no statistics call for spatial indexes
 - Cross-region data can be split into multiple indexes (partitioned by country/city)
 
 ## Common Issues
 
 | Issue | Solution |
 |-------|----------|
-| Incomplete query results | Check that `BoundingBox` covers the full area; verify coordinate ordering |
-| Insufficient precision | Change the `coords` type to `Value::Spatial(Geometry::Point)` to retain double precision |
-| Slow write speed | Create the index after batch insertion; increase `memtable_size_mb` appropriately |
+| `CREATE SPATIAL INDEX` fails with "requires SPATIAL column" | The column is a `VECTOR(n)`; declare it as `GEOMETRY` |
+| Rows are missing after the process was killed | The index can be behind the table after a crash; reopening the database rebuilds it from the table, and `close()` writes it out |
+| A point is not found | Only `POINT3D` values are indexed; a `POINT(x, y)` literal is lifted to `z = 0`, a `Geometry::Point` value written through the Rust API is not |
+| Slow inserts | Create the index after a bulk load, not before (`DROP INDEX` and create it again to start over) |
 
 ---
 

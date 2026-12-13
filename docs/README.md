@@ -11,17 +11,17 @@ It is an embedded database purpose-built for edge devices such as home robots, A
 
 ### Core Features
 - **SQL Operations**: [./03-sql-operations.md](./03-sql-operations.md) - Complete SQL syntax and query templates
-- **Batch Operations**: [./04-batch-operations.md](./04-batch-operations.md) - High-performance batch writes (10-20x improvement)
+- **Batch Operations**: [./04-batch-operations.md](./04-batch-operations.md) - High-performance batch writes
 - **Transaction Management**: [./05-transactions.md](./05-transactions.md) - MVCC, WAL, and savepoint usage
 - **API Reference**: [./14-api-reference.md](./14-api-reference.md) - All public APIs with examples
 
 ### Index System
-- **Index Overview**: [./06-indexes-overview.md](./06-indexes-overview.md) - How the five index types work together
-- **Column Index**: [./07-column-index.md](./07-column-index.md) - Equality and range queries
+- **Index Overview**: [./06-indexes-overview.md](./06-indexes-overview.md) - The four index types, and time ranges
+- **Column Index**: [./07-column-index.md](./07-column-index.md) - `query_by_column` and equality counts, with measurements
 - **Vector Index**: [./08-vector-index.md](./08-vector-index.md) - FreshDiskANN & rerank
 - **Full-Text Index**: [./09-text-index.md](./09-text-index.md) - BM25 and tokenization plugins
-- **Spatial Index**: [./10-spatial-index.md](./10-spatial-index.md) - R-Tree and geospatial queries
-- **Time Series Index**: [./11-timestamp-index.md](./11-timestamp-index.md) - Range scans and compression
+- **Spatial Index**: [./10-spatial-index.md](./10-spatial-index.md) - i-Octree: 3D k-nearest, radius and box queries
+- **Timestamp Index**: [./11-timestamp-index.md](./11-timestamp-index.md) - Range predicates on `TIMESTAMP` columns
 
 ### Advanced Topics
 - **Performance Tuning**: [./12-performance.md](./12-performance.md) - Configuration, tuning, and monitoring
@@ -48,25 +48,26 @@ It is an embedded database purpose-built for edge devices such as home robots, A
 Full SQL support, including subqueries, aggregation, JOINs, and index management.
 
 ```rust
-let db = Database::open("data.mote")?;
-db.execute("CREATE TABLE users (id INT, name TEXT, email TEXT)")?;
+let db = Database::create("data.mote")?;
+db.execute("CREATE TABLE users (id INT PRIMARY KEY, name TEXT, email TEXT)")?;
 db.execute("INSERT INTO users VALUES (1, 'Alice', 'alice@example.com')")?;
 let results = db.query("SELECT * FROM users WHERE id = 1")?;
 ```
 
 ### 2. **Multimodal Indexes**
-Five index types supporting different data scenarios:
+Four index types, and time range queries that need none:
 
-| Index Type | Use Case | Performance Boost |
-|---------|------|---------|
-| Column Index (COLUMN) | Equality/range queries | 40x |
-| Vector Index (VECTOR) | KNN similarity search | 100x |
-| Full-Text Index (TEXT) | BM25 text search | 50x |
-| Spatial Index (SPATIAL) | Geospatial queries | 30x |
-| Time Series (TIMESTAMP) | Time range queries | 20x |
+| Index Type | Answers |
+|---------|------|
+| Column Index (COLUMN) | `query_by_column`, and `COUNT(*)` with an equality predicate |
+| Vector Index (VECTOR) | Nearest neighbours by similarity |
+| Full-text Index (TEXT) | `MATCH`, ranked by BM25 |
+| Spatial Index (SPATIAL) | 3D k-nearest, radius and box queries |
+| TIMESTAMP columns | Time range queries, as part of the table scan |
 
 ### 3. **High-Performance Batch Operations**
-Batch inserts are 10-20x faster than row-by-row inserts:
+One call for many rows is as fast as an `INSERT` statement with many value
+tuples, and three orders of magnitude faster than a statement per row:
 
 ```rust
 // Batch insert 10,000 records
@@ -74,12 +75,12 @@ let mut rows = Vec::new();
 for i in 0..10000 {
     let mut row = HashMap::new();
     row.insert("id".to_string(), Value::Integer(i));
-    row.insert("name".to_string(), Value::Text(format!("User{}", i)));
+    row.insert("name".to_string(), Value::Text(format!("User{}", i).into()));
     rows.push(row);
 }
 
 let row_ids = db.batch_insert_map("users", rows)?;
-// Throughput: 737,112 rows/sec
+// 10,000 rows in 12 ms: 850,000 rows per second
 ```
 
 ### 4. **MVCC Transactions**
@@ -94,7 +95,7 @@ db.savepoint(tx_id, "sp1")?;
 db.execute("INSERT INTO users VALUES (2, 'Bob', 30)")?;
 db.rollback_to_savepoint(tx_id, "sp1")?; // Only rolls back Bob
 
-db.commit_transaction(tx_id)?;
+db.commit_transaction(tx_id)?; // the table holds Alice
 ```
 
 ## 🎯 Use Cases
@@ -107,11 +108,12 @@ db.commit_transaction(tx_id)?;
 
 ## 📊 Performance Metrics
 
-- **Batch Insert**: 737,112 rows/sec (10,000 records)
-- **Vector Search**: Latency < 5ms (95% recall)
-- **Column Index Query**: 40x improvement
-- **Memory Usage**: Core data structures < 100MB
-- **Transaction Throughput**: 10,000 TPS
+Measured in release builds on an Apple M4; each guide says how:
+
+- **Batch insert**: 10,000 rows in 12 ms — 850,000 rows per second ([Batch Operations](./04-batch-operations.md))
+- **Time range queries**: `COUNT(*)` over an hour of a one-million-row table in 1.1 ms ([Timestamp Index](./11-timestamp-index.md))
+- **Column index**: `query_by_column` returns 1,000 row ids in 0.003 ms on that table ([Column Index](./07-column-index.md))
+- **Vector and full-text search**: recall, latency and index size for defined corpora are in their guides
 
 ## 💡 Recommended Usage
 
@@ -128,8 +130,9 @@ db.commit_transaction(tx_id)?;
 
 ## 📝 Version Information
 
-Documentation version: v0.16.0
-Last updated: 2026-01-11
+The documented version is the crate version in `Cargo.toml`; the
+`motedb = "…"` dependency lines in these pages follow it.
+Last updated: 2026-12-13
 
 ---
 

@@ -13,14 +13,42 @@ A full-text search engine based on a custom BM25 implementation with pluggable t
 
 ```sql
 CREATE TABLE articles (
-    id INT,
+    id INT PRIMARY KEY,
     title TEXT,
     content TEXT,
-    tags TEXT
+    tags TEXT,
+    published_at TIMESTAMP
 );
 
 CREATE TEXT INDEX articles_content ON articles(content);
 ```
+
+Or through the API, with a name made of the table and the column:
+
+```rust
+db.create_text_index("articles_content")?;
+```
+
+The index is built over the rows that are in the table at that point; rows
+written later are indexed as they are written. Before 0.18.7 an index made
+this way indexed only the rows written after its creation, so `MATCH` did not
+find the older rows. Regression: `tests/test_rust_index_api_semantics.rs`.
+
+`CREATE TEXT INDEX` on a table that already has rows — and the rebuild at
+open after a crash — indexes the **current** text of every live row: a row
+that was updated contributes its new text only, a deleted row is not indexed.
+Building the index does not merge the table's segments. Before 0.18.7 a
+table with several segments (writes since the last merge, updates, deletes)
+had every stored version indexed: `MATCH(content, 'alpha')` still found rows
+whose text had since been changed to `beta`. Regression:
+`tests/test_text_index_multisegment_semantics.rs`.
+
+`DROP INDEX` removes the index together with its files, so an index created
+again under the same name starts empty. Before 0.18.7 the files stayed and the
+new index went on using the postings it had when they were last written: rows
+updated since then were still found by their old text (on a table of 2000 rows,
+`MATCH` returned 230 rows for a term that is in 153). Regression:
+`tests/test_drop_index_semantics.rs`.
 
 ## Query Patterns
 
@@ -40,8 +68,6 @@ for (row_id, score) in hits {
     println!("row_id={} score={:.4}", row_id, score);
 }
 ```
-
-## Data Import and Refresh
 
 ### MATCH as a projection expression
 
@@ -75,9 +101,18 @@ Regression: `tests/test_bug_hunt_v113.rs::chinese_match_search`.
 
 - Standard `INSERT` / `batch_insert_map()` works; the full-text index listens for WAL updates and merges incrementally
 - For large-scale imports:
-  1. `batch_insert_map()`
-  2. `db.execute("REBUILD TEXT INDEX articles_content")`
-  3. `db.flush()?`
+  1. `batch_insert_map()` — every row is indexed as it is written
+  2. `db.flush()?` — the new rows are then found after a reopen as well
+- There is no `REBUILD TEXT INDEX` statement. To build an index from scratch again,
+  `DROP INDEX` it and run `CREATE TEXT INDEX` again (the same name is fine): the new
+  index is built from the rows that are in the table at that point, and dropping
+  removes the old index's files
+- `CREATE TEXT INDEX IF NOT EXISTS …` creates the index only when it does not exist
+  yet. Without `IF NOT EXISTS`, creating an index that already exists fails with
+  "already exists" and leaves the existing index as it is
+- Give a full-text index a name without a dot. Its directory is derived from the
+  name, and `"a.b"` and `a` end up in the same directory — one postings file for
+  two indexes
 
 ## Tokenizer Configuration
 
@@ -94,10 +129,19 @@ Available options:
 
 ## Performance Metrics
 
-| Corpus | QPS | Avg Latency | Index Size |
-|--------|-----|-------------|------------|
-| 10k Chinese paragraphs | 2.1k | 3.8 ms | 6.8 MB |
-| 100k English paragraphs | 1.4k | 6.2 ms | 41 MB |
+100,000 documents of 80 words each (43 MB of text, 8 million tokens), the
+whitespace tokenizer, 200 two-word `MATCH` queries that match about 150
+documents each. Release build on an Apple M4.
+
+| | Latency p50 / p95 | `CREATE TEXT INDEX` | Index on disk |
+|---|---|---|---|
+| No text index: 20 of the queries, matched row by row | 480 ms / — | — | — |
+| With the index | 0.70 ms / 0.80 ms | 7.8 s | 610 MB |
+
+The index takes much more disk than the text. Over three corpora of 100,000
+documents it was 14–16 times the size of the text — 570 MB for 37 MB, 610 MB
+for 44 MB, 2.0 GB for 137 MB — and 2.7 times (12 MB for 4.3 MB) on 10,000
+documents. Plan disk for it.
 
 ## Sorting and Filtering
 
@@ -113,15 +157,15 @@ LIMIT 10;
 ## Tuning Recommendations
 
 - **Prioritize recall**: increase n-gram size, keep stop words
-- **Prioritize performance**: enable prefix compression, periodically run `VACUUM TEXT INDEX`
+- **Keep the index small**: index only the columns you search; an `ngram` index stores an entry for every n-gram of every text, so it is larger than a word-based one. There is no `VACUUM TEXT INDEX` statement — a statement that starts with `VACUUM` runs the whole-database `VACUUM`, which rewrites tables
 - **Multi-language**: register custom tokenizers via the `tokenizers` module
 
 ## Troubleshooting
 
 | Symptom | Solution |
 |---------|----------|
-| No query results | Verify that the `MATCH` field matches the indexed field; check the stop word list |
-| Index size too large | Enable segment compression, or pre-truncate long texts |
+| No query results | The query words have to be tokens of the column as the index's tokenizer splits them; `MATCH` on a column without a text index matches per row instead |
+| Index size too large | Index only the columns you search; a word-based tokenizer makes a smaller index than `ngram` |
 | Incorrect tokenization | Switch tokenizer, or update the plugin dictionary |
 
 ---

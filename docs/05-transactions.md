@@ -7,7 +7,10 @@ MoteDB uses an MVCC + WAL architecture, providing full support for BEGIN / COMMI
 ```rust
 use motedb::Database;
 
-let db = Database::open("bank.mote")?;
+let db = Database::create("bank.mote")?;
+db.execute("CREATE TABLE accounts (id INT PRIMARY KEY, balance INT)")?;
+db.execute("INSERT INTO accounts VALUES (1, 500), (2, 300)")?;
+
 let tx = db.begin_transaction()?;
 
 db.execute("UPDATE accounts SET balance = balance - 100 WHERE id = 1")?;
@@ -97,17 +100,107 @@ db.commit_transaction(tx)?; // Alice is retained
 
 ```rust
 let stats = db.transaction_stats();
-println!("active={} committed={} aborted={}"
+println!("active={} committed={}"
     , stats.active_transactions
-    , stats.total_committed
-    , stats.total_aborted);
+    , stats.total_committed);
 ```
 
 ## WAL & Checkpoint
 
-- Transaction commit -> WAL writes to disk first -> LSM compaction -> Checkpoint
-- For latency-sensitive scenarios, set `durability_level` to `Memory` in `DBConfig`
-- For production environments, `DurabilityLevel::Full + enable_wal = true` is recommended
+- A committed write is written to the WAL first; when it is fsynced depends on
+  `wal_config.durability_level` in `DBConfig`
+- For latency-tolerant scenarios (logs, metrics) use
+  `WALConfig::for_logging()` — writes are synced every 100 ms, a crash loses
+  up to 100 ms of them
+- For production data the default is right: `DurabilityLevel::GroupCommit`,
+  which fsyncs before a write is acknowledged; `DBConfig::for_financial()`
+  fsyncs each write on its own
+- The levels are compared in
+  [Installation & Configuration](./02-installation.md#durabilitylevel)
+
+### What a checkpoint rewrites
+
+A table is stored as a list of segments plus an in-memory write buffer; the
+buffer becomes a new segment each time it is flushed. After a few small
+writes a large table is therefore "one large base segment + a small tail".
+A `checkpoint` (explicit, automatic, or the one `close()` runs) merges the
+tail segments only — work proportional to what was written since the last
+merge — and leaves the base segment as it is. The cost of a checkpoint, or of
+a `close()`, after a small write does not grow with the size of the table.
+
+Superseded row versions and delete tombstones inside the base segment stay
+on disk, invisible to queries, until a full merge rewrites the table into one
+segment. That happens when:
+
+- the newer segments have grown to half the size of the base, at the next
+  checkpoint;
+- a query that finds three or more segments folds the tail segments into one
+  first (proportional to the tail), and runs the full merge once the tail is
+  that large; a table with a base segment and a single tail segment is read
+  as it is;
+- you run `VACUUM`: the explicit reclamation point, every table becomes one
+  segment and all tombstones are dropped;
+- `ALTER TABLE … ADD COLUMN` rewrites the segments into the new column
+  layout.
+
+A workload that keeps updating or deleting rows in small batches therefore
+keeps their old versions on disk (invisible to queries) until the newer
+segments reach half the size of the base segment or `VACUUM` runs — run
+`VACUUM` when that space matters.
+
+Apart from that tail merge, a statement does not rewrite a table in order to
+read it, whichever path it takes: aggregates, `DISTINCT`, `GROUP BY`,
+`JOIN`, `IN (SELECT …)`, derived tables, a `SELECT` without `WHERE` /
+`ORDER BY` / `LIMIT`, `MATCH` and spatial nearest-neighbour queries without an
+index, and `CREATE INDEX` / `CREATE VECTOR INDEX` / `CREATE TEXT INDEX` /
+`CREATE SPATIAL INDEX` all read the segments as they are — every live row
+once, its newest version. (`CREATE VECTOR INDEX` and `CREATE SPATIAL INDEX`
+tidy the segments first under the rule above: with three or more segments, or
+segments of similar size, they fold them into one before building.) Before
+0.18.7 many of these statements merged all segments of the table first — an
+aggregate over an expression, `GROUP BY` with such an aggregate, joins, a
+scalar subquery in `WHERE`, `MATCH` and `ORDER BY <distance>` without an
+index, some `UPDATE` / `DELETE`, a `SELECT` without clauses, `CREATE VECTOR
+INDEX` and `CREATE SPATIAL INDEX` — and `close()` rewrote every table into
+one segment: a full-table rewrite on every such statement once the table had
+more than one segment.
+
+Reading a table with a base segment and a small tail costs more than reading a
+single segment where a fast path exists — on a table of one million rows
+`SELECT g, COUNT(*) … GROUP BY g` took 7 ms on one segment and 127 ms on two,
+`COUNT(*)` 0.2 ms and 10 ms — but far less than the full-table rewrite
+(3.4–3.8 s on this table) each of those statements used to trigger. On a
+table that is read a lot and written rarely, `VACUUM` brings it back to one
+segment.
+
+### Dropping an index or a table
+
+`DROP INDEX` and `DROP TABLE` remove the index itself, its entry in the index
+registry and its files under `indexes/`. Creating an index again under a
+dropped name builds it from the rows that are in the table at that point.
+Before 0.18.7 the files stayed on disk: the space was not reclaimed, a
+dropped vector index was loaded again at the next open, and a full-text index
+created again under a dropped name went on using the postings it had when
+they were last written — rows updated since then were still found by their
+old text. `DROP TABLE` also decided which indexes belong to the table by
+looking at their names, so an index with a name of its own stayed in memory
+and an index of another table whose name happened to contain `_<table>` was
+evicted.
+
+An index made with `create_column_index`, `create_vector_index` or
+`create_text_index` is registered like one made with a statement: `SHOW
+INDEXES` lists it and `DROP INDEX` removes it. Before 0.18.7 those three
+calls left the index unregistered — `SHOW INDEXES` did not list it, `DROP
+INDEX` could not remove it, `DROP TABLE` left it behind, and after a crash
+it was not rebuilt. A full-text index made with `create_text_index` also
+indexed only the rows written after its creation. Opening a database that
+has such an index registers it and rebuilds it from the table once.
+
+Regressions: `tests/test_checkpoint_small_write_semantics.rs`,
+`tests/test_multisegment_read_no_rewrite_semantics.rs`,
+`tests/test_multisegment_live_rows_semantics.rs`,
+`tests/test_drop_index_semantics.rs`,
+`tests/test_rust_index_api_semantics.rs`.
 
 ## Performance Recommendations
 
@@ -119,8 +212,7 @@ println!("active={} committed={} aborted={}"
 
 | Problem | Solution |
 |------|----------|
-| Slow transaction commits | Adjust `memtable_size_mb`, batch flush, check disk I/O |
-| Frequent rollbacks | Monitor `stats.total_aborted`, optimize conflict hot-spot columns |
+| Slow transaction commits | A write-write conflict rolls the second transaction back at commit time — retry it; for logs and metrics `WALConfig::for_logging()` syncs every 100 ms instead of per commit |
 | Recovery failure | Verify WAL directory permissions / available disk space, run `db.execute("CHECKPOINT")` |
 
 ---

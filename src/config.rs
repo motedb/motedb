@@ -20,6 +20,8 @@ pub enum DurabilityLevel {
     /// 安全性：100% 安全，崩溃后零数据丢失
     /// 适用场景：金融交易、支付系统、关键业务数据
     ///
+    /// 实测（release, Apple M4, 单线程逐条 INSERT）: 约 260 条/秒 —— 每条语句一次 fsync
+    ///
     /// 等价于：
     /// - MySQL: innodb_flush_log_at_trx_commit = 1
     /// - PostgreSQL: synchronous_commit = on
@@ -27,8 +29,7 @@ pub enum DurabilityLevel {
 
     /// Group Commit：多个并发事务共享一次 fsync（推荐）
     ///
-    /// 性能：5K-10K ops/s（8-16线程并发）
-    /// 延迟：1-5ms
+    /// 单线程下与 `Synchronous` 相同（实测约 256 条/秒，同上）; 并发写入共享一次 fsync
     /// 安全性：100% 安全
     /// 适用场景：**大多数生产环境**
     ///
@@ -50,8 +51,7 @@ pub enum DurabilityLevel {
 
     /// 定期刷盘：后台线程定期 fsync（高性能，有数据丢失风险）
     ///
-    /// 性能：50K+ ops/s
-    /// 延迟：<1ms
+    /// 实测（release, Apple M4, 单线程逐条 INSERT）: 约 230,000 条/秒（50 ms 与 100 ms 间隔相同）
     /// 安全性：崩溃时可能丢失最近 N 毫秒的数据
     /// 适用场景：日志收集、监控数据、可容忍少量丢失的场景
     ///
@@ -72,8 +72,7 @@ pub enum DurabilityLevel {
 
     /// 不刷盘：只写入 OS 缓冲区（仅用于测试和基准测试）
     ///
-    /// 性能：100K+ ops/s
-    /// 延迟：<0.1ms
+    /// 实测（release, Apple M4, 单线程逐条 INSERT）: 约 330,000 条/秒
     /// 安全性：⚠️ 非常不安全，崩溃时会丢失所有未刷盘数据
     /// 适用场景：**仅用于性能测试、开发调试**
     ///
@@ -167,13 +166,13 @@ pub struct WALConfig {
     /// 持久性级别
     pub durability_level: DurabilityLevel,
 
-    /// WAL 文件目录（相对于数据库目录）
+    /// 接受、不读: WAL 固定在数据库目录下的 `wal/`。留着是为了旧版本写的配置还能加载
     pub wal_dir: String,
 
-    /// 单个 WAL 文件的最大大小（字节）
+    /// 接受、不读: 什么时候切 WAL 文件由 checkpoint 决定（`DBConfig::auto_checkpoint`）
     pub max_wal_size: u64,
 
-    /// 是否启用 WAL 压缩
+    /// 接受、不读
     pub enable_compression: bool,
 }
 
@@ -382,10 +381,11 @@ pub struct DBConfig {
     /// LSM 树配置
     pub lsm_config: LSMConfig,
 
-    /// 🚀 P1: Row cache size (number of rows, None = use default 10000)
+    /// 🚀 P1: Row cache size (number of rows). `None` = 10,000;
+    /// the default configuration sets 2,000.
     ///
     /// Memory usage: ~1KB/row × cache_size
-    /// - 10000 rows ≈ 10MB (default)
+    /// - 2000 rows ≈ 2MB (default)
     /// - 50000 rows ≈ 50MB (high traffic)
     /// - 1000 rows ≈ 1MB (memory-constrained)
     pub row_cache_size: Option<usize>,
@@ -396,22 +396,21 @@ pub struct DBConfig {
     /// entries are evicted and queries fall back to the disk-based column index.
     ///
     /// Memory usage: ~80 bytes/entry × capacity
-    /// - 50000 (default) ≈ 4MB per table
-    /// - 10000 ≈ 800KB per table (memory-constrained)
+    /// - 5000 (default) ≈ 400KB per table
+    /// - 50000 ≈ 4MB per table (large tables, many point lookups)
+    /// - 10000 ≈ 800KB per table
     pub pk_lookup_capacity: usize,
 
     /// Column index in-memory write buffer size (bytes)
     ///
     /// Larger buffers reduce B+Tree drain frequency during bulk inserts.
     /// Memory usage: per-index allocation (one per indexed column).
-    /// - 1048576 (1MB, default): good for most workloads
-    /// - 4194304 (4MB): better for bulk insert throughput
-    /// - 262144 (256KB): memory-constrained environments
+    /// - 4194304 (4MB, default)
+    /// - 1048576 (1MB): memory-constrained environments
     pub column_index_buffer_size: usize,
 
     /// Maximum rows a single SELECT may return. Prevents OOM on large tables.
-    /// None = no limit (backward compatible).
-    /// Recommended: edge 50000, desktop 500000.
+    /// Default: Some(100_000). None = no limit.
     pub max_result_rows: Option<usize>,
 
     /// 🚀 Compact storage mode: zstd-compress segment data (Fixed/Text columns).
@@ -434,14 +433,8 @@ pub struct DBConfig {
 
     /// 🚀 P0: Query timeout (seconds)
     ///
-    /// Maximum time allowed for a single query to execute.
-    /// - Some(30) = 30 seconds timeout (default, prevents runaway queries)
-    /// - None = No timeout (use with caution, queries may run indefinitely)
-    ///
-    /// When timeout is reached:
-    /// - Query is aborted immediately
-    /// - Returns StorageError::Timeout
-    /// - Releases locks to prevent deadlocks
+    /// 接受、不读: 没有查询会因为这个值被中止（默认 Some(30)）。留着是为了旧版本写的配置
+    /// 还能加载
     pub query_timeout_secs: Option<u64>,
 
     /// 🚀 Auto-checkpoint configuration
@@ -474,9 +467,9 @@ pub struct DBConfig {
     /// Per-table budget (MB) for decoded VECTOR columns ONLY. Kept separate
     /// from `col_cache_budget_mb` because the vector top-k hot path re-scans
     /// the whole column per query: a cached decode answers in ~6ms where
-    /// streaming costs ~13× more. None = 256MB.
+    /// streaming costs ~13× more. None = 64MB.
     ///
-    /// - for_general: 256MB (default)
+    /// - for_general: 64MB (default)
     /// - for_edge: 32MB (vectors are secondary on IoT/sensor nodes)
     /// - for_robotics: 32MB ("occasional image embeddings")
     /// - for_embodied: 64MB (vector KNN is a primary workload; ~43K×384
@@ -518,8 +511,6 @@ impl AutoCheckpointConfig {
     /// Use case: Embedded devices, IoT, mobile apps
     /// - Very small WAL size (2MB)
     /// - Infrequent checks (120s = 2 minutes)
-    /// - Minimal CPU overhead (< 0.01%)
-    /// - Low memory footprint
     pub fn embedded() -> Self {
         Self {
             max_wal_size_bytes: 2 * 1024 * 1024, // 2MB (tight limit)
@@ -580,12 +571,14 @@ impl DBConfig {
     /// Edge/IoT optimized configuration for resource-constrained devices
     ///
     /// Use case: Embedded devices, IoT sensors, AR glasses, robots
-    /// - WAL: Periodic (50ms), 8MB max - tolerates small data loss window
-    /// - LSM: 4MB memtable - low memory footprint
-    /// - num_partitions: 2 - fewer threads, less overhead
-    /// - row_cache_size: 500 - minimal cache (~500KB)
-    /// - auto_checkpoint: embedded() - infrequent wakeups
-    /// - index_update_strategy: BatchOnly - highest write throughput
+    /// - WAL: Periodic (50ms) - tolerates a small data loss window
+    /// - LSM: 1MB memtable
+    /// - num_partitions: 1
+    /// - row_cache_size: 200
+    /// - auto_checkpoint: 2MB of WAL / 30s / 16 segments
+    /// - max_result_rows: 50,000; compact_storage: on
+    /// - col cache budgets: 16MB per table, 32MB for vector columns
+    /// - index_update_strategy: BatchOnly
     pub fn for_edge() -> Self {
         Self {
             wal_config: WALConfig {
@@ -633,12 +626,13 @@ impl DBConfig {
     /// Robotics preset: optimized for high-frequency sensor ingestion.
     ///
     /// Targets: IMU 100Hz-1kHz, motor controllers, occasional image embeddings.
-    /// Memory: ~20MB typical, ~50MB peak.
     ///
-    /// - WAL: Periodic 50ms, 32MB (tolerates small data loss window)
-    /// - LSM: 4MB memtable, 2 partitions (low memory, fewer threads)
-    /// - Auto-checkpoint: 8MB WAL trigger, 60s interval
-    /// - Index strategy: BatchOnly (highest throughput for sensor data)
+    /// - WAL: Periodic 50ms (tolerates a small data loss window)
+    /// - LSM: 4MB memtable, 2 partitions
+    /// - row_cache_size: 500; max_result_rows: 100,000; compact_storage: on
+    /// - Auto-checkpoint: 8MB of WAL / 60s / 32 segments
+    /// - col cache budgets: 8MB per table, 32MB for vector columns
+    /// - Index strategy: BatchOnly
     pub fn for_robotics() -> Self {
         Self {
             wal_config: WALConfig {
@@ -676,15 +670,15 @@ impl DBConfig {
     /// and real-time control loops on edge devices (Jetson Orin, Raspberry Pi 5).
     ///
     /// Targets: Vector KNN (128-768 dim), spatial queries, high-frequency sensor
-    /// ingestion (100Hz-1kHz), with aggressive memory bounds.
-    /// Memory: ~30MB typical, ~80MB peak.
+    /// ingestion (100Hz-1kHz), with tight memory bounds.
     ///
     /// - WAL: Periodic 10ms (real-time control loop priority)
-    /// - LSM: 2MB memtable, 1 partition (minimal threads)
-    /// - Row cache: 200 rows (for recent sensor lookups)
-    /// - Auto-checkpoint: 4MB WAL trigger, 30s interval
-    /// - Index strategy: BatchOnly (highest throughput)
-    /// - Compression: disabled (CPU > storage for edge)
+    /// - LSM: 2MB memtable, 1 partition, LSM compression off
+    /// - Row cache: 200 rows; max_result_rows: 10,000
+    /// - Auto-checkpoint: 4MB of WAL / 30s / 16 segments
+    /// - Index strategy: BatchOnly
+    /// - compact_storage: on (segment data zstd-compressed)
+    /// - col cache budgets: 16MB per table, 64MB for vector columns
     pub fn for_embodied() -> Self {
         Self {
             wal_config: WALConfig {

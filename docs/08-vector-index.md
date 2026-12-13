@@ -11,7 +11,9 @@ An approximate nearest neighbor index based on a FreshDiskANN + LSM hybrid archi
 
 ## Core Capabilities
 
-- Supports L2, inner product, and cosine distance (using `<->`, `<#>`, `<=>` respectively in SQL)
+- Supports L2 and cosine distance (`<->`, `<=>`) and the inner product (`<#>`).
+  `<#>` is the inner product itself, not a distance: larger means closer, so
+  `ORDER BY emb <#> q DESC` lists the most similar rows first
 - Online/offline hybrid construction: build once after batch import, or update incrementally in real time
 - Built-in caching and partitioning strategies; achieves 95%+ recall for 128-dimensional vectors on a single machine
 
@@ -32,22 +34,28 @@ Or via the API:
 ```rust
 use motedb::Database;
 
-let db = Database::open("docs.mote")?;
+let db = Database::create("docs.mote")?;
 db.create_vector_index("docs_embedding", 128)?;
 ```
+
+On a table that already has rows the graph is built from every stored
+segment — the newest version of each row, deleted rows and rows without a
+vector left out. The statement does not merge the segments; before 0.18.7 it
+rewrote a table with several segments into one. Regression:
+`tests/test_multisegment_read_no_rewrite_semantics.rs`
+(`index_builds_see_every_segment`).
 
 ## Data Import
 
 ```rust
-use motedb::{Database, types::{SqlRow, Value}};
-use std::collections::HashMap;
+use motedb::types::{ArcVec, SqlRow, Value};
 
-let mut rows = Vec::new();
+let mut rows: Vec<SqlRow> = Vec::new();
 for i in 0..1000 {
-    let mut row = HashMap::new();
+    let mut row = SqlRow::new();
     row.insert("id".into(), Value::Integer(i));
-    row.insert("title".into(), Value::Text(format!("Doc {}", i)));
-    row.insert("embedding".into(), Value::Vector(vec![0.1; 128]));
+    row.insert("title".into(), Value::Text(format!("Doc {}", i).into()));
+    row.insert("embedding".into(), Value::Vector(ArcVec::new(vec![0.1; 128])));
     rows.push(row);
 }
 
@@ -65,11 +73,13 @@ db.query(r#"
     LIMIT 10
 "#)?;
 
-// Inner product ordering
+// Inner product: the operator returns the inner product itself (larger is
+// closer), so the most similar rows come first in descending order
 db.query(r#"
     SELECT id, title
     FROM documents
     ORDER BY embedding <#> [0.12, 0.03, ...]
+    DESC
     LIMIT 10
 "#)?;
 ```
@@ -82,12 +92,18 @@ let candidates = db.vector_search("docs_embedding", &query_vec, 10)?;
 
 ## Performance and Resources
 
-| Dataset | Recall@10 | P95 Latency | Memory | Build Time |
-|---------|-----------|-------------|--------|------------|
-| 100k x 128-dim | 95.2% | 4.7 ms | 210 MB | 38 s |
-| 1M x 768-dim | 93.8% | 8.9 ms | 1.7 GB | 11 min |
+100,000 vectors of 128 dimensions around 1,000 cluster centres (each
+coordinate within ±0.1 of its centre's), the index's default parameters, 200
+new queries drawn from the same distribution. Release build on an Apple M4.
 
-> Parameters: R=32, L=50, PQ disabled, Apple M3 Pro (Release)
+| Query, k = 10 | Latency p50 / p95 | Recall@10 |
+|---|---|---|
+| `ORDER BY emb <-> q LIMIT 10` without an index — the exact scan | 3.4 ms / 3.7 ms | 100% |
+| `vector_search` on the index | 0.21 ms / 0.41 ms | 87.8% |
+
+Loading the vectors took 0.2 s and `CREATE VECTOR INDEX` 17 s; the index is
+152 MB on disk. Recall is a property of the corpus: the "Measured recall@10"
+table further down has other shapes and the options that raise it.
 
 ## Query Routing and Recall Trade-offs
 
@@ -96,7 +112,7 @@ Two SQL spellings reach the vector index:
 | Spelling | Path | Guard rails |
 |---|---|---|
 | `ORDER BY emb <-> ?` | graph candidates, then an exact re-rank of them | row floor and freshness fallback (below) |
-| `WHERE KNN_SEARCH(emb, ?, k)` | a single index lookup, no re-rank; an exact scan when the table has no usable index | none on the graph — it always reads the graph when there is one |
+| `WHERE KNN_SEARCH(emb, ?, k)` | a single index lookup, no re-rank; an exact scan when the table has no usable index | the same freshness fallback (since 0.18.7) |
 
 `VECTOR_SEARCH(emb, ?, k)` is the same predicate as `KNN_SEARCH(emb, ?, k)`,
 and `KNN_DISTANCE(emb, vec)` is the same expression as `emb <-> vec`. In all
@@ -108,14 +124,29 @@ Routing rules for `ORDER BY emb <-> ?`:
 - **Below `MOTE_VEC_INDEX_MIN_ROWS` (default 20,000 live rows) it runs an
   exact scan**, not the graph.
 - With an index and at least that many rows, the graph serves the query
-  until more than `MOTE_VEC_REBUILD_RATIO` (default 0.05) of the live rows
-  are newer than the last graph build. Past that, the query falls back to
-  an exact scan and a background rebuild starts.
+  until more than `MOTE_VEC_REBUILD_RATIO` (default 0.05) of the rows the
+  index should hold are missing from it. Past that, the query falls back to
+  an exact scan and a background rebuild starts. Both spellings do this
+  (`KNN_SEARCH` did not before 0.18.7: it read the graph whenever there was
+  one, and rows missing from it were missing from the result).
+- **Missing** means: the row has a vector the index can hold, and the index
+  does not have it. Counted are failed vector writes to the index and, as a
+  lower bound, the rows with a non-NULL vector in the table minus what the
+  index holds. Not counted: rows whose vector is NULL, tombstones and the
+  versions an `UPDATE` / `DELETE` supersedes, and rows whose vector contains
+  NaN (the index cannot hold them). Before 0.18.7 the count was "rows in the
+  table minus vectors in the index", so a table with 10% NULL vectors, or
+  with a tenth of its rows deleted or updated, was judged stale by every
+  query: exact scan each time and a full rebuild per query — a query that
+  arrived during a rebuild waited for it (3.3 s on 20,000 × 16).
+- A rebuild that cannot fix the state does not repeat: the background
+  rebuild runs once per index size and runs again only after the index has
+  changed (a write).
 - Rows inserted after the build stay visible to both spellings (checked
   with a probe insert). The source comments also record recall dropping
   while such un-indexed rows accumulate (p50 0.9, min 0.7 inside that
-  window) — not re-measured here. `ORDER BY … <->` leaves the window by
-  falling back to the exact scan; `KNN_SEARCH` does not.
+  window) — not re-measured here. Both spellings leave the window by
+  falling back to the exact scan.
 - The query vector may be written quoted (`'[1.0, 2.0]'`) or bare
   (`[1.0, 2.0]`) in either spelling. A wrong-dimension vector raises
   `Invalid argument: Vector dimension mismatch`.
@@ -143,6 +174,37 @@ Rules for `WHERE KNN_SEARCH(emb, ?, k)`:
   fails); aggregate over a derived table instead (`SELECT in_top3, COUNT(*)
   FROM (SELECT KNN_SEARCH(emb, ?, 3) AS in_top3 FROM v) x GROUP BY
   in_top3`).
+
+### Rows Without a Vector
+
+- A row whose vector is `NULL` is never among the neighbours, in either
+  spelling. `ORDER BY emb <-> ?` keeps it out when it is a nearest-neighbour
+  query (no `WHERE`, ascending, with `LIMIT`).
+- In the other spellings of `ORDER BY` on a distance — a `WHERE` filter, an
+  output alias as the key (`SELECT emb <-> ? AS d … ORDER BY d`), no
+  `LIMIT`, several sort keys, `DESC`, a `JOIN`, a derived table, a CTE, a
+  transaction — the statement orders every row, and the rows without a
+  vector come **last**, in either direction, unless the statement says
+  `NULLS FIRST`. Before 0.18.7 they came first: with 60 of 600 rows lacking
+  a vector, `WHERE id > 500 ORDER BY emb <-> ? LIMIT 5` returned five rows
+  that had no vector at all. The rule applies to `<->`, `<=>` and
+  `ST_DISTANCE`; `<#>` is an inner product (larger is closer), not a
+  distance, and keeps the default NULL placement (first ascending, last
+  descending).
+- The same holds for geometry: `ORDER BY loc <-> POINT3D(…)` puts rows
+  without a point last.
+- The distance expression itself is unchanged: `emb <-> ?` is `NULL` for
+  such a row, and `WHERE emb <-> ? < 5` does not match it.
+- The rule looks at the sort key: a distance written out, or an alias /
+  ordinal of one in the same `SELECT` list. A distance computed inside a
+  derived table and ordered by its column name on the outside, or an output
+  column of a `UNION`, is an ordinary value to the outer `ORDER BY`.
+- A vector that contains NaN cannot be indexed. The row stays in the table,
+  is never returned by vector search (`ORDER BY emb <-> ?` as a
+  nearest-neighbour query, `KNN_SEARCH`, `VECTOR_SEARCH`), and sorts last
+  in an ascending `ORDER BY` on the distance. Before 0.18.7 `CREATE VECTOR
+  INDEX` failed with `Failed to get medoid vector` when the first row of
+  the table had such a vector.
 
 ### After a crash
 
@@ -278,20 +340,26 @@ a larger `search_list` / `max_degree` before concluding that it lost data.
 
 ## Tuning Recommendations
 
-- **Prioritize recall**: increase `R` or `alpha`, or enable multi-batch reranking
-- **Prioritize throughput**: decrease `L`, use PQ compression, enable intra-batch SIMD
-- **Persistence**: `db.flush()?` flushes vector index metadata and graph structure to disk
+- **Prioritize recall**: build the index with larger `max_degree` and `search_list` / `build_search_list` values (see "Measured recall@10")
+- **Prioritize throughput and memory**: keep the default parameters
+- **Persistence**: `db.flush()?` writes the index to disk, and so do `close()` and dropping the handle
 
 ## Monitoring and Maintenance
 
 ```rust
-use motedb::database::indexes::VectorIndexStats;
-
-let stats: VectorIndexStats = db.vector_index_stats("docs_embedding")?;
-println!("vectors={} avg_neighbors={:.1}", stats.total_vectors, stats.avg_neighbors);
+let stats = db.vector_index_stats("docs_embedding")?;
+println!(
+    "vectors={} dim={} cache_hit={:.2} memory={} bytes",
+    stats.total_vectors, stats.dimension, stats.cache_hit_rate, stats.memory_usage
+);
 ```
 
-- Periodically run `VACUUM INDEX docs_embedding` (or call via `db.execute`) to reclaim orphaned nodes
+- `total_vectors` is the number of nodes in the graph; it should equal the number of
+  rows that have a vector
+- To build the index from scratch again — after changing its `WITH (…)` options, for
+  example — `DROP INDEX` it and create it again: dropping removes the index's files
+  and the new index starts empty. There is no `VACUUM INDEX` statement; any statement
+  that starts with `VACUUM` runs the whole-database `VACUUM`, which rewrites tables
 - Use `transaction_stats()` to monitor lock contention during writes
 
 ## Common Issues
@@ -299,8 +367,8 @@ println!("vectors={} avg_neighbors={:.1}", stats.total_vectors, stats.avg_neighb
 | Issue | Solution |
 |-------|----------|
 | Decreased query recall | Verify that the index dimensions match the data; increase `R/L` appropriately |
-| Long build time | Use `batch_insert_with_vectors_map()` to batch writes; disable PQ |
-| Memory limit exceeded | Enable PQ or increase `bloom_filter_bits` to reduce redundant caching |
+| Long build time | Insert the rows first (`batch_insert_map()` / `batch_insert_with_vectors_map()`), then create the index — one build instead of many small updates |
+| Memory limit exceeded | Lower `vector_cache_budget_mb` in `DBConfig`, or start from `DBConfig::for_edge()` |
 
 ---
 
