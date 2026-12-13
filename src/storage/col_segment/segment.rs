@@ -797,11 +797,19 @@ impl Segment {
                 // UPDATE of any other column wrote that point back for good.
                 let _ = self.sst.load_full_keys();
                 let row_id = (self.sst.row_map.key(row_idx) & 0xFFFF_FFFF) as crate::types::RowId;
+                // 🔴 0.18.7: 二分。这一列按行序存（`read_spatial` 逐行 push, 跳过 NULL
+                // 与墓碑）; 段里的行按 key 升序, 同一张表的 key 高 32 位相同 ⇒ row_id
+                // 升序。此前 `iter().find` 每读一格都从列头线性找: 逐行读一列是 O(n²)。
+                // 合并走的就是这条路 —— 合并两个 32,000 行的段的 checkpoint: 空间列
+                // 3.3 s, 同样行数的文本列 0.17 s（debug 实测, 0.18.6）; 行数翻倍, 时间
+                // 翻近四倍。50 万个点、10 个段的表上 checkpoint 4.0 s → 0.2 s（release）。
+                // 流式扫描、空间索引回填改成逐行读段之后也落在这里（同一张表 48 s /
+                // 65 s → 78 ms / 954 ms, release）。回归: test_spatial_column_read_semantics。
                 self.read_spatial_cached(ci)
                     .and_then(|gs| {
-                        gs.iter()
-                            .find(|(rid, _)| *rid == row_id)
-                            .map(|(_, g)| Value::Spatial(Box::new(g.clone())))
+                        gs.binary_search_by_key(&row_id, |(rid, _)| *rid)
+                            .ok()
+                            .map(|pos| Value::Spatial(Box::new(gs[pos].1.clone())))
                     })
                     .unwrap_or(Value::Null)
             }
@@ -1074,18 +1082,7 @@ pub struct CachedRowReader<'a> {
 
 impl<'a> CachedRowReader<'a> {
     fn new(seg: &'a Segment, col_types: &'a [crate::types::ColumnType]) -> Self {
-        let cols = (0..col_types.len())
-            .map(|ci| {
-                let tag = seg.sst.column_tags.get(ci).copied();
-                if matches!(tag, Some(t) if t.is_fixed()) {
-                    seg.read_fixed_cached_arc(ci).map(CachedCol::Fixed)
-                } else if matches!(tag, Some(ColumnTypeTag::Text | ColumnTypeTag::Blob)) {
-                    seg.read_text_cached(ci).map(CachedCol::Text)
-                } else {
-                    None
-                }
-            })
-            .collect();
+        let cols = cached_cols(seg, col_types);
         Self {
             seg,
             col_types,
@@ -1094,28 +1091,77 @@ impl<'a> CachedRowReader<'a> {
     }
 
     pub fn row(&self, idx: usize) -> Vec<crate::types::Value> {
-        use crate::types::Value;
-        let mut row = Vec::with_capacity(self.col_types.len());
-        for (ci, ct) in self.col_types.iter().enumerate() {
-            let v = match self.cols.get(ci) {
-                Some(Some(cached)) => decode_cached_value(cached, idx, ct),
-                _ => {
-                    let tag = self.seg.sst.column_tags.get(ci).copied();
-                    if matches!(
-                        tag,
-                        Some(ColumnTypeTag::Vector) | Some(ColumnTypeTag::Spatial)
-                    ) || matches!(
-                        ct,
-                        crate::types::ColumnType::Tensor(_) | crate::types::ColumnType::Spatial
-                    ) {
-                        self.seg.read_var_value_at(ci, idx)
-                    } else {
-                        Value::Null
-                    }
+        decode_row_cached(self.seg, &self.cols, self.col_types, idx)
+    }
+}
+
+/// 每列的整列缓存句柄; 向量 / 空间 / 段里没有的列是 None。
+fn cached_cols(seg: &Segment, col_types: &[crate::types::ColumnType]) -> Vec<Option<CachedCol>> {
+    (0..col_types.len())
+        .map(|ci| {
+            let tag = seg.sst.column_tags.get(ci).copied();
+            if matches!(tag, Some(t) if t.is_fixed()) {
+                seg.read_fixed_cached_arc(ci).map(CachedCol::Fixed)
+            } else if matches!(tag, Some(ColumnTypeTag::Text | ColumnTypeTag::Blob)) {
+                seg.read_text_cached(ci).map(CachedCol::Text)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// 按 [`cached_cols`] 的句柄解码一整行; 没有句柄的列（向量 / 空间）逐行读。
+fn decode_row_cached(
+    seg: &Segment,
+    cols: &[Option<CachedCol>],
+    col_types: &[crate::types::ColumnType],
+    idx: usize,
+) -> Vec<crate::types::Value> {
+    use crate::types::Value;
+    let mut row = Vec::with_capacity(col_types.len());
+    for (ci, ct) in col_types.iter().enumerate() {
+        let v = match cols.get(ci) {
+            Some(Some(cached)) => decode_cached_value(cached, idx, ct),
+            _ => {
+                let tag = seg.sst.column_tags.get(ci).copied();
+                if matches!(
+                    tag,
+                    Some(ColumnTypeTag::Vector) | Some(ColumnTypeTag::Spatial)
+                ) || matches!(
+                    ct,
+                    crate::types::ColumnType::Tensor(_) | crate::types::ColumnType::Spatial
+                ) {
+                    seg.read_var_value_at(ci, idx)
+                } else {
+                    Value::Null
                 }
-            };
-            row.push(v);
+            }
+        };
+        row.push(v);
+    }
+    row
+}
+
+/// [`CachedRowReader`] 的可存放形式: 段由 `Arc` 持有, 可以放进迭代器里逐行往下走
+/// （`MoteDB::scan_table_rows_streaming` 按段读多段的表）。读法相同。
+pub(crate) struct OwnedRowReader {
+    seg: Arc<Segment>,
+    col_types: Vec<crate::types::ColumnType>,
+    cols: Vec<Option<CachedCol>>,
+}
+
+impl OwnedRowReader {
+    pub(crate) fn new(seg: Arc<Segment>, col_types: Vec<crate::types::ColumnType>) -> Self {
+        let cols = cached_cols(&seg, &col_types);
+        Self {
+            seg,
+            col_types,
+            cols,
         }
-        row
+    }
+
+    pub(crate) fn row(&self, idx: usize) -> Vec<crate::types::Value> {
+        decode_row_cached(&self.seg, &self.cols, &self.col_types, idx)
     }
 }

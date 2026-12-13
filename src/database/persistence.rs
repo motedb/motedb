@@ -586,7 +586,12 @@ impl MoteDB {
         //    🆕 S9: skip ColSegmentStore tables (data is already in segment files,
         //    not the LSM — compact_to_columnar would be a no-op wasting time).
         for table_name in self.table_registry.list_tables()? {
-            if self.col_segment_stores.contains_key(&table_name) {
+            if let Some(store) = self.col_segment_stores.get(&table_name) {
+                // 🔴 VACUUM 是显式的回收点: 整张表并成一段, 清掉墓碑和旧版本。
+                // sync_col_segment_to_sstables 自 0.18.7 起不再替调用方合并（查询
+                // 路径上重写整张表）, 所以合并在这里明做。
+                let _ = store.force_compact_all();
+                drop(store);
                 self.sync_col_segment_to_sstables(&table_name);
                 // VACUUM is an explicit reclamation point: fsync the manifest
                 // and physically delete retired segment files (deferred since
@@ -842,7 +847,8 @@ impl MoteDB {
             .map(|e| (e.key().clone(), Arc::clone(e.value())))
             .collect();
         for (table_name, store) in stores {
-            if let Err(e) = store.force_compact_all() {
+            // 🔴 小尾巴只合并尾巴, 不为它重写整张表（见 `compact_for_checkpoint`）
+            if let Err(e) = store.compact_for_checkpoint() {
                 debug_log!(
                     "[Flush] ColSegmentStore compaction failed for {}: {:?}",
                     table_name,

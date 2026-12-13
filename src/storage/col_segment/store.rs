@@ -2482,62 +2482,73 @@ impl ColSegmentStore {
         if limit == 0 || segs.is_empty() {
             return;
         }
-        // row_map.key() needs the segment's key array (cached per segment).
-        for seg in segs {
-            let _ = seg.sst.load_full_keys();
-        }
-        // 🚀 Key ranges disjoint and rising: concatenating the segments
-        // oldest→newest IS key order.
-        let disjoint = segs.windows(2).all(|w| {
-            let (a, b) = (&w[0].sst, &w[1].sst);
-            a.num_rows == 0 || b.num_rows == 0 || a.row_map.key(a.num_rows - 1) < b.row_map.key(0)
-        });
+        let mut cursor = KeyOrderCursor::new(segs);
         let mut accepted = 0usize;
-        if disjoint {
-            for s in 0..segs.len() {
-                for i in 0..segs[s].sst.num_rows {
-                    if !segs[s].sst.row_map.is_deleted(i) && visit(s, i) {
-                        accepted += 1;
-                        if accepted >= limit {
-                            return;
-                        }
-                    }
-                }
-            }
-            return;
-        }
-        // 🚀 k-way merge. Heap entries order by (key asc, segment NEWEST
-        // first, row DESC): the first entry popped for a key is its live
-        // version; every later one is a superseded older version.
-        use std::cmp::Reverse;
-        let newest_first = |s: usize, i: usize| (u32::MAX - s as u32, u32::MAX - i as u32);
-        let mut heap: std::collections::BinaryHeap<Reverse<(u64, u32, u32)>> =
-            std::collections::BinaryHeap::with_capacity(segs.len());
-        for (s, seg) in segs.iter().enumerate() {
-            if seg.sst.num_rows > 0 {
-                let (ns, nr) = newest_first(s, 0);
-                heap.push(Reverse((seg.sst.row_map.key(0), ns, nr)));
-            }
-        }
-        let mut current_key: Option<u64> = None;
-        while let Some(Reverse((key, ns, nr))) = heap.pop() {
-            let s = (u32::MAX - ns) as usize;
-            let i = (u32::MAX - nr) as usize;
-            let n = segs[s].sst.num_rows;
-            if i + 1 < n {
-                let (_, nr_next) = newest_first(s, i + 1);
-                heap.push(Reverse((segs[s].sst.row_map.key(i + 1), ns, nr_next)));
-            }
-            if current_key == Some(key) {
-                continue; // superseded older version of the key just handled
-            }
-            current_key = Some(key);
-            if !segs[s].sst.row_map.is_deleted(i) && visit(s, i) {
+        while let Some((s, i)) = cursor.next_position(segs) {
+            if visit(s, i) {
                 accepted += 1;
                 if accepted >= limit {
                     return;
                 }
             }
+        }
+    }
+
+    /// 🔴 表里每个活行的第 `col_idx` 列, 每行只给一次。
+    ///
+    /// * 最新版本在写缓冲里的活行: 以 (key, 值) 交给 `visit_buffered`;
+    /// * 其余的活行: 段里的最新版本（key 升序、每个 key 只取最新版本、墓碑跳过, 见
+    ///   [`KeyOrderCursor`]）, 以 (段序号, 段内行号) 交给 `visit_segment` —— 调用方自己解码
+    ///   那一列, 一段解一次;
+    /// * 写缓冲里有新版本、或者有墓碑的 key, 段里的旧版本不再出现。
+    ///
+    /// 调用方先拿着 [`Self::flush_lock`], 再取 `segs` 快照, 再调这里 —— 期间 flush 和合并
+    /// 都进不来。缓冲先读: 之后才追加进缓冲的行这一轮看不到, 它在段里的旧版本照常算数,
+    /// 相当于读取开始那一刻的表 —— 同一行不会新旧两个版本都出现。`visit_buffered` 是在
+    /// 拿着写缓冲锁的时候调的, 它里面不能再碰这个 store。
+    ///
+    /// 逐段扫"每个版本"是不对的: checkpoint 只合并尾巴之后, 表里长期是"底 + 尾巴", 改过的
+    /// 行在底里留着旧版本、删掉的行在底里留着旧行（此前查询和 checkpoint 都会把表并成
+    /// 一段, 这个差别只在两次合并之间看得见）。
+    pub(crate) fn for_each_live_row_of_column(
+        &self,
+        segs: &[Arc<Segment>],
+        col_idx: usize,
+        visit_segment: &mut dyn FnMut(usize, usize),
+        visit_buffered: &mut dyn FnMut(u64, &Value),
+    ) {
+        let Some(ct) = self.col_types.load().get(col_idx).cloned() else {
+            return;
+        };
+        let in_buffer: std::collections::HashSet<u64>;
+        {
+            let buf = self.write_buf.lock();
+            let n = buf.num_rows;
+            // 每个 key 的最新一条（与 `get` / `buffered_column_values` 同一条规则）
+            let mut latest: HashMap<u64, Option<usize>> = HashMap::with_capacity(n);
+            for i in (0..n).rev() {
+                let key = buf.keys.get(i).copied().unwrap_or(0);
+                if let std::collections::hash_map::Entry::Vacant(e) = latest.entry(key) {
+                    let deleted = buf.deleted.get(i).copied().unwrap_or(false);
+                    e.insert(if deleted { None } else { Some(i) });
+                }
+            }
+            in_buffer = latest.keys().copied().collect();
+            let mut live: Vec<(u64, usize)> = latest
+                .into_iter()
+                .filter_map(|(key, i)| i.map(|i| (key, i)))
+                .collect();
+            live.sort_unstable();
+            for (key, i) in live {
+                visit_buffered(key, &decode_buffered_value(&buf, col_idx, i, &ct));
+            }
+        }
+        let mut cursor = KeyOrderCursor::new(segs);
+        while let Some((s, i)) = cursor.next_position(segs) {
+            if !in_buffer.is_empty() && in_buffer.contains(&segs[s].sst.row_map.key(i)) {
+                continue;
+            }
+            visit_segment(s, i);
         }
     }
 
@@ -5276,6 +5287,35 @@ impl ColSegmentStore {
         self.write_buf.lock().num_rows
     }
 
+    /// 🔴 向量索引新鲜度护栏用的两个数（`col_pos` 是 Vector 列）。
+    ///
+    /// - 第一个: 各段里"值不是 NULL、没被删除"的条目数之和（每段只读开头的 NULL 位图,
+    ///   见 [`ColumnarSSTable::count_non_null_live`]）, 加上写缓冲里带向量的活行数。这是
+    ///   表里带向量的活行数的**上界** —— 多算了被新版本盖住的旧条目。
+    /// - 第二个: 可能盖住旧条目的条目数（第 2 段起的全部条目 + 写缓冲里的全部条目）。
+    ///   每个新条目最多盖住一个旧条目, 所以上界减去它是活行数的**下界**。
+    ///
+    /// 向量列被压缩过（读不了位图）时返回 `None`。
+    pub(crate) fn vector_live_bounds(&self, col_pos: usize) -> Option<(usize, usize)> {
+        let segs = self.segs();
+        let mut upper = 0usize;
+        let mut newer = 0usize;
+        for (i, seg) in segs.iter().enumerate() {
+            upper += seg.sst.count_non_null_live(col_pos)?;
+            if i > 0 {
+                newer += seg.sst.num_rows;
+            }
+        }
+        let buf = self.write_buf.lock();
+        upper += buf
+            .vector_column_snapshot(col_pos)
+            .iter()
+            .filter(|(_, v)| v.is_some())
+            .count();
+        newer += buf.num_rows;
+        Some((upper, newer))
+    }
+
     /// 🔒 B3（0.18）: 写缓冲中 **Vector 列**的全部未删值（composite_key,
     /// ArcVec）——向量索引的新鲜度合并层用（图冻结于构建时刻，缓冲里的
     /// 新行对索引路径不可见 → 新锚点查询漏候选）。
@@ -5741,8 +5781,11 @@ impl ColSegmentStore {
     }
 
     /// Force-merge ALL segments into one, ignoring the count threshold.
-    /// Used by sync_col_segment_to_sstables so legacy aggregate paths see
-    /// the complete dataset in a single SSTable. No-op if < 2 segments.
+    /// Used by the explicit reclamation points (VACUUM, `prepare_for_query`
+    /// once the tail has grown to half the base). No-op if < 2 segments.
+    /// 🔴 Not for read paths: until 0.18.6 `sync_col_segment_to_sstables`
+    /// ran it on any multi-segment table, so one legacy-shaped query rewrote
+    /// the whole table.
     pub fn force_compact_all(&self) -> Result<()> {
         // 🔒 Round-9: same lock-first snapshot protocol as compact_once.
         let _guard = self.flush_merge_lock.lock();
@@ -5754,6 +5797,40 @@ impl ColSegmentStore {
             segs.iter().cloned().collect()
         };
         self.merge_segments_locked(old_segs)
+    }
+
+    /// 🔴 checkpoint 用的合并: 不为一个小尾巴重写整张表。
+    ///
+    /// 最老的一段当"底", 其余是"尾巴"。尾巴比底小得多（不到底的一半）时只合并尾巴自己
+    /// —— 写了多少就合并多少; 墓碑留着（它们还得遮住底里的旧版本）。尾巴只有一段就
+    /// 什么都不做: 两三段对读路径不算事, 底里的旧行、旧版本留到下一次整体合并再清。
+    /// 尾巴不比底小、或者各段差不多大（批量导入那种, 没有可以留守的底）时全部合并
+    /// 成一段、清掉墓碑 —— 与 `force_compact_all` 相同。
+    ///
+    /// 此前 checkpoint 一律 `force_compact_all`: 表里一有两个段就全量重写 —— 10 万行的
+    /// 表上插入 2 行再 checkpoint 要 52 ms（全在合并上）, 100 万行约 3.4 s; 自动
+    /// checkpoint 和 `close()` 走的也是这一条。之后每写一点、每次 checkpoint 都重来。
+    /// 现在 16–20 ms / 15–22 ms, 与表的大小无关（release 实测, 两种代码背靠背）。
+    pub fn compact_for_checkpoint(&self) -> Result<()> {
+        // 🔒 与其它合并一样先拿锁再取快照（见 compact_once）
+        let _guard = self.flush_merge_lock.lock();
+        let segs = self.segs();
+        if segs.len() < 2 {
+            return Ok(());
+        }
+        let base_rows = segs[0].row_count as u64;
+        let tail_rows: u64 = segs[1..].iter().map(|s| s.row_count as u64).sum();
+        if tail_rows * 2 < base_rows {
+            if segs.len() > 2 {
+                let tail: Vec<Arc<Segment>> = segs[1..].to_vec();
+                drop(segs);
+                self.merge_segments_locked_with_default(tail, None, true)?;
+            }
+            return Ok(());
+        }
+        let all: Vec<Arc<Segment>> = segs.iter().cloned().collect();
+        drop(segs);
+        self.merge_segments_locked(all)
     }
 
     /// Return the maximum row_id (key & 0xFFFFFFFF) across all segments + buffer.
@@ -6823,5 +6900,358 @@ mod buffer_filter_tests {
             &B::Ne,
             &Value::Integer(1)
         ));
+    }
+}
+
+/// 按 key 升序走过一份段快照里的活行 —— 每个 key 只取最新版本, 跳过墓碑。
+/// [`ColSegmentStore::for_each_key_order_row`] 就是在它上面走的; 需要一行一行往下走、
+/// 中途可能停下的调用方（`MoteDB::scan_table_rows_streaming`）直接用它。
+///
+/// 只记位置, 不持有段: 每一步都把建立时的那份快照传回来（`next_position(&segs)`）。
+pub(crate) struct KeyOrderCursor {
+    state: KeyOrderState,
+}
+
+enum KeyOrderState {
+    /// 各段 key 区间不重叠且逐段升高（只追加的表的常态）: 从老到新顺序走就是 key 序。
+    Sequential { s: usize, i: usize },
+    /// 段之间 key 有重叠: k 路归并。
+    Merge {
+        heap: std::collections::BinaryHeap<std::cmp::Reverse<(u64, u32, u32)>>,
+        current_key: Option<u64>,
+    },
+}
+
+impl KeyOrderCursor {
+    /// 堆项编码: 段序号、行号都是越大越新, 取反后 `Reverse` 堆里新版本排在前面。
+    #[inline]
+    fn newest_first(seg_idx: usize, row_idx: usize) -> (u32, u32) {
+        (u32::MAX - seg_idx as u32, u32::MAX - row_idx as u32)
+    }
+
+    pub(crate) fn new(segs: &[Arc<Segment>]) -> Self {
+        // row_map.key() needs the segment's key array (cached per segment).
+        for seg in segs {
+            let _ = seg.sst.load_full_keys();
+        }
+        // 🚀 Key ranges disjoint and rising: concatenating the segments
+        // oldest→newest IS key order.
+        let disjoint = segs.windows(2).all(|w| {
+            let (a, b) = (&w[0].sst, &w[1].sst);
+            a.num_rows == 0 || b.num_rows == 0 || a.row_map.key(a.num_rows - 1) < b.row_map.key(0)
+        });
+        if disjoint {
+            return Self {
+                state: KeyOrderState::Sequential { s: 0, i: 0 },
+            };
+        }
+        // 🚀 k-way merge. Heap entries order by (key asc, segment NEWEST
+        // first, row DESC): the first entry popped for a key is its live
+        // version; every later one is a superseded older version.
+        let mut heap = std::collections::BinaryHeap::with_capacity(segs.len());
+        for (s, seg) in segs.iter().enumerate() {
+            if seg.sst.num_rows > 0 {
+                let (ns, nr) = Self::newest_first(s, 0);
+                heap.push(std::cmp::Reverse((seg.sst.row_map.key(0), ns, nr)));
+            }
+        }
+        Self {
+            state: KeyOrderState::Merge {
+                heap,
+                current_key: None,
+            },
+        }
+    }
+
+    /// 下一个活行的 (段序号, 段内行号); 走完返回 None。`segs` 必须是建立游标时的那份快照。
+    pub(crate) fn next_position(&mut self, segs: &[Arc<Segment>]) -> Option<(usize, usize)> {
+        loop {
+            match &mut self.state {
+                KeyOrderState::Sequential { s, i } => {
+                    if *s >= segs.len() {
+                        return None;
+                    }
+                    if *i >= segs[*s].sst.num_rows {
+                        *s += 1;
+                        *i = 0;
+                        continue;
+                    }
+                    let (s0, i0) = (*s, *i);
+                    *i += 1;
+                    if !segs[s0].sst.row_map.is_deleted(i0) {
+                        return Some((s0, i0));
+                    }
+                }
+                KeyOrderState::Merge { heap, current_key } => {
+                    let std::cmp::Reverse((key, ns, nr)) = heap.pop()?;
+                    let s = (u32::MAX - ns) as usize;
+                    let i = (u32::MAX - nr) as usize;
+                    if i + 1 < segs[s].sst.num_rows {
+                        let (_, nr_next) = Self::newest_first(s, i + 1);
+                        heap.push(std::cmp::Reverse((
+                            segs[s].sst.row_map.key(i + 1),
+                            ns,
+                            nr_next,
+                        )));
+                    }
+                    if *current_key == Some(key) {
+                        continue; // superseded older version of the key just handled
+                    }
+                    *current_key = Some(key);
+                    if !segs[s].sst.row_map.is_deleted(i) {
+                        return Some((s, i));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod key_order_cursor_tests {
+    use super::*;
+
+    /// `tag` 写在第一列里: 同一个 key 在不同段里的版本靠它区分
+    fn rows_in(
+        start: u64,
+        end: u64,
+        ts: u64,
+        tag: i64,
+    ) -> Vec<(u64, u64, Vec<crate::types::Value>)> {
+        (start..=end)
+            .map(|k| {
+                (
+                    k,
+                    ts,
+                    vec![
+                        crate::types::Value::Integer(tag),
+                        crate::types::Value::Text(format!("v{k}").into()),
+                    ],
+                )
+            })
+            .collect()
+    }
+
+    /// `KeyOrderCursor` 走出来的活行 = `MergeCursor`（合并 / 压缩用的那个）= 整表合并
+    /// 之后再扫: key 升序、每个 key 只取最新版本、跳过墓碑。
+    #[test]
+    fn the_cursor_agrees_with_the_merge_cursor_and_with_a_merged_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = ColSegmentStore::create(
+            dir.path(),
+            "t",
+            vec![
+                crate::types::ColumnType::Integer,
+                crate::types::ColumnType::Text,
+            ],
+            None,
+        )
+        .unwrap();
+        // 四段, key 区间互相重叠; 最后一段是墓碑
+        for (start, end, ts, tag) in [(1, 200, 1, 1), (101, 300, 2, 2), (41, 140, 3, 3)] {
+            st.append_rows(&rows_in(start, end, ts, tag)).unwrap();
+            st.flush_buffer().unwrap();
+        }
+        for k in (7..=350).step_by(11) {
+            st.append_tombstone(k, 9).unwrap();
+        }
+        st.flush_buffer().unwrap();
+        assert_eq!(st.segment_count(), 4);
+
+        let walk = |st: &ColSegmentStore| -> Vec<(u64, Vec<crate::types::Value>)> {
+            let segs = st.segments_snapshot();
+            let types = st.col_types();
+            let mut cursor = KeyOrderCursor::new(&segs);
+            let mut out = Vec::new();
+            while let Some((s, i)) = cursor.next_position(&segs) {
+                out.push((
+                    segs[s].sst.row_map.key(i),
+                    segs[s].get_row_at_idx(i, &types),
+                ));
+            }
+            out
+        };
+        let via_cursor = walk(&st);
+        let via_merge: Vec<(u64, Vec<crate::types::Value>)> =
+            st.scan().map(|(k, _, row)| (k, row)).collect();
+        assert_eq!(via_cursor, via_merge);
+
+        st.force_compact_all().unwrap();
+        assert_eq!(st.segment_count(), 1);
+        assert_eq!(via_cursor, walk(&st));
+        let merged: Vec<(u64, Vec<crate::types::Value>)> =
+            st.scan().map(|(k, _, row)| (k, row)).collect();
+        assert_eq!(via_cursor, merged);
+
+        // 300 个 key, 27 个删掉了; key 升序
+        assert_eq!(via_cursor.len(), 273);
+        assert!(via_cursor.windows(2).all(|w| w[0].0 < w[1].0));
+        let tag_of = |k: u64| {
+            via_cursor
+                .iter()
+                .find(|(key, _)| *key == k)
+                .map(|(_, row)| row[0].clone())
+        };
+        // 重叠区间里的行是最新版本的值
+        assert_eq!(tag_of(50), Some(crate::types::Value::Integer(3)));
+        assert_eq!(tag_of(120), Some(crate::types::Value::Integer(3)));
+        assert_eq!(tag_of(155), Some(crate::types::Value::Integer(2)));
+        assert_eq!(tag_of(250), Some(crate::types::Value::Integer(2)));
+        assert_eq!(tag_of(300), Some(crate::types::Value::Integer(2)));
+        assert_eq!(tag_of(1), Some(crate::types::Value::Integer(1)));
+        // 墓碑遮住的行不出现 —— 哪怕它在更新的段里还有版本（117 在第三段里, 238 在第二段里）
+        assert_eq!(tag_of(7), None);
+        assert_eq!(tag_of(117), None);
+        assert_eq!(tag_of(238), None);
+    }
+
+    /// `for_each_live_row_of_column`: 每个活行的这一列只给一次、是最新的值 —— 写缓冲里的新
+    /// 版本盖住段里的旧版本, 缓冲里的墓碑遮住段里的活行。结果 = 整表合并（连写缓冲一起）
+    /// 之后再扫一遍。
+    #[test]
+    fn a_live_row_is_visited_once_with_its_newest_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = ColSegmentStore::create(
+            dir.path(),
+            "t",
+            vec![
+                crate::types::ColumnType::Integer,
+                crate::types::ColumnType::Text,
+            ],
+            None,
+        )
+        .unwrap();
+        // 两段, key 区间重叠（101..=200 的行各有一个旧版本在底里）; 第三段是墓碑
+        for (start, end, ts, tag) in [(1, 200, 1, 1), (101, 300, 2, 2)] {
+            st.append_rows(&rows_in(start, end, ts, tag)).unwrap();
+            st.flush_buffer().unwrap();
+        }
+        for k in (7..=350).step_by(11) {
+            st.append_tombstone(k, 9).unwrap();
+        }
+        st.flush_buffer().unwrap();
+        // 写缓冲（不 flush）: 底里的 key 3 换了值、新插入的 400、遮住第二段里一行的墓碑
+        st.append_rows(&rows_in(3, 3, 10, 4)).unwrap();
+        st.append_rows(&rows_in(400, 400, 10, 4)).unwrap();
+        st.append_tombstone(151, 11).unwrap();
+
+        let visit = |st: &ColSegmentStore| -> (Vec<(u64, i64)>, Vec<(u64, i64)>) {
+            let mut from_segments = Vec::new();
+            let mut from_buffer = Vec::new();
+            {
+                let _flush = st.flush_lock();
+                let segs = st.segments_snapshot();
+                st.for_each_live_row_of_column(
+                    &segs,
+                    0,
+                    &mut |s, i| {
+                        let col = segs[s].sst.read_fixed_i64(0).unwrap();
+                        from_segments.push((segs[s].sst.row_map.key(i), col.get_i64(i).unwrap()));
+                    },
+                    &mut |key, v| match v {
+                        crate::types::Value::Integer(tag) => from_buffer.push((key, *tag)),
+                        other => panic!("column 0 of key {key}: {other:?}"),
+                    },
+                );
+            }
+            from_segments.sort_unstable();
+            from_buffer.sort_unstable();
+            (from_segments, from_buffer)
+        };
+        let (from_segments, from_buffer) = visit(&st);
+        let mut got = from_segments.clone();
+        got.extend(from_buffer.iter().copied());
+        got.sort_unstable();
+        // 每行一次
+        let mut distinct = got.clone();
+        distinct.dedup_by(|a, b| a.0 == b.0);
+        assert_eq!(distinct.len(), got.len());
+        // 模型: 1..=300 与 400, 去掉墓碑（7..=350 每 11 个, 另加 151）; 值 —— 缓冲里的两行是 4,
+        // 其余 101 起是 2、100 及以下是 1
+        let want: Vec<(u64, i64)> = (1..=300)
+            .chain(400..=400)
+            .filter(|k| k % 11 != 7 || *k > 350)
+            .filter(|k| *k != 151)
+            .map(|k| {
+                (
+                    k,
+                    if k == 3 || k == 400 {
+                        4
+                    } else if k >= 101 {
+                        2
+                    } else {
+                        1
+                    },
+                )
+            })
+            .collect();
+        assert_eq!(got, want);
+        // 缓冲盖住、遮住的 key 不从段里出来; 缓冲里的两行从缓冲里出来
+        assert!(!from_segments.iter().any(|(k, _)| *k == 3 || *k == 400));
+        assert_eq!(from_buffer, vec![(3, 4), (400, 4)]);
+
+        // 与整表合并之后的扫描一致
+        st.force_compact_all().unwrap();
+        st.flush_buffer().unwrap();
+        let mut merged: Vec<(u64, i64)> = Vec::new();
+        for (k, _, row) in st.scan() {
+            merged.push((
+                k,
+                match &row[0] {
+                    crate::types::Value::Integer(t) => *t,
+                    other => panic!("{other:?}"),
+                },
+            ));
+        }
+        merged.sort_unstable();
+        assert_eq!(merged, want);
+    }
+
+    /// 一个段都没访问满 `POINT_READ_BUDGET` 行就停下的调用方不触发整列解码; 这里只看
+    /// 游标可以随时停、再从停下的地方接着走（位置只记在游标里）。
+    #[test]
+    fn the_cursor_can_stop_and_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = ColSegmentStore::create(
+            dir.path(),
+            "t",
+            vec![crate::types::ColumnType::Integer],
+            None,
+        )
+        .unwrap();
+        st.append_rows(&rows_in(1, 500, 1, 1)).unwrap();
+        st.flush_buffer().unwrap();
+        st.append_rows(&rows_in(250, 750, 2, 2)).unwrap();
+        st.flush_buffer().unwrap();
+        let segs = st.segments_snapshot();
+        let cursor = KeyOrderCursor::new(&segs);
+        let mut all = Vec::new();
+        // 每走 7 步把游标"放下再拿起来"（游标只记位置, 段快照由调用方持有）
+        let mut cursor = Some(cursor);
+        loop {
+            let mut steps = 0;
+            let c = cursor.as_mut().unwrap();
+            let next = loop {
+                match c.next_position(&segs) {
+                    Some(p) => {
+                        all.push(p);
+                        steps += 1;
+                        if steps == 7 {
+                            break true;
+                        }
+                    }
+                    None => break false,
+                }
+            };
+            if !next {
+                break;
+            }
+        }
+        let keys: Vec<u64> = all
+            .iter()
+            .map(|&(s, i)| segs[s].sst.row_map.key(i))
+            .collect();
+        let want: Vec<u64> = (1..=750).collect();
+        assert_eq!(keys, want);
     }
 }

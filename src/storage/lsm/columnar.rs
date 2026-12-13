@@ -336,12 +336,18 @@ pub struct RowMap {
     /// File offset where the full keys array starts (for on-demand block reads).
     keys_file_offset: u64,
     /// Full keys data — only populated lazily for scan paths (index build, merge).
-    /// None for the common case (point queries use fence_keys + block read).
-    keys_data: Option<SegData>,
+    /// Unset for the common case (point queries use fence_keys + block read).
+    ///
+    /// 🔴 0.18.7: `OnceLock`, 发布与读取都是原子的。此前是 `Option`, 由
+    /// [`ColumnarSSTable::load_full_keys`] 经 `unsafe` 指针做"检查后写入": 几个线程
+    /// 同时做一张表的第一批扫描时（各自都还没加载过）, 一个线程的写入与另一个
+    /// 线程的检查之间没有任何同步 —— ThreadSanitizer 报 data race, 两个都看到空的
+    /// 线程会各写一次, 后写的那个把先写的缓冲释放掉。
+    keys_data: std::sync::OnceLock<SegData>,
     /// File offset where timestamps start (for lazy-load via ColumnarSSTable).
     timestamps_file_offset: u64,
-    /// Lazy-loaded timestamps. None until first `timestamp()` call.
-    timestamps_data: Option<Box<[u8]>>,
+    /// Lazy-loaded timestamps. Unset until `load_all_timestamps()` (同 `keys_data`).
+    timestamps_data: std::sync::OnceLock<Box<[u8]>>,
     #[allow(dead_code)]
     deleted_offset: usize,
     #[allow(dead_code)]
@@ -407,9 +413,9 @@ impl RowMap {
             fence_keys,
             fence_interval: interval,
             keys_file_offset: 0,
-            keys_data: Some(SegData::Owned(data)),
+            keys_data: std::sync::OnceLock::from(SegData::Owned(data)),
             timestamps_file_offset: keys_size as u64,
-            timestamps_data: None,
+            timestamps_data: std::sync::OnceLock::new(),
             deleted_offset,
             deleted_len,
             deleted_bitmap,
@@ -436,7 +442,7 @@ impl RowMap {
     /// which uses the sparse fence index instead.
     #[inline]
     pub fn key(&self, row_idx: usize) -> u64 {
-        if let Some(ref data) = self.keys_data {
+        if let Some(data) = self.keys_data.get() {
             let s = data.slice(row_idx * 8, 8);
             u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]])
         } else {
@@ -450,13 +456,13 @@ impl RowMap {
 
     /// Check if full keys data has been loaded (for scan paths).
     pub fn has_full_keys_loaded(&self) -> bool {
-        self.keys_data.is_some()
+        self.keys_data.get().is_some()
     }
 
     /// Key by index when the full keys array is resident (None otherwise —
     /// unlike `key()`, never falls back to the inaccurate fence estimate).
     pub fn key_opt(&self, row_idx: usize) -> Option<u64> {
-        let data = self.keys_data.as_ref()?;
+        let data = self.keys_data.get()?;
         let s = data.slice(row_idx * 8, 8);
         Some(u64::from_le_bytes([
             s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
@@ -487,16 +493,13 @@ impl RowMap {
 
     /// Check if timestamps have been lazy-loaded.
     pub fn has_timestamps_loaded(&self) -> bool {
-        self.timestamps_data.is_some()
+        self.timestamps_data.get().is_some()
     }
 
     /// Get a timestamp from the lazy-loaded buffer.
     #[inline]
     pub fn timestamp_loaded(&self, row_idx: usize) -> u64 {
-        let ts = self
-            .timestamps_data
-            .as_ref()
-            .expect("timestamps not loaded");
+        let ts = self.timestamps_data.get().expect("timestamps not loaded");
         let off = row_idx * 8;
         u64::from_le_bytes([
             ts[off],
@@ -551,7 +554,7 @@ impl RowMap {
     /// Binary search for a key. Requires full keys to be loaded (scan path).
     /// For point queries, use ColumnarSSTable::find_row_by_key instead.
     pub fn find_key(&self, target: u64) -> Option<usize> {
-        if let Some(ref data) = self.keys_data {
+        if let Some(data) = self.keys_data.get() {
             let mut lo = 0usize;
             let mut hi = self.num_rows;
             while lo < hi {
@@ -1830,9 +1833,9 @@ impl ColumnarSSTable {
             fence_keys,
             fence_interval: interval,
             keys_file_offset: row_map_offset,
-            keys_data: None,
+            keys_data: std::sync::OnceLock::new(),
             timestamps_file_offset: row_map_offset + keys_size as u64,
-            timestamps_data: None,
+            timestamps_data: std::sync::OnceLock::new(),
             deleted_offset: keys_size + timestamps_size,
             deleted_len,
             deleted_bitmap: del_bmp,
@@ -1869,24 +1872,15 @@ impl ColumnarSSTable {
     /// only time timestamps are read from disk — normal query paths never
     /// touch them, saving 16MB/2M rows of heap.
     pub fn load_all_timestamps(&self) -> Result<()> {
-        if self.row_map.timestamps_data.is_some() {
+        if self.row_map.timestamps_data.get().is_some() {
             return Ok(()); // already loaded
         }
         let ts_size = self.num_rows * 8;
         let mut buf = vec![0u8; ts_size];
         self.read_raw(self.row_map.timestamps_file_offset as usize, &mut buf)?;
-        // Store via unsafe ptr write. The merge cursor is the documented
-        // single-threaded caller, but apply the same publish-once guard as
-        // load_full_keys: overwriting could drop a buffer a concurrent reader
-        // already holds. The loser drops its unpublished buffer (safe).
-        unsafe {
-            let rm: *const RowMap = &self.row_map;
-            let rm_mut: *mut RowMap = rm as *mut RowMap;
-            if (*rm_mut).timestamps_data.is_some() {
-                return Ok(());
-            }
-            (*rm_mut).timestamps_data = Some(buf.into_boxed_slice());
-        }
+        // `OnceLock::set` 是原子的: 同时走到这里的几个线程只有一份被发布, 其余的
+        // `set` 返回 Err, 自己那份随返回值丢掉 —— 没有读者见过它。
+        let _ = self.row_map.timestamps_data.set(buf.into_boxed_slice());
         Ok(())
     }
 
@@ -1896,17 +1890,13 @@ impl ColumnarSSTable {
     /// 🚀 Eagerly load file_data for lazy-load segments (file > threshold).
     /// Called when a segment is the only one (post-compaction) so that point
     /// queries and indexed lookups get pure pointer reads instead of seek+read.
-    /// Uses unsafe interior mutability (same pattern as load_full_keys).
+    /// Uses unsafe interior mutability — the only site left; `load_full_keys` /
+    /// `load_all_timestamps` publish through `OnceLock`.
     /// Diagnostic: heap bytes resident in this SSTable's caches.
     /// Returns (file_data, keys_data, fence_keys). #[doc(hidden)]-level helper
     /// for memory-budget benchmarks; not part of the stable API.
     pub fn debug_resident_bytes(&self) -> (usize, usize, usize) {
-        let keys = self
-            .row_map
-            .keys_data
-            .as_ref()
-            .map(|d| d.len())
-            .unwrap_or(0);
+        let keys = self.row_map.keys_data.get().map(|d| d.len()).unwrap_or(0);
         let fence = self.row_map.fence_keys.len() * 8;
         (self.file_data.len(), keys, fence)
     }
@@ -1974,20 +1964,15 @@ impl ColumnarSSTable {
     }
 
     pub fn load_full_keys(&self) -> Result<()> {
-        if self.row_map.keys_data.is_some() {
+        if self.row_map.keys_data.get().is_some() {
             return Ok(());
         }
         let keys_size = self.num_rows * 8;
         let mut buf = vec![0u8; keys_size];
         self.read_raw(self.row_map.keys_file_offset as usize, &mut buf)?;
-        unsafe {
-            let rm: *const RowMap = &self.row_map;
-            let rm_mut: *mut RowMap = rm as *mut RowMap;
-            if (*rm_mut).keys_data.is_some() {
-                return Ok(()); // lost the race — drop our unpublished buf
-            }
-            (*rm_mut).keys_data = Some(SegData::Owned(buf));
-        }
+        // 同 `load_all_timestamps`: 原子发布, 输的一方丢掉自己那份。此前这里是
+        // `unsafe` 指针写的"再查一次、然后写" —— 两次之间没有原子性。
+        let _ = self.row_map.keys_data.set(SegData::Owned(buf));
         Ok(())
     }
 
@@ -2366,6 +2351,42 @@ impl ColumnarSSTable {
                 .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                 .collect(),
         ))
+    }
+
+    /// 这一列上"值不是 NULL、而且没被删除"的条目数 —— 只读列开头的 NULL 位图（每行
+    /// 1 位），不读数据。向量索引的新鲜度护栏每次查询都要知道表里有多少行带向量，
+    /// 不能为此把整列解码出来。压缩的列（flag ≠ 0）读不了位图，返回 `None`。
+    ///
+    /// 被 UPDATE / DELETE 盖住的旧版本在段里仍然是一个没标删除的条目, 这里照算; 调用方
+    /// （[`crate::storage::col_segment::ColSegmentStore::vector_live_bounds`]）按"新写入
+    /// 的条目最多遮蔽同样多的旧条目"去扣。
+    pub fn count_non_null_live(&self, col_idx: usize) -> Option<usize> {
+        let entry = self.column_index.get(col_idx)?;
+        if self.num_rows == 0 {
+            return Some(0);
+        }
+        let null_bytes = self.num_rows.div_ceil(8);
+        let head = self
+            .read_bytes_at(entry.offset as usize, 1 + null_bytes)
+            .ok()?;
+        if head[0] != 0 {
+            return None;
+        }
+        let nulls = &head[1..];
+        let deleted = self.row_map.deleted_bitmap.as_deref();
+        let full_bytes = self.num_rows / 8;
+        let mut count = 0usize;
+        for (i, &null_byte) in nulls.iter().take(full_bytes).enumerate() {
+            let dead = deleted.map_or(0, |d| d[i]) | null_byte;
+            count += (!dead).count_ones() as usize;
+        }
+        if !self.num_rows.is_multiple_of(8) {
+            let i = full_bytes;
+            let valid = (1u16 << (self.num_rows % 8)) as u8 - 1;
+            let dead = deleted.map_or(0, |d| d[i]) | nulls[i];
+            count += (!dead & valid).count_ones() as usize;
+        }
+        Some(count)
     }
 
     /// Hint the OS to drop cached pages for this file (Linux: posix_fadvise
@@ -4539,5 +4560,60 @@ mod tests {
         let v = &b.column_buffers[2];
         assert_eq!(v.len(), 2 + 2 * 4);
         assert_eq!(u16::from_le_bytes(v[0..2].try_into().unwrap()), 2);
+    }
+
+    /// 刚从盘上打开的段, key 数组与时间戳数组都是惰性加载的。8 个线程同时做这个段
+    /// 的第一次加载（`KeyOrderCursor::new` 与合并游标 `MergeCursor` 都走这两个加载
+    /// 函数）, 每个线程读到的 key 与时间戳都必须是文件里的那一份。
+    ///
+    /// 竞争本身要 ThreadSanitizer 才看得见（修复前这条测试在普通构建下也通过）:
+    /// `RUSTFLAGS="-Zsanitizer=thread" cargo +nightly test --target <主机三元组> --lib
+    /// concurrent_first_scans_publish_lazy_arrays_once`
+    #[test]
+    fn concurrent_first_scans_publish_lazy_arrays_once() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("lazy.col.sst");
+        let col_types = vec![ColumnType::Integer, ColumnType::Integer];
+        let n = 2_000u64;
+        let mut builder = ColumnarSSTableBuilder::new(&path, col_types.clone());
+        for i in 0..n {
+            let row = vec![Value::Integer(i as i64), Value::Integer((i % 13) as i64)];
+            let encoded = crate::storage::row_format::encode(&row, &col_types).unwrap();
+            builder
+                .add_row(i * 7 + 1, 1_000 + i, false, &encoded)
+                .unwrap();
+        }
+        builder.finish().unwrap();
+
+        let sst = Arc::new(ColumnarSSTable::open(&path).unwrap());
+        assert!(
+            !sst.row_map.has_full_keys_loaded(),
+            "keys load lazily on open"
+        );
+        assert!(
+            !sst.row_map.has_timestamps_loaded(),
+            "timestamps load lazily on open"
+        );
+
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let sst = Arc::clone(&sst);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    sst.load_full_keys().unwrap();
+                    sst.load_all_timestamps().unwrap();
+                    for i in 0..n as usize {
+                        assert_eq!(sst.row_map.key_opt(i), Some(i as u64 * 7 + 1), "key {i}");
+                        assert_eq!(sst.row_map.timestamp_loaded(i), 1_000 + i as u64, "ts {i}");
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(sst.debug_resident_bytes().1, n as usize * 8);
     }
 }

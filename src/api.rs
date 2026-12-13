@@ -253,7 +253,7 @@ impl Database {
     /// use motedb::DBConfig;
     ///
     /// let config = DBConfig {
-    ///     memtable_size_mb: 16,
+    ///     row_cache_size: Some(5000),
     ///     ..Default::default()
     /// };
     /// let db = Database::create_with_config("data.mote", config)?;
@@ -772,12 +772,9 @@ impl Database {
             .collect();
         for store in stores {
             let _ = store.flush_buffer();
-            // Compact to a single segment so the reopen sees all data in one place.
-            while store.segment_count() >= 2 {
-                if store.force_compact_all().is_err() {
-                    break;
-                }
-            }
+            // 🔴 不再把每张表并成一段。此前 close() 对每张有两个以上段的表整表重写
+            // （100 万行的表写了两行再关, 关这一次约 3.4 s）。下面的 checkpoint 只合并
+            // 写进来的尾巴; 重开读多段的表（崩溃恢复之后本来就是多段的）。
         }
 
         // 🚀 close 用 checkpoint_impl(false)（不 rebuild 索引）替代 checkpoint_full。
@@ -4262,8 +4259,8 @@ impl Database {
     /// # Examples
     /// ```ignore
     /// let stats = db.vector_index_stats("docs_embedding")?;
-    /// println!("向量数量: {}", stats.vector_count);
-    /// println!("平均邻居数: {}", stats.avg_neighbors);
+    /// println!("向量数量: {}", stats.total_vectors);
+    /// println!("内存占用: {} 字节", stats.memory_usage);
     /// ```
     pub fn vector_index_stats(&self, index_name: &str) -> Result<VectorIndexStats> {
         self.inner.vector_index_stats(index_name)

@@ -2013,10 +2013,26 @@ impl MoteDB {
         // force_compact_all() passes PER TABLE PER JOIN CALL — rewriting the
         // entire table 10x for a 2-table join. sync_col_segment_to_sstables
         // updates columnar_sstables from the latest segment without compaction.
-        if self.col_segment_stores.contains_key(table_name) {
-            // Flush buffered writes so they're visible, then sync to the
-            // legacy columnar_sstables map (reads the latest segment, no rewrite).
-            self.sync_col_segment_to_sstables(table_name);
+        // 🆕 S9 → 0.18.7: ColSegmentStore 的表直接按段读 —— key 升序、每个 key 只取
+        // 最新版本、跳过墓碑, 行号与合并成一段之后相同。以前这里先
+        // `sync_col_segment_to_sstables`: 它为了让只认"一个 SSTable = 整张表"的旧读路径
+        // 看到整张表, 表里一有两个段就先把整张表合并重写一遍 —— 一条 JOIN、一条带
+        // 子查询的 UPDATE、建一个向量索引都可能重写整张表。现在只为看到还没落盘的
+        // 写入做一次 flush, 段多了按 `prepare_for_query` 的阈值整理尾巴。
+        if let Some(store) = self.col_segment_stores.get(table_name) {
+            let _ = store.prepare_for_query();
+            let segs = store.segments_snapshot();
+            let cursor = crate::storage::col_segment::KeyOrderCursor::new(&segs);
+            let n = segs.len();
+            return Ok(TableRowStreamingIterator {
+                inner: TableRowStreamingInner::ColSegment(Box::new(ColSegmentScan {
+                    segs,
+                    cursor,
+                    col_types: col_types.to_vec(),
+                    readers: (0..n).map(|_| None).collect(),
+                    visited: vec![0; n],
+                })),
+            });
         }
         if let Some(col_sst) = self.columnar_sstables.get(table_name).as_deref() {
             let _ = col_sst.load_full_keys();
@@ -2474,11 +2490,18 @@ impl MoteDB {
         self.col_segment_stores.contains_key(table_name)
     }
 
-    /// 🆕 S9: sync a ColSegmentStore table's latest single segment (after flush
-    /// + compaction) into the legacy `columnar_sstables` map. Legacy aggregate /
-    /// GROUP BY / scan paths read `columnar_sstables` directly; this shares the
-    /// same Arc<ColumnarSSTable> so they observe the data without cloning.
-    /// Idempotent: safe to call before any query that uses legacy columnar reads.
+    /// 🆕 S9: 让只认"一个 SSTable = 整张表"的旧读路径（legacy aggregate / GROUP BY /
+    /// DISTINCT / Top-K）能看到一张 ColSegmentStore 表: 表里只有一段时, 把这一段的
+    /// SSTable 放进 `columnar_sstables`（共用同一个 Arc, 不拷贝）。
+    ///
+    /// 🔴 0.18.7: 表里有不止一段时**不再合并**。此前这里 `while segment_count() >= 2 {
+    /// force_compact_all() }` —— 于是任何一条走到旧读路径的语句（表达式聚合
+    /// `SUM(v * 2)`、`COUNT(DISTINCT …)`、JOIN、带子查询的 DML、建向量索引）都可能
+    /// 把整张表重写一遍: 实测这样的语句 10 万行 0.17–0.46 s、100 万行 3.9–6.6 s（含语句
+    /// 本身）。现在多段的表摘掉
+    /// `columnar_sstables` 里的条目 —— 旧读路径见到没有条目就各自回退到按段读的
+    /// 通用路径（它们都先查 `contains_key`）。表只有一段时这些快路径照旧。
+    /// 整表合并留给显式的回收点（`VACUUM`）和 checkpoint（`compact_for_checkpoint`）。
     pub fn sync_col_segment_to_sstables(&self, table_name: &str) {
         // 🔒 Clone the Arc out of the guard immediately — the old code held the
         // DashMap read Ref across flush_buffer/force_compact_all (heavy I/O),
@@ -2487,35 +2510,16 @@ impl MoteDB {
             Some(s) => s,
             None => return,
         };
-        {
-            let _ = store.flush_buffer();
-            // 🔑 PERF: only compact + release pages when there are 2+ segments.
-            // The old code always ran clear_cache()+release_pages() even for a
-            // single segment — evicting mmap pages that the next query must
-            // re-fault. For the common single-segment case, just update the
-            // columnar_sstables pointer (no compaction, no page eviction).
-            let seg_count = store.segment_count();
-            if seg_count >= 2 {
-                let mut compactions = 0;
-                while store.segment_count() >= 2 {
-                    let _ = store.force_compact_all();
-                    compactions += 1;
-                    if compactions > 5 {
-                        break;
-                    }
-                }
-                // 🔑 After compaction, the merged segment is brand new (Segment::open
-                // creates an empty col_cache), so clear_cache() is redundant.
-                // release_pages() (MADV_DONTNEED) forces the next query to re-fault
-                // all mmap pages + re-decompress Snappy columns — this was the cause
-                // of the 612ms cold-cache WHERE region='US' in bench_vs_sqlite
-                // (vs 1.5ms warm). Skip both: the OS page cache handles memory
-                // pressure naturally, and keeping pages resident avoids the
-                // first-query re-fault cost.
-            }
-            if let Some(sst) = store.latest_segment_sst() {
-                self.columnar_sstables.insert(table_name.to_string(), sst);
-            }
+        // 还没落盘的写入先落盘（cheap delta write）; 段数达到阈值时按
+        // prepare_for_query 的既有策略整理（尾巴小就只并尾巴）。
+        let _ = store.prepare_for_query();
+        if store.segment_count() != 1 {
+            // 零段（空表）: 旧条目已经不代表这张表; 多段: 没有可以放进去的"整张表"。
+            self.columnar_sstables.remove(table_name);
+            return;
+        }
+        if let Some(sst) = store.latest_segment_sst() {
+            self.columnar_sstables.insert(table_name.to_string(), sst);
         }
     }
 
@@ -3473,7 +3477,9 @@ impl MoteDB {
             if store.buffered_bytes() >= 4 * 1024 * 1024 {
                 store.flush_buffer()?;
                 // Defer compaction to background (keeps INSERT memory <30MB).
-                // Compaction at query time (SelectColumnar) handles first-query latency.
+                // Segments are folded at the next checkpoint (tail only) and,
+                // once there are three or more, by `prepare_for_query` at a
+                // query entry — a query never merges a table just to read it.
             }
         }
 
@@ -4525,6 +4531,48 @@ enum TableRowStreamingInner {
         current_idx: usize,
         num_rows: usize,
     },
+    /// ColSegmentStore 表（多段）按段读, 见 [`ColSegmentScan`]。
+    ColSegment(Box<ColSegmentScan>),
+}
+
+/// 多段的表按段读的状态: 段快照（由老到新）、按 key 序走它的游标、每个段的行读取器。
+struct ColSegmentScan {
+    segs: Vec<Arc<crate::storage::col_segment::Segment>>,
+    cursor: crate::storage::col_segment::KeyOrderCursor,
+    col_types: Vec<ColumnType>,
+    /// 每个段的整列缓存读取器（按段记: key 有重叠时相邻的两行可能来自不同的段）。
+    readers: Vec<Option<crate::storage::col_segment::OwnedRowReader>>,
+    /// 每个段已经访问的行数
+    visited: Vec<u32>,
+}
+
+/// 一个段先点读这么多行, 之后才切换到整列缓存读取器（同
+/// `col_segment_general_scan` 的混合策略; 取舍见 `CachedRowReader`）。
+const POINT_READ_BUDGET: u32 = 64;
+
+impl ColSegmentScan {
+    fn next_row(&mut self) -> Option<Result<(RowId, Row)>> {
+        let (s, i) = self.cursor.next_position(&self.segs)?;
+        let seg = &self.segs[s];
+        let row_id = (seg.sst.row_map.key(i) & 0xFFFFFFFF) as RowId;
+        let row = if let Some(reader) = &self.readers[s] {
+            reader.row(i)
+        } else {
+            self.visited[s] += 1;
+            if self.visited[s] > POINT_READ_BUDGET {
+                let reader = crate::storage::col_segment::OwnedRowReader::new(
+                    Arc::clone(seg),
+                    self.col_types.clone(),
+                );
+                let row = reader.row(i);
+                self.readers[s] = Some(reader);
+                row
+            } else {
+                seg.get_row_at_idx(i, &self.col_types)
+            }
+        };
+        Some(Ok((row_id, row)))
+    }
 }
 
 impl Iterator for TableRowStreamingIterator {
@@ -4627,6 +4675,8 @@ impl Iterator for TableRowStreamingIterator {
                 }
                 None
             }
+
+            TableRowStreamingInner::ColSegment(scan) => scan.next_row(),
         }
     }
 }
