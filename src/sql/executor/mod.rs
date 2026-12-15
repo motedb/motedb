@@ -470,9 +470,12 @@ pub enum StreamingControl {
 /// Result of `for_each()` streaming consumption.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForEachResult {
-    /// Number of rows passed to the callback
+    /// Number of rows passed to the callback (the row the callback answered with `Break`
+    /// counts — the callback saw it).
     pub rows_processed: usize,
-    /// true when max_rows was hit (more rows exist in storage)
+    /// true when the statement's own result set holds rows beyond the ones delivered because
+    /// `max_rows` was reached. False when nothing is left — including when the row count is
+    /// exactly `max_rows`. Rows a `LIMIT` in the statement itself cuts off are not "more".
     pub has_more: bool,
 }
 
@@ -837,7 +840,11 @@ impl StreamingQueryResult {
                 for row in rows.iter().take(limit) {
                     match callback(&columns, row)? {
                         StreamingControl::Continue => count += 1,
-                        StreamingControl::Break => break,
+                        StreamingControl::Break => {
+                            // 回调见过这一行（对它选择了停下）, 算交付过
+                            count += 1;
+                            break;
+                        }
                     }
                 }
                 Ok(ForEachResult {
@@ -851,36 +858,37 @@ impl StreamingQueryResult {
                 row_indices,
                 num_rows,
                 row_map,
-                order_by: _,
+                order_by,
             } => {
                 let limit = max_rows.unwrap_or(usize::MAX);
-                let mut count = 0;
-                let actual = row_indices.as_ref().map(|v| v.len()).unwrap_or(num_rows);
-                let has_more = actual > limit;
-                let n = actual.min(limit);
-                let indices: Vec<usize> = if let Some(ref idx) = row_indices {
-                    idx[..n].to_vec()
+                // 🔴 0.18.7: 先定下结果里的活行 —— 不是墓碑, 没有 row_indices 时每个 key
+                // 只留最新版本（同 materialize 的 SelectColumnar 分支）。此前 `has_more`
+                // 拿下标的个数（连墓碑一起算）去比上限, 墓碑却到交付时才被跳过: 上限之内
+                // 有墓碑时交付的行不到上限, 行数恰好等于上限时又报还有。ORDER BY 也照
+                // materialize() 排在这批行上（此前这个分支把排序直接丢掉）。
+                let live: Vec<usize> = if let Some(idx) = row_indices.as_ref() {
+                    idx.iter()
+                        .copied()
+                        .filter(|&i| !row_map.is_deleted(i))
+                        .collect()
                 } else {
-                    // Newest-version-wins dedup (see materialize SelectColumnar note).
-                    let live: Vec<usize> = (0..n).filter(|&i| !row_map.is_deleted(i)).collect();
+                    let all: Vec<usize> =
+                        (0..num_rows).filter(|&i| !row_map.is_deleted(i)).collect();
                     let mut latest_for_key: std::collections::HashMap<u64, usize> =
-                        std::collections::HashMap::with_capacity(live.len());
-                    for &i in &live {
+                        std::collections::HashMap::with_capacity(all.len());
+                    for &i in &all {
                         latest_for_key.insert(row_map.key(i), i);
                     }
                     let mut seen: std::collections::HashSet<u64> =
                         std::collections::HashSet::with_capacity(latest_for_key.len());
-                    live.into_iter()
+                    all.into_iter()
                         .filter(|&i| {
                             latest_for_key.get(&row_map.key(i)) == Some(&i)
                                 && seen.insert(row_map.key(i))
                         })
                         .collect()
                 };
-                for &idx in &indices {
-                    if row_map.is_deleted(idx) {
-                        continue;
-                    }
+                let decode = |idx: usize| -> Vec<Value> {
                     let mut row = Vec::with_capacity(segments.len());
                     for seg in &segments {
                         match seg {
@@ -928,127 +936,96 @@ impl StreamingQueryResult {
                             ),
                         }
                     }
-                    match callback(&columns, &row)? {
-                        StreamingControl::Continue => count += 1,
-                        StreamingControl::Break => break,
+                    row
+                };
+                let mut count = 0usize;
+                if let Some(order_clauses) = order_by.as_ref().filter(|o| !o.is_empty()) {
+                    let mut rows: Vec<Vec<Value>> = live.iter().map(|&i| decode(i)).collect();
+                    Self::apply_order_by(&mut rows, &columns, order_clauses)?;
+                    for row in rows.iter().take(limit) {
+                        match callback(&columns, row)? {
+                            StreamingControl::Continue => count += 1,
+                            StreamingControl::Break => {
+                                // 回调见过这一行（对它选择了停下）, 算交付过
+                                count += 1;
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    for &idx in live.iter().take(limit) {
+                        let row = decode(idx);
+                        match callback(&columns, &row)? {
+                            StreamingControl::Continue => count += 1,
+                            StreamingControl::Break => {
+                                // 回调见过这一行（对它选择了停下）, 算交付过
+                                count += 1;
+                                break;
+                            }
+                        }
                     }
                 }
                 Ok(ForEachResult {
                     rows_processed: count,
-                    has_more,
+                    has_more: live.len() > limit,
                 })
             }
             Self::SelectStreaming {
                 columns,
-                rows,
+                mut rows,
                 order_by,
                 limit,
                 offset,
                 distinct,
                 ..
             } => {
-                let has_order = order_by.is_some();
+                // 🔴 0.18.7: 结果集的次序与 materialize() 相同 —— [排序] → [去重] → 跳过
+                // OFFSET → 取到语句自己的 LIMIT。`max_rows` 是调用方加在"交付"上的上限,
+                // 到了它就停; `has_more` 回答"不设这个上限, 这条语句的结果集里还会不会有
+                // 行" —— 语句自己的 LIMIT 截掉的那部分不算。
+                //
+                // 此前四个毛病: 各条路径都是"交付数一到上限就报还有"（行数恰好等于上限
+                // 时并没有剩余）; 没有 LIMIT 的 ORDER BY 只把流里*先到的* max_rows 行拿去
+                // 排序（排出来的是另一批行）; Top-K 的堆维护反了 —— 最小堆却只在"比根小"
+                // 时替换, 行不是按排序键到达时留下的不是最靠前的 K 行; DISTINCT 配
+                // ORDER BY 不排序。
                 let order_clauses = order_by.unwrap_or_default();
+                let has_order = !order_clauses.is_empty();
                 let offset_val = offset.unwrap_or(0);
+                let stmt_take = limit.unwrap_or(usize::MAX);
+                let cap = max_rows.unwrap_or(usize::MAX);
+                let deliver_max = cap.min(stmt_take);
+                // 上限比语句自己的 LIMIT 更紧: 只有这时"还有行"才轮得到 max_rows 来报
+                let cap_binds = cap < stmt_take;
+                let mut count = 0usize;
 
-                if distinct {
-                    // DISTINCT path: deduplicate during scan
-                    let mut seen = std::collections::HashSet::new();
-                    let mut count = 0;
+                if distinct && !has_order {
+                    // 边扫边去重, O(不同值的个数) 内存。交付到上限之后多看一行: 又见到
+                    // 一个新的不同值才算还有。
+                    let mut seen: std::collections::HashSet<Vec<Value>> =
+                        std::collections::HashSet::new();
+                    let mut skipped = 0usize;
                     let mut has_more = false;
-                    let mut skipped = 0;
-                    let take_n = limit.unwrap_or(usize::MAX);
-
                     for row_result in rows {
                         let row = row_result?;
+                        if !seen.insert(row.clone()) {
+                            continue;
+                        }
                         if skipped < offset_val {
                             skipped += 1;
                             continue;
                         }
-                        if !seen.insert(row.clone()) {
-                            continue;
-                        }
-                        match callback(&columns, &row)? {
-                            StreamingControl::Continue => count += 1,
-                            StreamingControl::Break => break,
-                        }
-                        if count >= take_n {
+                        if count >= deliver_max {
+                            has_more = cap_binds;
                             break;
                         }
-                        if let Some(max) = max_rows {
-                            if count >= max {
-                                has_more = true;
-                                break;
-                            }
-                        }
-                    }
-                    return Ok(ForEachResult {
-                        rows_processed: count,
-                        has_more,
-                    });
-                }
-
-                if has_order {
-                    let sort_specs: Vec<(usize, bool)> = order_clauses
-                        .iter()
-                        .filter_map(|clause| {
-                            let col_idx = match &clause.expr {
-                                Expr::Column(name) => {
-                                    if let Some(idx) = columns.iter().position(|c| c == name) {
-                                        idx
-                                    } else if let Some(dot_pos) = name.rfind('.') {
-                                        columns.iter().position(|c| c == &name[dot_pos + 1..])?
-                                    } else if !name.contains('.') {
-                                        // 🆕 Derived-table case: bare ORDER BY
-                                        // name against table-qualified output
-                                        // columns (e.g., ORDER BY cat when
-                                        // columns are ["x.cat"]).
-                                        columns.iter().position(|c| {
-                                            c.rsplit('.').next().unwrap_or(c) == name
-                                        })?
-                                    } else {
-                                        return None;
-                                    }
-                                }
-                                Expr::Literal(Value::Integer(n)) => (*n as usize).wrapping_sub(1),
-                                _ => return None,
-                            };
-                            Some((col_idx, clause.asc))
-                        })
-                        .collect();
-
-                    if let Some(limit_val) = limit {
-                        // Top-K path: O(K) memory
-                        return Self::for_each_topk(
-                            rows,
-                            &columns,
-                            &sort_specs,
-                            limit_val,
-                            offset_val,
-                            max_rows,
-                            &mut callback,
-                        );
-                    }
-
-                    // Full sort path: collect, sort, stream
-                    let cap = max_rows.unwrap_or(4096);
-                    let mut buf = Vec::with_capacity(cap.min(4096));
-                    let mut has_more = false;
-                    for row_result in rows {
-                        buf.push(row_result?);
-                        if let Some(max) = max_rows {
-                            if buf.len() >= max {
-                                has_more = true;
-                                break;
-                            }
-                        }
-                    }
-                    Self::sort_rows(&mut buf, &sort_specs);
-                    let mut count = 0;
-                    for row in buf.into_iter().skip(offset_val) {
                         match callback(&columns, &row)? {
                             StreamingControl::Continue => count += 1,
-                            StreamingControl::Break => break,
+                            StreamingControl::Break => {
+                                // 回调见过这一行（对它选择了停下）, 算交付过
+                                count += 1;
+                                break;
+                            }
                         }
                     }
                     return Ok(ForEachResult {
@@ -1057,27 +1034,91 @@ impl StreamingQueryResult {
                     });
                 }
 
-                // Pure streaming path: O(1) memory
-                let mut count = 0;
+                if has_order || distinct {
+                    let sort_specs = if has_order {
+                        Self::for_each_sort_specs(&order_clauses, &columns)
+                    } else {
+                        None
+                    };
+                    // ORDER BY 之后取前几行: 流里只需要留最靠前的 K 行（OFFSET 之后还要
+                    // 的行数加上 OFFSET 自己）, 内存 O(K)。有上限（max_rows 或者语句自己的
+                    // LIMIT）才用得上; 没有上限的排序要把行全部取出来。
+                    if has_order && !distinct {
+                        let k = match (max_rows, limit) {
+                            (Some(_), _) => Some(deliver_max.saturating_add(offset_val)),
+                            (None, Some(_)) => Some(stmt_take.saturating_add(offset_val)),
+                            (None, None) => None,
+                        };
+                        if let (Some(specs), Some(k)) = (sort_specs.as_deref(), k) {
+                            return Self::for_each_ordered(
+                                &mut rows,
+                                &columns,
+                                specs,
+                                k,
+                                offset_val,
+                                deliver_max,
+                                stmt_take,
+                                &mut callback,
+                            );
+                        }
+                    }
+                    let mut buf: Vec<Vec<Value>> = Vec::new();
+                    if distinct {
+                        let mut seen: std::collections::HashSet<Vec<Value>> =
+                            std::collections::HashSet::new();
+                        for row_result in rows {
+                            let row = row_result?;
+                            if seen.insert(row.clone()) {
+                                buf.push(row);
+                            }
+                        }
+                    } else {
+                        for row_result in rows {
+                            buf.push(row_result?);
+                        }
+                    }
+                    if has_order {
+                        match &sort_specs {
+                            Some(specs) => Self::sort_rows(&mut buf, specs),
+                            None => Self::apply_order_by(&mut buf, &columns, &order_clauses)?,
+                        }
+                    }
+                    let available = buf.len().saturating_sub(offset_val);
+                    for row in buf.into_iter().skip(offset_val).take(deliver_max) {
+                        match callback(&columns, &row)? {
+                            StreamingControl::Continue => count += 1,
+                            StreamingControl::Break => {
+                                // 回调见过这一行（对它选择了停下）, 算交付过
+                                count += 1;
+                                break;
+                            }
+                        }
+                    }
+                    return Ok(ForEachResult {
+                        rows_processed: count,
+                        has_more: available > deliver_max,
+                    });
+                }
+
+                // 纯流式: O(1) 内存
                 let mut has_more = false;
-                let mut skipped = 0;
-                let take_n = limit.unwrap_or(usize::MAX);
+                let mut skipped = 0usize;
                 for row_result in rows {
                     let row = row_result?;
                     if skipped < offset_val {
                         skipped += 1;
                         continue;
                     }
-                    match callback(&columns, &row)? {
-                        StreamingControl::Continue => count += 1,
-                        StreamingControl::Break => break,
-                    }
-                    if count >= take_n {
+                    if count >= deliver_max {
+                        // 能走到这里, 说明交付过的行之后流里还有一行
+                        has_more = cap_binds;
                         break;
                     }
-                    if let Some(max) = max_rows {
-                        if count >= max {
-                            has_more = true;
+                    match callback(&columns, &row)? {
+                        StreamingControl::Continue => count += 1,
+                        StreamingControl::Break => {
+                            // 回调见过这一行（对它选择了停下）, 算交付过
+                            count += 1;
                             break;
                         }
                     }
@@ -1094,77 +1135,107 @@ impl StreamingQueryResult {
         }
     }
 
-    /// Top-K heap for ORDER BY + LIMIT: keeps only the K best rows.
-    fn for_each_topk<F>(
-        rows: Box<dyn Iterator<Item = Result<Vec<Value>>> + Send>,
+    /// 流里按 `sort_specs` 排序之后排在最前面的 `k` 行（已经排好）, 连同流的总行数。
+    /// 不需要知道流有多长, 内存里最多留 2k 行: 攒到 2k 行时做一次选择（第 k 位落定,
+    /// 它后面的都不是前 k 小）再裁到 k 行。
+    fn top_k_rows(
+        rows: &mut (dyn Iterator<Item = Result<Vec<Value>>> + Send),
+        k: usize,
+        sort_specs: &[(usize, bool)],
+    ) -> Result<(Vec<Vec<Value>>, usize)> {
+        let mut kept: Vec<Vec<Value>> = Vec::new();
+        let mut total = 0usize;
+        let prune_at = k.checked_mul(2);
+        for row_result in rows {
+            let row = row_result?;
+            total += 1;
+            if k == 0 {
+                continue;
+            }
+            kept.push(row);
+            if prune_at.is_some_and(|p| kept.len() >= p) {
+                kept.select_nth_unstable_by(k, |a, b| Self::compare_rows(a, b, sort_specs));
+                kept.truncate(k);
+            }
+        }
+        if kept.len() > k {
+            kept.select_nth_unstable_by(k, |a, b| Self::compare_rows(a, b, sort_specs));
+            kept.truncate(k);
+        }
+        Self::sort_rows(&mut kept, sort_specs);
+        Ok((kept, total))
+    }
+
+    /// `for_each` 的 ORDER BY 路径: 流里只留排序后前 `k` 行（k ≥ OFFSET + 要交付的行数）,
+    /// 跳过 OFFSET、交付到 `deliver_max` 为止。
+    fn for_each_ordered<F>(
+        rows: &mut (dyn Iterator<Item = Result<Vec<Value>>> + Send),
         columns: &[String],
         sort_specs: &[(usize, bool)],
-        limit: usize,
+        k: usize,
         offset: usize,
-        max_rows: Option<usize>,
+        deliver_max: usize,
+        stmt_take: usize,
         callback: &mut F,
     ) -> Result<ForEachResult>
     where
         F: FnMut(&[String], &Vec<Value>) -> Result<StreamingControl>,
     {
-        use std::cmp::Ordering;
-        // We keep limit+offset rows in the heap (need offset extra for skipping)
-        let k = limit.saturating_add(offset);
-
-        // Store rows in a vec and maintain top-K via manual heap management
-        // Use a BinaryHeap with Reverse to keep the "worst" of the top-K at the top for eviction
-        // The heap stores (sort_key, row) where sort_key is the comparison tuple
-
-        // Simpler approach: collect into vec, keep top-K via partial_sort
-        let mut heap: Vec<Vec<Value>> = Vec::with_capacity(k + 1);
-        let mut has_more = false;
-        let effective_max = max_rows.map(|m| m.max(k)).unwrap_or(usize::MAX);
-        let mut scanned = 0;
-
-        for row_result in rows {
-            let row = row_result?;
-            scanned += 1;
-
-            if heap.len() < k {
-                heap.push(row);
-                // Reheapify: sort the last element into place
-                let idx = heap.len() - 1;
-                if idx > 0 {
-                    Self::sift_up(&mut heap, idx, sort_specs);
-                }
-            } else {
-                // Compare with the "worst" element (index 0 in our min-heap)
-                if Self::compare_rows(&row, &heap[0], sort_specs) == Ordering::Less {
-                    heap[0] = row;
-                    Self::sift_down(&mut heap, 0, sort_specs);
-                }
-            }
-
-            if scanned >= effective_max {
-                has_more = true;
-                break;
-            }
-        }
-
-        // Sort the top-K
-        Self::sort_rows(&mut heap, sort_specs);
-
-        // Stream sorted results, skipping offset
-        let mut count = 0;
-        for row in heap.into_iter().skip(offset) {
-            if count >= limit {
-                break;
-            }
+        let (kept, total) = Self::top_k_rows(rows, k, sort_specs)?;
+        let mut count = 0usize;
+        for row in kept.into_iter().skip(offset).take(deliver_max) {
             match callback(columns, &row)? {
                 StreamingControl::Continue => count += 1,
-                StreamingControl::Break => break,
+                StreamingControl::Break => {
+                    // 回调见过这一行（对它选择了停下）, 算交付过
+                    count += 1;
+                    break;
+                }
             }
         }
-
+        // 流里的行比 k 多: 语句自己的 LIMIT 之后还有行, 但那不是 max_rows 截掉的 ——
+        // 结果集的行数就按 LIMIT 算
+        let set_rows = if total > k { stmt_take } else { total };
         Ok(ForEachResult {
             rows_processed: count,
-            has_more,
+            has_more: set_rows.saturating_sub(offset) > deliver_max,
         })
+    }
+
+    /// `for_each` 自己的排序键: 输出列名 / 别名 / 去掉限定名的列名 / 序号。有一个认不出
+    /// 的就返回 `None`, 调用方改用 materialize() 的那个排序器（认表达式键）。
+    fn for_each_sort_specs(
+        order_clauses: &[OrderByExpr],
+        columns: &[String],
+    ) -> Option<Vec<(usize, bool)>> {
+        let mut specs = Vec::with_capacity(order_clauses.len());
+        for clause in order_clauses {
+            let col_idx = match &clause.expr {
+                Expr::Column(name) => {
+                    if let Some(idx) = columns.iter().position(|c| c == name) {
+                        idx
+                    } else if let Some(dot_pos) = name.rfind('.') {
+                        columns.iter().position(|c| c == &name[dot_pos + 1..])?
+                    } else if !name.contains('.') {
+                        // 🆕 Derived-table case: bare ORDER BY name against
+                        // table-qualified output columns (e.g., ORDER BY cat when
+                        // columns are ["x.cat"]).
+                        columns
+                            .iter()
+                            .position(|c| c.rsplit('.').next().unwrap_or(c) == name)?
+                    } else {
+                        return None;
+                    }
+                }
+                Expr::Literal(Value::Integer(n)) => usize::try_from(*n).ok()?.checked_sub(1)?,
+                _ => return None,
+            };
+            if col_idx >= columns.len() {
+                return None;
+            }
+            specs.push((col_idx, clause.asc));
+        }
+        Some(specs)
     }
 
     /// Sort rows by pre-computed sort specs (shared by materialize and for_each)
@@ -1204,48 +1275,6 @@ impl StreamingQueryResult {
             }
         }
         std::cmp::Ordering::Equal
-    }
-
-    /// Min-heap sift-up for top-K
-    fn sift_up(heap: &mut [Vec<Value>], mut idx: usize, sort_specs: &[(usize, bool)]) {
-        while idx > 0 {
-            let parent = (idx - 1) / 2;
-            if Self::compare_rows(&heap[idx], &heap[parent], sort_specs) == std::cmp::Ordering::Less
-            {
-                heap.swap(idx, parent);
-                idx = parent;
-            } else {
-                break;
-            }
-        }
-    }
-
-    /// Min-heap sift-down for top-K
-    fn sift_down(heap: &mut [Vec<Value>], mut idx: usize, sort_specs: &[(usize, bool)]) {
-        let len = heap.len();
-        loop {
-            let left = 2 * idx + 1;
-            let right = 2 * idx + 2;
-            let mut smallest = idx;
-            if left < len
-                && Self::compare_rows(&heap[left], &heap[smallest], sort_specs)
-                    == std::cmp::Ordering::Less
-            {
-                smallest = left;
-            }
-            if right < len
-                && Self::compare_rows(&heap[right], &heap[smallest], sort_specs)
-                    == std::cmp::Ordering::Less
-            {
-                smallest = right;
-            }
-            if smallest != idx {
-                heap.swap(idx, smallest);
-                idx = smallest;
-            } else {
-                break;
-            }
-        }
     }
 
     /// 🔧 应用 ORDER BY（静态方法，在 materialize() 中调用）
@@ -2450,6 +2479,12 @@ impl QueryExecutor {
     /// TLS 事务态查询（无 executor 句柄的模块用 — vector_exec 的 decline 检查）。
     pub fn is_in_transaction_tls() -> bool {
         CURRENT_TXN_ID.with(|c| c.get().is_some())
+    }
+
+    /// 等值快路径（`Database::execute()` 里不经解析器的那条）该走索引、还是把语句交给
+    /// 完整的 SQL 路径 —— 见 `QueryOptimizer::index_fetch_pays_over_parse`。
+    pub(crate) fn index_fetch_pays_over_parse(&self, table: &str, matches: usize) -> bool {
+        self.optimizer.index_fetch_pays_over_parse(table, matches)
     }
 
     /// Mark a transaction as active so subsequent execute() calls route writes
@@ -8081,87 +8116,80 @@ impl QueryExecutor {
                     // values to a 64-byte prefix, so a row whose value merely
                     // shares that prefix must not be returned as a match.
                     let filter_pos = schema.get_column_position(column);
-                    let verified_push = |result_rows: &mut Vec<Vec<Value>>, row: &Vec<Value>| {
-                        if let Some(pos) = filter_pos {
-                            if row.get(pos) != Some(value) {
-                                return;
-                            }
-                        }
-                        result_rows.push(Self::project_row_direct(
-                            row,
-                            &stmt.columns,
-                            &columns,
-                            &schema,
-                        ));
-                    };
 
-                    // 🔑 LIMIT pushdown: when the index probe covers the whole
-                    // predicate, fetch only the offset+limit window of matches
-                    // instead of all of them. `WHERE indexed = ? LIMIT k`
+                    // 🔑 LIMIT pushdown: fetch only the offset+limit window of
+                    // matches instead of all of them. `WHERE indexed = ? LIMIT k`
                     // previously fetched and projected EVERY match — cost grew
                     // linearly with table size for a fixed-size result. Row
                     // output order follows row_ids order, so the trailing
                     // OFFSET/LIMIT below keeps exactly the first offset+limit
-                    // verified rows. Fetching proceeds in windows of
+                    // rows that pass. Fetching proceeds in windows of
                     // offset+limit so the (rare) prefix false positives dropped
-                    // by verification can be backfilled from later ids — never
+                    // by verification, and the rows the rest of the WHERE
+                    // drops, can be backfilled from later ids — never
                     // under-returning.
+                    let need = stmt
+                        .limit
+                        .map(|lim| stmt.offset.unwrap_or(0).saturating_add(lim))
+                        .map(|n| n.max(1));
+                    let window = need.unwrap_or(row_ids.len());
+                    // 过滤条件只有这个等值谓词时: 取回、核对、投影
                     let mut result_rows: Vec<Vec<Value>> = Vec::new();
-                    if filters_redundant && stmt.limit.is_some() {
-                        let need = stmt
-                            .offset
-                            .unwrap_or(0)
-                            .saturating_add(stmt.limit.unwrap_or(0))
-                            .max(1);
-                        'window: for chunk in row_ids.chunks(need) {
-                            let __f0 = std::time::Instant::now();
-                            let batch = self.db.get_table_rows_batch(table, chunk)?;
-                            for (_, row_opt) in batch {
-                                if let Some(row) = row_opt {
-                                    verified_push(&mut result_rows, &row);
-                                    if result_rows.len() >= need {
+                    // 过滤条件不只是这个等值谓词时: 通过核对和过滤的整行留在这里, 返回前再
+                    // 投影。此前是投影完再把同一批行取一遍来过滤 —— 候选行一多就是双倍的
+                    // 取行开销, 比不走索引的扫描还慢, LIMIT 也推不下去。
+                    let mut full_rows: Vec<Vec<Value>> = Vec::new();
+                    // 核对过、但被 WHERE 的其余部分去掉的行数 —— 候选行确实读到了, 结果
+                    // 为空就是这个值本身不满足其余条件, 不用再回落到扫描
+                    let mut verified_only = 0usize;
+                    'window: for chunk in row_ids.chunks(window) {
+                        let batch = self.db.get_table_rows_batch(table, chunk)?;
+                        for (_, row_opt) in batch {
+                            if let Some(row) = row_opt {
+                                if let Some(pos) = filter_pos {
+                                    if row.get(pos) != Some(value) {
+                                        continue;
+                                    }
+                                }
+                                if filters_redundant {
+                                    result_rows.push(Self::project_row_direct(
+                                        &row,
+                                        &stmt.columns,
+                                        &columns,
+                                        &schema,
+                                    ));
+                                    if need.is_some_and(|n| result_rows.len() >= n) {
                                         break 'window;
                                     }
+                                } else if Self::row_passes_post_filters(&row, post_filters, &schema)
+                                {
+                                    full_rows.push(row);
+                                    if need.is_some_and(|n| full_rows.len() >= n) {
+                                        break 'window;
+                                    }
+                                } else {
+                                    verified_only += 1;
                                 }
                             }
                         }
-                    } else {
-                        let __f0 = std::time::Instant::now();
-                        let batch = self.db.get_table_rows_batch(table, &row_ids)?;
-                        for (_, row_opt) in batch {
-                            if let Some(row) = row_opt {
-                                verified_push(&mut result_rows, &row);
-                            }
-                        }
                     }
-                    if !result_rows.is_empty() {
+                    if !result_rows.is_empty() || !full_rows.is_empty() || verified_only > 0 {
                         // 🚨 Apply post_filters BEFORE project/limit. This
                         // index point-lookup returns rows matching the single
                         // indexed predicate (e.g. a=1); a compound WHERE like
                         // `a=1 AND b=2` carries the full predicate as a
                         // post_filter, and without applying it here the
                         // `AND b=2` side was silently dropped (7 rows instead
-                        // of 1). Note: result_rows are already projected above,
-                        // but post_filters reference schema columns — so we
-                        // keep the full decoded rows for filtering.
-                        // (Re-fetch full rows for filtering since we projected.)
+                        // of 1).
                         let filtered: Vec<Vec<Value>> = if filters_redundant {
                             result_rows
                         } else {
-                            let mut kept = Vec::with_capacity(result_rows.len());
-                            for (_, row_opt) in self.db.get_table_rows_batch(table, &row_ids)? {
-                                if let Some(row) = row_opt {
-                                    if Self::row_passes_post_filters(&row, post_filters, &schema) {
-                                        kept.push(Self::project_row_direct(
-                                            &row,
-                                            &stmt.columns,
-                                            &columns,
-                                            &schema,
-                                        ));
-                                    }
-                                }
-                            }
-                            kept
+                            full_rows
+                                .iter()
+                                .map(|row| {
+                                    Self::project_row_direct(row, &stmt.columns, &columns, &schema)
+                                })
+                                .collect()
                         };
                         let mut result_rows = filtered;
                         // 🚨 Apply OFFSET/LIMIT (after post_filter).
@@ -8842,6 +8870,23 @@ impl QueryExecutor {
         let idx1_name = format!("{}.{}", table, column1);
         let idx2_name = format!("{}.{}", table, column2);
 
+        // 🔒 与单列索引路径同一条规矩: 列索引里只有已提交的数据。事务里对这张表有
+        // 未提交的写入时, 走合并扫描（叠加未提交的新值、跳过未提交的删除）。
+        if self.is_in_transaction() {
+            let pend = self.txn_pending_rows(table);
+            let dels = self.txn_pending_delete_ids(table);
+            if !pend.is_empty() || !dels.is_empty() {
+                return self.execute_full_scan_streaming(stmt, table);
+            }
+        }
+
+        // 🔑 后台还有没处理完的建索引批次时, 两个索引里哪个缺着刚落盘的行说不准 —— 交集
+        // 不为空也可能是残缺的（单列路径只押一个索引, 这里要同时信两个）。批次清完之前
+        // 走扫描; `wait_for_indexes_ready()` 等的也是这个计数归零。
+        if self.db.has_pending_index_batches() {
+            return self.execute_full_scan_streaming(stmt, table);
+        }
+
         // Look up row IDs from first index
         let row_ids1 = {
             let idx_ref = self.db.column_indexes.get(&idx1_name).ok_or_else(|| {
@@ -8849,7 +8894,13 @@ impl QueryExecutor {
             })?;
             idx_ref.value().get(value1)?
         };
-        let row_id_set1: std::collections::HashSet<u64> = row_ids1.into_iter().collect();
+        // 按第一个候选集的大小一次分配, 哈希用 FxHasher —— 与规划时数交集的那个集合相同
+        type IdSet = std::collections::HashSet<
+            u64,
+            std::hash::BuildHasherDefault<crate::storage::lsm::columnar::FxHasher>,
+        >;
+        let mut row_id_set1 = IdSet::with_capacity_and_hasher(row_ids1.len(), Default::default());
+        row_id_set1.extend(row_ids1);
 
         // Look up row IDs from second index and intersect
         let row_ids2 = {
@@ -8864,6 +8915,11 @@ impl QueryExecutor {
             .collect();
 
         if intersected.is_empty() {
+            // 索引可能还在后台建, 这时查到的交集是空的 —— 回落到扫描, 免得返回错误的
+            // 空结果（与单列索引路径同一个判断）。
+            if self.db.is_async_index_pipeline_active() {
+                return self.execute_full_scan_streaming(stmt, table);
+            }
             return Ok(StreamingQueryResult::SelectReady {
                 columns,
                 rows: vec![],
@@ -16067,24 +16123,10 @@ impl QueryExecutor {
                                         })
                                         .collect()
                                 } else {
-                                    all_sql_rows
-                                        .into_iter()
-                                        .filter(|(_, row)| {
-                                            self.eval_with_materialized(&materialized_where, row)
-                                                .and_then(|val| self.to_bool(&val))
-                                                .unwrap_or(false)
-                                        })
-                                        .collect()
+                                    self.filter_rows_by_where(all_sql_rows, &materialized_where)?
                                 }
                             } else {
-                                all_sql_rows
-                                    .into_iter()
-                                    .filter(|(_, row)| {
-                                        self.eval_with_materialized(&materialized_where, row)
-                                            .and_then(|val| self.to_bool(&val))
-                                            .unwrap_or(false)
-                                    })
-                                    .collect()
+                                self.filter_rows_by_where(all_sql_rows, &materialized_where)?
                             }
                         } else if has_correlated_subquery {
                             // 🔑 Correlated subquery: bind outer column refs to
@@ -16092,7 +16134,8 @@ impl QueryExecutor {
                             // Build a positional Vec<Value> for this row so
                             // bind_outer_columns/eval_correlated_expr work.
                             let ncols = combined_schema.columns.len();
-                            all_sql_rows
+                            let mut data_error: Option<StorageError> = None;
+                            let kept: Vec<(u64, SqlRow)> = all_sql_rows
                                 .into_iter()
                                 .filter(|(_, row)| {
                                     let pos_row: Vec<Value> = (0..ncols)
@@ -16110,20 +16153,18 @@ impl QueryExecutor {
                                         &pos_row,
                                         &combined_schema,
                                     );
-                                    self.eval_correlated_expr(&bound, &pos_row, &combined_schema)
-                                        .and_then(|val| self.to_bool(&val))
-                                        .unwrap_or(false)
+                                    let passes = self
+                                        .eval_correlated_expr(&bound, &pos_row, &combined_schema)
+                                        .and_then(|val| self.to_bool(&val));
+                                    Self::where_row_passes(passes, &mut data_error)
                                 })
-                                .collect()
+                                .collect();
+                            match data_error {
+                                Some(e) => return Err(e),
+                                None => kept,
+                            }
                         } else {
-                            all_sql_rows
-                                .into_iter()
-                                .filter(|(_, row)| {
-                                    self.eval_with_materialized(&materialized_where, row)
-                                        .and_then(|val| self.to_bool(&val))
-                                        .unwrap_or(false)
-                                })
-                                .collect()
+                            self.filter_rows_by_where(all_sql_rows, &materialized_where)?
                         }
                     }
                 }
@@ -26050,11 +26091,11 @@ impl QueryExecutor {
         // Phrase search or ranked search depending on query type
         // 🚀 Carry (row_id, score) through — don't discard BM25 scores and
         // hardcode 1.0 (was executor.rs:17590). Keeps ORDER BY score correct.
+        //
+        // 🔴 0.18.7: 索引读不出来（磁盘故障、文件损坏）就报错。此前写成 `Err(_) => return
+        // Ok(None)` —— 退回通用路径, 那里求 WHERE 出错按"不满足条件"算, 查询静默地返回 0 行。
         let scored_results: Vec<(u64, f32)> = if phrase {
-            let ids = match self.db.text_search_phrase(&index_name, &query) {
-                Ok(r) => r,
-                Err(_) => return Ok(None),
-            };
+            let ids = self.db.text_search_phrase(&index_name, &query)?;
             let ids: Vec<u64> = match stmt.limit {
                 // 🔴 #17: 非 score ORDER BY → 全量候选（重排后才分页）
                 Some(l) if !needs_resort => ids.into_iter().take(l + offset).collect(),
@@ -26071,36 +26112,30 @@ impl QueryExecutor {
             // slower than SQLite FTS5's unranked posting walk at 100K docs).
             if !in_txn && (wants_scores || orders_by_score) {
                 // Ranked top-(limit + offset); offset is skipped below.
-                match self.db.text_search_ranked(&index_name, &query, l + offset) {
-                    Ok(r) => r,
-                    Err(_) => return Ok(None),
-                }
+                self.db
+                    .text_search_ranked(&index_name, &query, l + offset)?
             } else if !in_txn {
                 let fetch = if needs_resort {
                     None // 🔴 #17: 全量命中，重排后再分页
                 } else {
                     Some(l + offset)
                 };
-                match self.db.text_search_limited(&index_name, &query, fetch) {
-                    Ok(ids) => ids.into_iter().map(|id| (id, 0.0)).collect(),
-                    Err(_) => return Ok(None),
-                }
+                self.db
+                    .text_search_limited(&index_name, &query, fetch)?
+                    .into_iter()
+                    .map(|id| (id, 0.0))
+                    .collect()
             } else {
                 // In-txn: over-fetch by the number of buffered rows that
                 // could invalidate index candidates, then overlay (below).
                 let drop_bound = self.txn_fts_dirty_bound(table_name);
-                match self.db.text_search_limited(
+                let ids = self.db.text_search_limited(
                     &index_name,
                     &query,
                     Some(l + offset + drop_bound),
-                ) {
-                    Ok(ids) => {
-                        let overlaid =
-                            self.txn_fts_overlay(table_name, &index_name, &column, &query, ids);
-                        overlaid.into_iter().map(|id| (id, 0.0)).collect()
-                    }
-                    Err(_) => return Ok(None),
-                }
+                )?;
+                let overlaid = self.txn_fts_overlay(table_name, &index_name, &column, &query, ids);
+                overlaid.into_iter().map(|id| (id, 0.0)).collect()
             }
         } else {
             // No LIMIT: every matching row. The ranked search is a top-k
@@ -26108,20 +26143,14 @@ impl QueryExecutor {
             // unranked id set with zero scores — EXCEPT when the SELECT list
             // asks for scores (`MATCH(..) AS s` / `BM25_SCORE(col, q)`):
             // rank over the full match count then.
-            match self.db.text_search(&index_name, &query) {
-                Ok(ids) if wants_scores => {
-                    match self.db.text_search_ranked(&index_name, &query, ids.len()) {
-                        Ok(r) => r,
-                        Err(_) => ids.into_iter().map(|id| (id, 0.0)).collect(),
-                    }
-                }
-                Ok(ids) if in_txn => {
-                    let overlaid =
-                        self.txn_fts_overlay(table_name, &index_name, &column, &query, ids);
-                    overlaid.into_iter().map(|id| (id, 0.0)).collect()
-                }
-                Ok(ids) => ids.into_iter().map(|id| (id, 0.0)).collect(),
-                Err(_) => return Ok(None),
+            let ids = self.db.text_search(&index_name, &query)?;
+            if wants_scores {
+                self.db.text_search_ranked(&index_name, &query, ids.len())?
+            } else if in_txn {
+                let overlaid = self.txn_fts_overlay(table_name, &index_name, &column, &query, ids);
+                overlaid.into_iter().map(|id| (id, 0.0)).collect()
+            } else {
+                ids.into_iter().map(|id| (id, 0.0)).collect()
             }
         };
 
@@ -26879,6 +26908,59 @@ impl QueryExecutor {
 
         let row_ids: Vec<RowId> = results.iter().map(|(id, _)| *id).collect();
         self.load_and_project_spatial_rows(stmt, table_name, &row_ids)
+    }
+
+    /// 按已经取出来的行过滤 WHERE。真放行; 假、NULL、求值出错都不放行 —— 与此前相同。只是
+    /// 读盘 / 数据损坏这类错误不再当成"这一行不满足条件", 而是报给调用方。
+    ///
+    /// 🔴 0.18.7: 此前是 `eval(…).and_then(to_bool).unwrap_or(false)`。全文索引的文件读不出来
+    /// 的时候（被 kill 截短的 postings）, `SELECT … WHERE MATCH(…)` 就这样静默地返回 0 行 ——
+    /// 60 行里该有 12 行; 取反的条件则反过来命中整张表。
+    fn filter_rows_by_where(
+        &self,
+        rows: Vec<(u64, SqlRow)>,
+        where_expr: &Expr,
+    ) -> Result<Vec<(u64, SqlRow)>> {
+        let mut data_error: Option<StorageError> = None;
+        let kept: Vec<(u64, SqlRow)> = rows
+            .into_iter()
+            .filter(|(_, row)| {
+                let passes = self
+                    .eval_with_materialized(where_expr, row)
+                    .and_then(|val| self.to_bool(&val));
+                Self::where_row_passes(passes, &mut data_error)
+            })
+            .collect();
+        match data_error {
+            Some(e) => Err(e),
+            None => Ok(kept),
+        }
+    }
+
+    /// WHERE 对一行求值的结果: 真放行, 其余不放行; 读盘 / 数据损坏的错误记到 `data_error` 上
+    fn where_row_passes(passes: Result<bool>, data_error: &mut Option<StorageError>) -> bool {
+        match passes {
+            Ok(b) => b,
+            Err(e) if Self::is_data_error(&e) => {
+                if data_error.is_none() {
+                    *data_error = Some(e);
+                }
+                false
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// 读盘、数据损坏这类错误: 不是"这一行不满足条件", 是这次查询没做成
+    fn is_data_error(e: &StorageError) -> bool {
+        matches!(
+            e,
+            StorageError::Io(_)
+                | StorageError::Corruption(_)
+                | StorageError::Serialization(_)
+                | StorageError::CorruptedFile(_)
+                | StorageError::SegmentCorrupted(_)
+        )
     }
 
     fn to_bool(&self, val: &Value) -> Result<bool> {

@@ -178,11 +178,11 @@ pub struct QueryOptimizer {
 }
 
 /// Cost model parameters
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct CostParameters {
     /// Cost of reading one row from disk (ms)
     disk_read_cost: f64,
-    /// Cost of LSM point read (ms) — memtable → immutable → bloom filter → binary search
+    /// Cost of fetching one row by row id (ms)
     lsm_point_read_cost: f64,
     /// Cost of index lookup (ms)
     index_lookup_cost: f64,
@@ -191,6 +191,7 @@ struct CostParameters {
 }
 
 impl Default for CostParameters {
+    /// LSM 行存的表: 扫描逐行解码, 取一行是一次 LSM 点读 —— 两者的单个开销相差不大。
     fn default() -> Self {
         Self {
             disk_read_cost: 0.01,        // 10μs per disk read
@@ -201,7 +202,29 @@ impl Default for CostParameters {
     }
 }
 
+impl CostParameters {
+    /// 列存的表（段阵 / 列式 SST）: 扫描是向量化的, 取一行却要按行号到段里去找。
+    /// 实测（release, Apple M4, 100 万行 4 列 50 个段）: 整表扫描 5.4 ms, 约 5 ns 一行;
+    /// 按行号取一行约 5 µs; 查一次列索引约 3 µs。按行取比扫描慢三个数量级, 所以只有
+    /// 候选行很少的时候索引才划算 —— 用行存的那组常数会把"命中几千行"的索引计划
+    /// 算得比整表扫描还便宜。
+    fn column_store() -> Self {
+        Self {
+            disk_read_cost: 0.0000054,  // ~5.4ns per row scanned
+            lsm_point_read_cost: 0.005, // ~5μs per row fetched by id
+            index_lookup_cost: 0.003,   // ~3μs per index lookup
+            predicate_eval_cost: 0.0000005,
+        }
+    }
+}
+
 impl QueryOptimizer {
+    /// 索引计划的代价要乘上这个数才拿去和扫描比 —— 只有明确更便宜才走索引。按行号取一行
+    /// 的开销随段数和机器的繁忙程度变化（100 万行 50 个段: 空载约 5 µs 一行, 忙时 10 µs
+    /// 以上）, 扫描稳定得多。不留余量时, 100 万行上命中 1,000 行的等值查询空载走索引快
+    /// 一成, 忙时反而慢两成。
+    const INDEX_PLAN_SAFETY: f64 = 1.5;
+
     pub fn new(db: Arc<MoteDB>) -> Self {
         Self {
             db,
@@ -299,7 +322,7 @@ impl QueryOptimizer {
                     scan_method: ScanMethod::FullScan {
                         table: table_name.clone(),
                     },
-                    estimated_cost: self.cost_full_scan(total_rows),
+                    estimated_cost: self.cost_full_scan(&table_name, total_rows),
                     estimated_rows: total_rows,
                     post_filters: vec![],
                 });
@@ -322,7 +345,7 @@ impl QueryOptimizer {
                 scan_method: ScanMethod::FullScan {
                     table: table_name.clone(),
                 },
-                estimated_cost: self.cost_full_scan(total_rows),
+                estimated_cost: self.cost_full_scan(&table_name, total_rows),
                 estimated_rows: total_rows,
                 post_filters: vec![where_clause.clone()],
             });
@@ -346,13 +369,16 @@ impl QueryOptimizer {
             scan_method: ScanMethod::FullScan {
                 table: table_name.to_string(),
             },
-            estimated_cost: self.cost_full_scan(total_rows),
+            estimated_cost: self.cost_full_scan(table_name, total_rows),
             estimated_rows: total_rows,
             post_filters: vec![where_clause.clone()],
         });
 
         // Analyze WHERE clause for index opportunities
         self.analyze_where_clause(table_name, where_clause, params, &mut plans)?;
+
+        // 两列交集: 把 AND 里的等值条件摊平, 每一对都试一次
+        self.try_index_intersections(table_name, where_clause, params, &mut plans)?;
 
         // Ensure all index plans carry the full WHERE clause as post_filter.
         // For simple predicates (e.g., `col = 5`) the index scan covers the full
@@ -392,7 +418,8 @@ impl QueryOptimizer {
         }
 
         match expr {
-            // AND: Try to use most selective index, or intersect two indexes
+            // AND: 每个合取项各自试单列索引。两列的交集在 generate_candidate_plans 里
+            // 按摊平后的所有配对来试（try_index_intersections）
             Expr::BinaryOp {
                 left,
                 op: BinaryOperator::And,
@@ -403,9 +430,6 @@ impl QueryOptimizer {
 
                 // Try right operand
                 self.analyze_where_clause(table_name, right, params, plans)?;
-
-                // Try combining two indexes for intersection
-                self.try_index_intersection(table_name, left, right, params, plans)?;
             }
 
             // OR: Must evaluate all branches. A single-column PointQuery plan
@@ -627,31 +651,34 @@ impl QueryOptimizer {
             return Ok(());
         }
 
-        // Check if column index exists
-        if !self.db.column_indexes.contains_key(&index_name) {
+        // 探一次索引, 拿到这个值到底命中多少行 —— 这正是执行时要做的第一次查找
+        // （约 3 µs）, 比按统计估的准。此前的"基数"取的是 `approximate_entry_count()`
+        // （叶页数 × 每页上限, 是条目数而不是不同值的个数）, 一张 100 万行、1000 个
+        // 不同值的表算出等值查询命中 0 行、代价恒等于一次查找: 只要有索引就选它,
+        // 不管命中多少行。
+        let Some(index) = self.db.column_indexes.get(&index_name) else {
             return Ok(()); // No index available
-        }
-
-        // Get or estimate index statistics
-        let stats = self.get_index_stats(&index_name)?;
-        let estimated_rows = stats.estimate_point_query();
+        };
+        let probed = index.value().get_arc(&value);
+        drop(index);
+        let Ok(probed) = probed else {
+            return Ok(()); // 这个值查不了这个索引（类型对不上）, 交给扫描
+        };
+        let estimated_rows = probed.len();
+        let total_rows = self.estimate_table_size(table_name);
 
         // Selectivity guard: only use PointQuery when estimated rows < 5% of total.
         // Above this, FullScan (single sequential pass) is cheaper than
-        // individual LSM point lookups for each matching row.
-        // Also respects a minimum threshold to avoid rejecting PointQuery for tiny tables.
+        // individual lookups for each matching row.
         const PQ_SEL_DENOM: usize = 20; // 1/20 = 5% threshold
-        const MIN_EST_FOR_FULLSCAN: usize = 10; // always accept PointQuery for <10 estimated rows
-        if stats.total_rows > 0
-            && estimated_rows >= stats.total_rows / PQ_SEL_DENOM
-            && estimated_rows >= MIN_EST_FOR_FULLSCAN
-        {
+        if total_rows > 0 && estimated_rows >= total_rows / PQ_SEL_DENOM {
             return Ok(());
         }
 
+        let c = self.costs_for(table_name);
         // Calculate cost: index lookup + row fetch
-        let cost = self.cost_params.index_lookup_cost
-            + (estimated_rows as f64 * self.cost_params.lsm_point_read_cost);
+        let cost = Self::INDEX_PLAN_SAFETY
+            * (c.index_lookup_cost + (estimated_rows as f64 * c.lsm_point_read_cost));
 
         plans.push(QueryPlan {
             scan_method: ScanMethod::PointQuery {
@@ -697,9 +724,10 @@ impl QueryOptimizer {
         let range_fraction = Self::estimate_range_fraction(&start, &end);
         let estimated_rows = stats.estimate_range_query(range_fraction);
 
+        let c = self.costs_for(table_name);
         // Calculate cost: index range scan + row fetch
-        let cost = self.cost_params.index_lookup_cost * (estimated_rows as f64 * 0.1)
-            + (estimated_rows as f64 * self.cost_params.lsm_point_read_cost);
+        let cost = c.index_lookup_cost * (estimated_rows as f64 * 0.1)
+            + (estimated_rows as f64 * c.lsm_point_read_cost);
 
         plans.push(QueryPlan {
             scan_method: ScanMethod::RangeQuery {
@@ -726,90 +754,138 @@ impl QueryOptimizer {
     /// ## 示例
     /// - `id >= 100 AND id < 200` → `("id", 100, true, 200, false)`
     /// - `id > 100 AND id <= 200` → `("id", 100, false, 200, true)`
-    /// Try to create an index intersection plan for `AND` conditions.
-    /// If both sides of AND are simple `col = value` with column indexes,
-    /// intersect the row IDs from both indexes to reduce the result set.
-    fn try_index_intersection(
+    /// `AND` 里每一对 `列 = 值`（各有一个列索引）都是交集计划的候选。摊平之后按所有配对
+    /// 来试, 而不只是 AND 两侧各一项: `g1 = 7 AND g2 = 7 AND k = 3` 里真正小的是 `g1` 与
+    /// `k` 的交集（22 行）, 相邻的那一对 `g1`、`g2` 是 7,500 行。
+    fn try_index_intersections(
         &self,
         table_name: &str,
-        left: &Expr,
-        right: &Expr,
-        _params: &[crate::types::Value],
+        where_clause: &Expr,
+        params: &[crate::types::Value],
         plans: &mut Vec<QueryPlan>,
     ) -> Result<()> {
-        // Extract (column, value) from both sides of AND
-        let left_cv = Self::extract_eq_column_value(left);
-        let right_cv = Self::extract_eq_column_value(right);
-
-        if let (Some((col1, val1)), Some((col2, val2))) = (left_cv, right_cv) {
-            // Both sides are simple col = value — check for indexes on both
-            let idx1 = format!("{}.{}", table_name, col1);
-            let idx2 = format!("{}.{}", table_name, col2);
-
-            if col1 != col2
-                && self.db.column_indexes.contains_key(&idx1)
-                && self.db.column_indexes.contains_key(&idx2)
-            {
-                // Estimate: intersection is roughly the product of selectivities
-                let stats1 = self.get_index_stats(&idx1).unwrap_or(IndexStats {
-                    cardinality: 100,
-                    total_rows: 10000,
-                    size_bytes: 0,
-                    is_unique: false,
-                });
-                let stats2 = self.get_index_stats(&idx2).unwrap_or(IndexStats {
-                    cardinality: 100,
-                    total_rows: 10000,
-                    size_bytes: 0,
-                    is_unique: false,
-                });
-
-                let sel1 = stats1.selectivity();
-                let sel2 = stats2.selectivity();
-                let combined_sel = sel1 * sel2;
-                let estimated_rows = ((stats1.total_rows as f64) * combined_sel).max(1.0) as usize;
-
-                // Cost: two index lookups + intersection + row fetch
-                let cost = self.cost_params.index_lookup_cost * 2.0
-                    + (estimated_rows as f64 * self.cost_params.lsm_point_read_cost);
-
-                // Only use intersection if it's cheaper than a single index + full scan
-                // Heuristic: intersection estimated_rows < total_rows * 0.3
-                if estimated_rows < stats1.total_rows / 3 {
-                    plans.push(QueryPlan {
-                        scan_method: ScanMethod::IndexIntersection {
-                            table: table_name.to_string(),
-                            column1: col1,
-                            value1: val1,
-                            column2: col2,
-                            value2: val2,
-                        },
-                        estimated_cost: cost,
-                        estimated_rows,
-                        post_filters: vec![],
-                    });
-                }
+        let mut conjuncts = Vec::new();
+        Self::collect_eq_conjuncts(where_clause, params, &mut conjuncts);
+        for i in 0..conjuncts.len() {
+            for j in (i + 1)..conjuncts.len() {
+                let (col1, val1) = &conjuncts[i];
+                let (col2, val2) = &conjuncts[j];
+                self.try_index_intersection_pair(
+                    table_name,
+                    col1,
+                    val1.clone(),
+                    col2,
+                    val2.clone(),
+                    plans,
+                )?;
             }
         }
-
         Ok(())
     }
 
-    /// Extract (column_name, value) from a simple `col = literal` expression.
-    fn extract_eq_column_value(expr: &Expr) -> Option<(String, Value)> {
+    /// AND 树里的 `列 = 值` 合取项（`a = 1 AND (b = 2 AND c = 3)` → 三项）
+    fn collect_eq_conjuncts(
+        expr: &Expr,
+        params: &[crate::types::Value],
+        out: &mut Vec<(String, Value)>,
+    ) {
         if let Expr::BinaryOp {
+            left,
+            op: BinaryOperator::And,
+            right,
+        } = expr
+        {
+            Self::collect_eq_conjuncts(left, params, out);
+            Self::collect_eq_conjuncts(right, params, out);
+            return;
+        }
+        let Expr::BinaryOp {
             left,
             op: BinaryOperator::Eq,
             right,
         } = expr
-        {
-            if let Expr::Column(col) = left.as_ref() {
-                if let Expr::Literal(val) = right.as_ref() {
-                    return Some((col.clone(), val.clone()));
-                }
-            }
+        else {
+            return;
+        };
+        let (col, value) = match (left.as_ref(), right.as_ref()) {
+            (Expr::Column(c), other) => (c, Self::resolve_to_value(params, other)),
+            (other, Expr::Column(c)) => (c, Self::resolve_to_value(params, other)),
+            _ => return,
+        };
+        if let Some(v) = value {
+            out.push((col.clone(), v));
         }
-        None
+    }
+
+    /// 两列各查一次索引、取交集的计划
+    fn try_index_intersection_pair(
+        &self,
+        table_name: &str,
+        col1: &str,
+        val1: Value,
+        col2: &str,
+        val2: Value,
+        plans: &mut Vec<QueryPlan>,
+    ) -> Result<()> {
+        if col1 == col2 {
+            return Ok(());
+        }
+        let idx1 = format!("{}.{}", table_name, col1);
+        let idx2 = format!("{}.{}", table_name, col2);
+        // 两个值各命中多少行, 各探一次就知道。两次查找一个做完再做下一个: 同时拿着
+        // 两个索引的句柄, 落在同一个分片上时是自己跟自己抢锁
+        let Some(i1) = self.db.column_indexes.get(&idx1) else {
+            return Ok(());
+        };
+        let probed1 = i1.value().get_arc(&val1);
+        drop(i1);
+        let Some(i2) = self.db.column_indexes.get(&idx2) else {
+            return Ok(());
+        };
+        let probed2 = i2.value().get_arc(&val2);
+        drop(i2);
+        let (Ok(probed1), Ok(probed2)) = (probed1, probed2) else {
+            return Ok(());
+        };
+        let (rows1, rows2) = (probed1.len(), probed2.len());
+        let total_rows = self.estimate_table_size(table_name).max(1);
+        let smaller = rows1.min(rows2);
+        // 两个值互不相关时交集的期望大小; 真值不会超过两者的小者
+        let mut expected = if rows1 == 0 || rows2 == 0 {
+            0
+        } else {
+            ((rows1 as f64 * rows2 as f64 / total_rows as f64).ceil() as usize).clamp(1, smaller)
+        };
+
+        let c = self.costs_for(table_name);
+        // Cost: two index lookups + intersection + row fetch
+        let cost_of = |n: usize| {
+            Self::INDEX_PLAN_SAFETY
+                * (c.index_lookup_cost * 2.0 + (n as f64 * c.lsm_point_read_cost))
+        };
+        // 期望值说划算、上界（把较小的那一侧取完）说不划算: 两列相关时交集可以一直大到上界
+        // （`g1 = 7 AND g2 = 7`, 两列的值相同）。这时把交集真的数一遍, 按确切的行数定代价 ——
+        // 两个候选集都探到手了, 数一遍是线性的。
+        let scan_cost = self.cost_full_scan(table_name, total_rows);
+        if cost_of(expected) < scan_cost && cost_of(smaller) >= scan_cost {
+            expected = Self::intersection_len(&probed1, &probed2);
+        }
+        let cost = cost_of(expected);
+
+        plans.push(QueryPlan {
+            scan_method: ScanMethod::IndexIntersection {
+                table: table_name.to_string(),
+                column1: col1.to_string(),
+                value1: val1,
+                column2: col2.to_string(),
+                value2: val2,
+            },
+            estimated_cost: cost,
+            estimated_rows: expected,
+            post_filters: vec![],
+        });
+
+        Ok(())
     }
 
     fn try_extract_range_query(
@@ -995,7 +1071,8 @@ impl QueryOptimizer {
         let table_name = index_name.split('.').next().unwrap_or("unknown");
         let table_rows = self.estimate_table_size(table_name);
 
-        // Get real key count from BTree if available
+        // 条目数（≈ 行数）, 不是不同值的个数: B 树只按"叶页数 × 每页上限"估条目。
+        // 等值查询不用这个数估行数 —— `try_point_query_plan` 直接探索引。
         let cardinality = if let Some(idx) = self.db.column_indexes.get(index_name) {
             idx.value().entry_count().max(1)
         } else {
@@ -1014,19 +1091,65 @@ impl QueryOptimizer {
         Ok(stats)
     }
 
-    /// Estimate table size from LSM metadata
+    /// 表里有多少行。先看行数计数器（O(1)）; 没有时才按 LSM 元数据估 —— 列存的表
+    /// 不在 LSM 里, 那个估计是 0。
     fn estimate_table_size(&self, table_name: &str) -> usize {
         self.db
-            .estimate_table_row_count(table_name)
+            .fast_row_count(table_name)
+            .map(|c| c as usize)
+            .filter(|n| *n > 0)
+            .or_else(|| self.db.estimate_table_row_count(table_name).ok())
             .unwrap_or(1_000)
             .max(1) // Floor of 1 to avoid cost=0 for FullScan
     }
 
+    /// 两个候选集的交集有多少行 —— 与执行时交集的算法相同（第一个建集合, 过滤第二个）。
+    /// 集合按第一个候选集的大小一次分配, 哈希用 FxHasher: 默认的 SipHash 加上边插边扩容,
+    /// 7,500 + 7,500 个行号要 0.1 ms 以上, 比一条带 `LIMIT` 的扫描还久。
+    fn intersection_len(first: &[u64], second: &[u64]) -> usize {
+        type IdSet = std::collections::HashSet<
+            u64,
+            std::hash::BuildHasherDefault<crate::storage::lsm::columnar::FxHasher>,
+        >;
+        let mut set = IdSet::with_capacity_and_hasher(first.len(), Default::default());
+        set.extend(first.iter().copied());
+        second.iter().filter(|id| set.contains(id)).count()
+    }
+
+    /// 这张表的代价常数: 列存的表和行存的表各一组
+    fn costs_for(&self, table_name: &str) -> CostParameters {
+        if self.db.has_col_segment_store(table_name)
+            || self.db.columnar_sstables.contains_key(table_name)
+        {
+            CostParameters::column_store()
+        } else {
+            self.cost_params
+        }
+    }
+
     /// Calculate cost of full table scan
-    fn cost_full_scan(&self, total_rows: usize) -> f64 {
+    fn cost_full_scan(&self, table_name: &str, total_rows: usize) -> f64 {
+        let c = self.costs_for(table_name);
         // Sequential disk reads + predicate evaluation
-        (total_rows as f64 * self.cost_params.disk_read_cost)
-            + (total_rows as f64 * self.cost_params.predicate_eval_cost)
+        (total_rows as f64 * c.disk_read_cost) + (total_rows as f64 * c.predicate_eval_cost)
+    }
+
+    /// 按行号取回 `matches` 行, 与"把这条语句解析了、扫一遍表"相比是否明确更便宜。
+    ///
+    /// `Database::execute()` 对 `SELECT … FROM t WHERE col = value`（只有这一个条件、没有
+    /// 别的子句）有一条不经解析器的快路径（`try_fast_select`）: 列上有索引就查索引、按行号
+    /// 取回命中的行。它不走规划器, 所以用这里的选择与规划器保持一致 —— 此前它只看"命中
+    /// 是否超过 10,000", 与表的大小无关: 100 万行的表上命中 5,000 行的值照样逐行取
+    /// （20 ms 上下, 扫描是 6 ms）; 超过 10,000 行时改走的那条逐行过滤的扫描比没有索引时
+    /// 还慢 3 倍（命中 50,000 行: 33.5 ms 对 8.8 ms）。
+    ///
+    /// 另一条路的代价里算上解析这条语句的约 0.1 ms: 小表上的点查还是走快路径。
+    pub(crate) fn index_fetch_pays_over_parse(&self, table_name: &str, matches: usize) -> bool {
+        const PARSE_COST_MS: f64 = 0.1;
+        let total_rows = self.estimate_table_size(table_name);
+        let c = self.costs_for(table_name);
+        Self::INDEX_PLAN_SAFETY * (c.index_lookup_cost + matches as f64 * c.lsm_point_read_cost)
+            < self.cost_full_scan(table_name, total_rows) + PARSE_COST_MS
     }
 
     /// Estimate what fraction of rows fall in [start, end] based on value types.
@@ -1358,7 +1481,7 @@ impl QueryOptimizer {
             scan_method: ScanMethod::FullScan {
                 table: table_name.clone(),
             },
-            estimated_cost: self.cost_full_scan(total_rows),
+            estimated_cost: self.cost_full_scan(&table_name, total_rows),
             estimated_rows: 1,
             post_filters: stmt
                 .where_clause

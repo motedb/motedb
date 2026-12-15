@@ -2596,12 +2596,7 @@ impl Database {
             // 🚀 Columnar SSTable fast path: use columnar filtered scan instead of
             // per-row batch fetch. Much faster for low-selectivity filters.
             // NOTE: only use this when there is NO column index — the index path
-            // below (line ~1306) is O(log N + K) vs this full scan's O(N).
-            // EXCEPTION: for ColSegmentStore tables where the index matches many
-            // rows (high cardinality), per-row get() is extremely expensive
-            // (100K rows × lock+scan+decode). The columnar scan is a single-pass
-            // filter, much faster in that case. The index path below has a
-            // cardinality check that skips to this path when len > 1000.
+            // below is O(log N + K) vs this full scan's O(N).
             if !has_col_index && self.inner.columnar_sstables.contains_key(table_name) {
                 let col_types = schema.col_types();
                 let filter_pos = schema.get_column_position(col_name);
@@ -2654,50 +2649,18 @@ impl Database {
                 }
                 let row_ids_arc = index_ref.value().get_arc(&value)?;
 
-                // 🚀 High-cardinality redirect: for ColSegmentStore tables, when
-                // the index matches a very large row set, the batch row fetch
-                // (K sorted point reads) eventually loses to a single-pass
-                // columnar scan. Threshold aligned with the executor's index
-                // fast path (10000) so mid-selectivity filters (1K-10K
-                // matches) keep using the index: O(log N + K) targeted reads
-                // beat scanning the whole table (e.g. 1600 matches in a 1.6M
-                // row table: ~15ms index fetch vs ~180ms full scan).
-                if has_col_seg && row_ids_arc.len() > 10000 {
-                    if let Some(store) = self.inner.get_col_segment_store(table_name) {
-                        let col_types = schema.col_types();
-                        let filter_pos = schema.get_column_position(col_name);
-                        if let Some(fc) = filter_pos {
-                            let _ = store.flush_buffer();
-                            let out_pos: Vec<usize> = if is_star {
-                                (0..col_types.len()).collect()
-                            } else {
-                                select_part
-                                    .split(',')
-                                    .filter_map(|s| schema.get_column_position(s.trim()))
-                                    .collect()
-                            };
-                            let target = value.clone();
-                            let scanned = store.scan_projected_filtered(
-                                Some(fc),
-                                &out_pos,
-                                &move |fv: Option<&Value>| fv == Some(&target),
-                            );
-                            let column_names: Vec<String> = if is_star {
-                                schema.column_names()
-                            } else {
-                                select_part
-                                    .split(',')
-                                    .map(|s| s.trim().to_string())
-                                    .collect()
-                            };
-                            let rows: Vec<Vec<Value>> =
-                                scanned.into_iter().map(|(_, r)| r).collect();
-                            return Ok(Some(StreamingQueryResult::SelectReady {
-                                columns: column_names,
-                                rows,
-                            }));
-                        }
-                    }
+                // 🔑 取舍与规划器相同（`QueryOptimizer::index_fetch_pays_over_parse`）:
+                // 命中多到"按行号一行一行取"不再明确比扫描便宜时, 把语句交给完整的 SQL
+                // 路径 —— 那里规划器选扫描, 用的正是没有索引时的向量化扫描。此前这里只有
+                // "命中超过 10,000"一条线, 且与表的大小无关: 100 万行上命中 5,000 行的值
+                // 照样逐行取（20 ms 上下, 扫描 6 ms）; 超过 10,000 行时改走的那条逐行过滤的
+                // 扫描比没有索引时还慢 3 倍（命中 50,000 行: 33.5 ms 对 8.8 ms）。
+                if has_col_seg
+                    && !self
+                        .query_executor
+                        .index_fetch_pays_over_parse(table_name, row_ids_arc.len())
+                {
+                    return Ok(None);
                 }
 
                 // If index returns empty, the async pipeline may not have built it yet.
