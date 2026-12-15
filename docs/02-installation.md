@@ -237,6 +237,8 @@ let config = DBConfig {
 seconds (10 at the least) it runs a checkpoint when the WAL directory has
 grown to `max_wal_size_bytes`, or when the tables hold `max_segment_count`
 segments in total. The defaults are 16 MiB, 32 segments and 60 seconds.
+`wal_config.max_wal_size` is the same limit seen from the `WALConfig` side:
+the trigger is the smaller of the two.
 `None` switches it off — run `CHECKPOINT` yourself:
 
 ```rust

@@ -173,6 +173,23 @@ single segment where a fast path exists — on a table of one million rows
 table that is read a lot and written rarely, `VACUUM` brings it back to one
 segment.
 
+### How an index file is rewritten
+
+A column index and the postings of a full-text index are each one B-tree
+file: a page table at the front, the pages after it. A checkpoint, `close()`
+and `CREATE INDEX` rewrite such a file as a whole — into a temporary file
+next to it (`<name>.tmp`), synced, then renamed over the old one. A process
+killed during the rewrite leaves the old file or the new one, never a mix; a
+`.tmp` file left behind is removed the next time the index is opened. While
+a checkpoint runs there are briefly two copies of each index file on disk —
+plan for that space. When an index file is opened it is checked against the
+file's length; one that is shorter than its page table is rebuilt from the
+table. Before 0.18.7 the rewrite happened in place: a kill in the middle
+left an old page table over a new file, and after the reopen a column index
+reported "Page … not found in page table" while a full-text index answered
+`MATCH` with fewer rows, or none, without an error. Regression:
+`tests/test_index_crash_semantics.rs`.
+
 ### Dropping an index or a table
 
 `DROP INDEX` and `DROP TABLE` remove the index itself, its entry in the index

@@ -31,7 +31,11 @@ the examples below.
 Median of 5 runs for the last two (best 13.7 ms and 10.1 ms), 35–39 s over
 three runs for the first. A statement per row syncs the write-ahead log once per statement — the
 default durability level syncs before it acknowledges a write; one statement
-with many rows, and one call of `batch_insert_map`, sync once.
+with many rows, and one call of `batch_insert_map`, sync once. More threads
+do not change that: eight threads each inserting one row at a time reach
+about 300 rows per second under the default level. The figures per durability
+level, for one thread and eight, are in the
+[API reference](./14-api-reference.md#durabilitylevel).
 
 ## Basic Batch Insert
 

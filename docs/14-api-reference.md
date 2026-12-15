@@ -198,7 +198,8 @@ db.checkpoint()?;
 ```
 
 `checkpoint_full()` also rebuilds the indexes; it is the slower variant that
-`close()` uses to make sure the indexes are complete.
+`close()` uses to make sure the indexes are complete. A missing timestamp
+index is rebuilt from the table's data, whatever the table is stored as.
 
 ### close
 
@@ -267,9 +268,14 @@ println!("{} row(s)", outcome.rows_processed);
 ```
 
 The callback sees the column names and one row; return
-`Ok(StreamingControl::Break)` to stop early. The third argument caps the
-number of rows (`None` = no cap); `outcome.rows_processed` is how many rows
-the callback saw. The statement set is described in
+`Ok(StreamingControl::Break)` to stop early — the row it returns on counts as
+processed. The third argument caps the number of rows delivered (`None` = no
+cap; `0` delivers nothing). `outcome.rows_processed` is how many rows the
+callback saw. `outcome.has_more` says whether the statement had rows left to
+deliver: `true` when the cap or `max_result_rows` stopped it, `false` when
+the result ran out or the statement's own `LIMIT` did. With `ORDER BY` the
+callback gets the first rows of the sorted result, not the first rows the
+scan produced. The statement set is described in
 [SQL Operations](./03-sql-operations.md).
 
 
@@ -690,6 +696,11 @@ let end_ts = 1_640_995_200_000_000;    // 2022-01-01 00:00:00 UTC
 let row_ids = db.query_timestamp_range(start_ts, end_ts)?;
 ```
 
+Both bounds are inclusive and may be negative: timestamps before 1970 are
+indexed like any other, and a range that crosses the epoch — up to
+`i64::MIN..=i64::MAX` — returns every row in it. Before 0.18.7 such a range
+returned no rows.
+
 ## Statistics
 
 ### vector_index_stats
@@ -919,7 +930,7 @@ preset — `for_financial`, `for_general`, `for_testing`, `for_edge`,
 
 | Field | Default | Description |
 |---|---|---|
-| `wal_config` | group commit | `WALConfig`; `durability_level` is the part the engine reads |
+| `wal_config` | group commit | `WALConfig`; `durability_level` and `max_wal_size` are the parts the engine reads |
 | `num_partitions` | `4` | Number of write partitions; must be a power of two |
 | `lsm_config` | `LSMConfig::default()` | `memtable_size_limit` (4 MiB), bloom filter and SSTable compression settings |
 | `row_cache_size` | `Some(2000)` | Rows held in the row cache; `None` = 10,000 |
@@ -933,13 +944,18 @@ preset — `for_financial`, `for_general`, `for_testing`, `for_edge`,
 | `columnar_config` | `ColumnarConfig::default()` | Columnar store that `TIMESERIES` tables are written to |
 | `index_update_strategy` | `BatchOnly` | Which index kinds a write updates at once: `BatchOnly`, `Hybrid { realtime_index_types }`, `Realtime` |
 | `read_only`, `strict_clean_open` | `false` | Set by `open_readonly` and `open_shared_readonly`; leave them at the default |
-| `query_timeout_secs` | `Some(30)` | Not enforced — see below |
+| `query_timeout_secs` | `None` | Not enforced — see below |
 
 **Accepted, but not read by the engine in 0.18**: `query_timeout_secs` — no
 query is cancelled, there is no timeout error — and the `WALConfig` fields
-`wal_dir`, `max_wal_size` and `enable_compression`; the WAL always lives in
-`<database>/wal`. They are kept so that struct literals written against
-older releases keep compiling.
+`wal_dir` and `enable_compression`; the WAL always lives in
+`<database>/wal`, and its records are not compressed. They are kept so that
+struct literals written against older releases keep compiling. Opening a
+database with one of them set logs a warning through the `log` crate.
+
+`wal_config.max_wal_size` is read since 0.18.7. It is the same switch as
+`auto_checkpoint.max_wal_size_bytes`: a checkpoint runs once the WAL has
+grown to the smaller of the two. `0` leaves it to `auto_checkpoint`.
 
 ## WALConfig
 
@@ -956,6 +972,11 @@ pub struct WALConfig {
 `for_testing()` return the synchronous, group-commit, periodic (100 ms) and
 no-sync settings. The levels are explained under
 [DurabilityLevel](#durabilitylevel).
+
+Of the four fields the engine reads `durability_level` and `max_wal_size`
+(the checkpoint trigger, see [AutoCheckpointConfig](#autocheckpointconfig)).
+`wal_dir` and `enable_compression` are accepted and ignored; setting either
+to something other than the default logs a warning when the database opens.
 
 ## DurabilityLevel
 
@@ -982,6 +1003,23 @@ The default is `GroupCommit { max_batch_size: 1000, max_wait_us: 1000 }`.
 | `Periodic` | synced every `interval_ms` | up to `interval_ms` of writes |
 | `NoSync` | handed to the operating system only | whatever it has not written — tests and benchmarks |
 
+Throughput of single-row `INSERT` statements into one table, release build
+on an Apple M4 (`expected_throughput()` returns these numbers):
+
+| Level | 1 thread | 8 threads |
+|---|---|---|
+| `Synchronous` | ~260 rows/s | ~260 rows/s |
+| `GroupCommit` | ~270 rows/s | ~300 rows/s |
+| `Periodic { interval_ms: 100 }` | ~280,000 rows/s | ~170,000 rows/s |
+| `NoSync` | ~520,000 rows/s | ~280,000 rows/s |
+
+The two synchronous levels are bounded by one fsync per commit, so the
+numbers follow the disk more than the engine; `GroupCommit` does not merge
+concurrent committers on this machine. The other two levels do not wait for
+the disk, and the figures are an order of magnitude only. A multi-row
+`INSERT` is two to three orders of magnitude faster still
+([Batch Operations](./04-batch-operations.md)).
+
 ## AutoCheckpointConfig
 
 ```rust
@@ -994,7 +1032,10 @@ pub struct AutoCheckpointConfig {
 
 Every `min_interval_secs` seconds a checkpoint runs when the WAL directory
 has grown to `max_wal_size_bytes`, or the tables hold `max_segment_count`
-segments in total.
+segments in total. The size is checked no more often than once every 10
+seconds, so a smaller `min_interval_secs` has no effect. When
+`wal_config.max_wal_size` is smaller than `max_wal_size_bytes`, that value
+is the trigger.
 
 ---
 

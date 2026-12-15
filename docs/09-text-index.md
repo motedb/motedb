@@ -43,6 +43,13 @@ had every stored version indexed: `MATCH(content, 'alpha')` still found rows
 whose text had since been changed to `beta`. Regression:
 `tests/test_text_index_multisegment_semantics.rs`.
 
+An index file that is shorter than its page table — a rewrite cut short by a
+crash — is rebuilt from the table when it is opened. A full-text index that
+cannot be read while the database is open (a failing disk, a truncated file)
+makes the query fail with an error rather than return fewer rows. Before
+0.18.7 such a `MATCH` returned 0 rows and no error. Regression:
+`tests/test_index_crash_semantics.rs`.
+
 `DROP INDEX` removes the index together with its files, so an index created
 again under the same name starts empty. Before 0.18.7 the files stayed and the
 new index went on using the postings it had when they were last written: rows
@@ -129,19 +136,34 @@ Available options:
 
 ## Performance Metrics
 
-100,000 documents of 80 words each (43 MB of text, 8 million tokens), the
-whitespace tokenizer, 200 two-word `MATCH` queries that match about 150
-documents each. Release build on an Apple M4.
+100,000 documents of 80 words each (44 MB of text, 8 million tokens) drawn
+from a 10,000-word vocabulary with a skewed distribution, the whitespace
+tokenizer, 200 two-word `MATCH` queries that match about 220 documents each.
+Release build on an Apple M4.
 
 | | Latency p50 / p95 | `CREATE TEXT INDEX` | Index on disk |
 |---|---|---|---|
-| No text index: 20 of the queries, matched row by row | 480 ms / — | — | — |
-| With the index | 0.70 ms / 0.80 ms | 7.8 s | 610 MB |
+| No text index: 20 of the queries, matched row by row | 450 ms / 550 ms | — | — |
+| 0.18.6, with the index | 0.55 ms / 1.8 ms | 10 s | 800 MB |
+| 0.18.7, with the index | 0.58 ms / 1.9 ms | 7.5 s | 80 MB |
 
-The index takes much more disk than the text. Over three corpora of 100,000
-documents it was 14–16 times the size of the text — 570 MB for 37 MB, 610 MB
-for 44 MB, 2.0 GB for 137 MB — and 2.7 times (12 MB for 4.3 MB) on 10,000
-documents. Plan disk for it.
+The index used to take far more disk than the text: 14–16 times on three
+corpora of 100,000 documents (570 MB for 37 MB, 610 MB for 44 MB, 2.0 GB for
+137 MB) and 18 times on the corpus above. Since 0.18.7 it is about twice the
+text: 1.8 times here, 1.2 times on 4,000 documents and 1.3 times after a
+further tenth of the documents were added. Query latency is unchanged.
+
+What changed: a word's positions were fixed ten-byte records stored as one
+value per word, so a word that occurs more than about a hundred times had a
+value over the B-tree's 1 KB overflow threshold and took a whole 4 KB page.
+They are varints now — three bytes for a single occurrence — and a flush
+keeps only the overflow pages that a leaf still points to; it used to write a
+new overflow chain for every large value on every write and never reclaimed
+the old ones.
+
+A text index written by 0.18.7 holds the new position records. Do not open
+that database with 0.18.6 again: the old release reads them as the old
+layout, so phrase queries return wrong rows.
 
 ## Sorting and Filtering
 

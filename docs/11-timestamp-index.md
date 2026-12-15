@@ -87,7 +87,8 @@ let row_ids = db.query_timestamp_range(1_600_000_100_000_000, 1_600_000_500_000_
 ```
 
 Returns the ids of the rows in the range — for the table above, the 401 ids
-of rows 100 to 500.
+of rows 100 to 500. The bounds may be negative (timestamps before 1970), and
+a range that crosses the epoch returns its rows as well.
 
 ## Combining with a Filter on Another Column
 
