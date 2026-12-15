@@ -1533,11 +1533,39 @@ impl TextSegment {
 
 // ── Columnar SSTable ───────────────────────────────────────────────
 
+/// 段文件整个读进堆上的那一份。
+///
+/// `open` 为不超过 8 MiB 的文件直接读进来; 更大的文件留空, 由
+/// [`ColumnarSSTable::ensure_file_data_loaded`] 在第一次用到时补读 —— 几个线程可能同时
+/// 走到那一步（各自都看到还没加载）, 所以发布必须是原子的（`OnceLock::set`）: 只有一份
+/// 被发布, 其余的随返回值丢掉, 没有读者见过它们。
+///
+/// 🔴 此前这里是裸 `Vec` 加 `unsafe` 指针写的"再查一次、然后写" —— 与 `load_full_keys`
+/// 修复之前是同一种形状: 两个线程同时写入时, 后写的那个先 drop 旧值, 读到写了一半的
+/// 字段就把一段陈旧字节当成缓冲去释放（释放的是别的活对象, 之后读到的是垃圾）。
+/// 还没加载时解引用成空切片, 各处 `is_empty()` 的判断与以前的空 `Vec` 相同。
+#[derive(Default)]
+pub(crate) struct FileData(std::sync::OnceLock<Vec<u8>>);
+
+impl FileData {
+    fn loaded(data: Vec<u8>) -> Self {
+        Self(std::sync::OnceLock::from(data))
+    }
+}
+
+impl std::ops::Deref for FileData {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        self.0.get().map(std::vec::Vec::as_slice).unwrap_or(&[])
+    }
+}
+
 /// Read-only columnar SSTable backed by mmap.
 /// Column data is accessed via zero-copy slices into the mmap — no heap copies.
 pub struct ColumnarSSTable {
     pub path: PathBuf,
-    pub(crate) file_data: Vec<u8>,
+    pub(crate) file_data: FileData,
     #[allow(dead_code)]
     mmap: Option<Arc<Mmap>>,
     /// Read-only handle for lazy column reads. 🔑 pread (read_at) — &File,
@@ -1855,7 +1883,11 @@ impl ColumnarSSTable {
 
         Ok(Self {
             path,
-            file_data,
+            file_data: if file_data.is_empty() {
+                FileData::default()
+            } else {
+                FileData::loaded(file_data)
+            },
             mmap,
             file,
             header,
@@ -1890,8 +1922,7 @@ impl ColumnarSSTable {
     /// 🚀 Eagerly load file_data for lazy-load segments (file > threshold).
     /// Called when a segment is the only one (post-compaction) so that point
     /// queries and indexed lookups get pure pointer reads instead of seek+read.
-    /// Uses unsafe interior mutability — the only site left; `load_full_keys` /
-    /// `load_all_timestamps` publish through `OnceLock`.
+    ///
     /// Diagnostic: heap bytes resident in this SSTable's caches.
     /// Returns (file_data, keys_data, fence_keys). #[doc(hidden)]-level helper
     /// for memory-budget benchmarks; not part of the stable API.
@@ -1946,20 +1977,11 @@ impl ColumnarSSTable {
         if !ok {
             return Ok(());
         }
-        // Swap into file_data via unsafe interior mutability.
-        // 🔒 Race guard: another thread may have published between our
-        // is_empty() check and here. Overwriting would drop a Vec that
-        // concurrent readers may hold slices into (use-after-free). Only
-        // publish if still empty; the loser drops its own unpublished buffer,
-        // which no reader has ever seen (safe).
-        unsafe {
-            let sst: *const Self = self;
-            let sst_mut: *mut Self = sst as *mut Self;
-            if !(*sst_mut).file_data.is_empty() {
-                return Ok(()); // lost the race — our buf is dropped unpublished
-            }
-            (*sst_mut).file_data = buf;
-        }
+        // 🔴 原子发布（同 `load_full_keys`）: 同时走到这里的几个线程只有一份被发布, 其余的
+        // `set` 返回 Err, 自己那份随返回值丢掉 —— 没有读者见过它。此前是 `unsafe` 指针写的
+        // "再查一次、然后写": 两次之间没有原子性, 两个线程同时写入时后写的先 drop 掉先写
+        // 的那份（别的线程正读着它）, 或者读到写了一半的字段、把陈旧字节当成缓冲去释放。
+        let _ = self.file_data.0.set(buf);
         Ok(())
     }
 
@@ -2943,6 +2965,10 @@ pub struct ColumnarSSTableBuilder {
     // value i64::MIN, and f64::NAN collided with stored NaN).
     pub(crate) null_flags: Vec<Vec<bool>>,
     finished: bool,
+    /// 缓冲区里每个 key 最后一次出现的行号（同一个 key 有多个版本时最新的那个）。
+    /// 点查原来是在 `keys` 上从后往前线性找, 缓冲区里有几万行就扫几万行, 而且是在
+    /// 写锁里扫 —— 单行 INSERT 的主键检查每行都要来一次。
+    key_pos: std::collections::HashMap<u64, usize>,
     /// 🚀 compact_storage: finish() 时对 Fixed/Text 列也 zstd 压缩。
     /// 默认 false（O(1) 点查）。ColSegmentStore 从 DBConfig.compact_storage 传入。
     pub compact_storage: bool,
@@ -3038,6 +3064,7 @@ impl ColumnarSSTableBuilder {
             column_buffers: vec![Vec::new(); num_cols],
             null_flags: vec![Vec::new(); num_cols],
             finished: false,
+            key_pos: std::collections::HashMap::new(),
             compact_storage: false,
         }
     }
@@ -3064,8 +3091,22 @@ impl ColumnarSSTableBuilder {
                 .collect(),
             null_flags: self.null_flags.to_vec(),
             finished: false,
+            // 快照只用来写段文件, 不做点查
+            key_pos: std::collections::HashMap::new(),
             compact_storage: self.compact_storage,
         }
+    }
+
+    /// 缓冲区里 `key` 最新版本的位置; 不在缓冲区里为 `None`
+    #[inline]
+    pub(crate) fn position_of(&self, key: u64) -> Option<usize> {
+        self.key_pos.get(&key).copied()
+    }
+
+    /// 记下 `key` 这一次出现的位置（调用时这一行正在入队, 它的行号就是 `num_rows`）
+    #[inline]
+    fn index_key(&mut self, key: u64) {
+        self.key_pos.insert(key, self.num_rows);
     }
 
     /// Remove the first `n` rows (the flushed prefix) from the live buffer.
@@ -3137,25 +3178,32 @@ impl ColumnarSSTableBuilder {
             }
         }
         self.num_rows -= n;
+        // 剩下的行都往前挪了 n 格, 位置重算一遍（只在刷盘之后做, 剩下的行很少）
+        self.key_pos = self.keys.iter().enumerate().map(|(i, k)| (*k, i)).collect();
     }
 
     /// Estimated heap bytes consumed by this builder's buffers. Used to trigger
     /// flushes based on memory pressure rather than a fixed row count.
+    ///
+    /// 按"还留着多少"算, 不按 capacity: `drain_prefix` 只减 len、不还容量, 按
+    /// capacity 算的话缓冲区只要涨过阈值一次, 之后哪怕只剩一行也永远"满了" ——
+    /// 单行 INSERT / UPDATE / DELETE 每写一行就刷一次盘, 一行一个段文件, 段数
+    /// 一路上千（每行的主键检查要把这些段挨个找一遍）。
     pub fn buffered_bytes(&self) -> usize {
         let mut total = 0;
         // keys: u64 per row
-        total += self.keys.capacity() * 8;
+        total += self.keys.len() * 8;
         // timestamps: u64 per row
-        total += self.timestamps.capacity() * 8;
+        total += self.timestamps.len() * 8;
         // deleted: bool per row
-        total += self.deleted.capacity();
+        total += self.deleted.len();
         // column_buffers: raw bytes
         for buf in &self.column_buffers {
-            total += buf.capacity();
+            total += buf.len();
         }
         // null_flags: bool per row per column
         for flags in &self.null_flags {
-            total += flags.capacity();
+            total += flags.len();
         }
         total
     }
@@ -3174,6 +3222,7 @@ impl ColumnarSSTableBuilder {
         row: &[Value],
     ) -> Result<()> {
         self.keys.push(key);
+        self.index_key(key);
         self.timestamps.push(timestamp);
         self.deleted.push(deleted);
 
@@ -3366,6 +3415,7 @@ impl ColumnarSSTableBuilder {
         col_raw: &[&[u8]],
     ) -> Result<()> {
         self.keys.push(key);
+        self.index_key(key);
         self.timestamps.push(timestamp);
         self.deleted.push(deleted);
         for (col_idx, bytes) in col_raw.iter().enumerate() {
@@ -3407,6 +3457,7 @@ impl ColumnarSSTableBuilder {
         col_nulls: &[bool],
     ) -> Result<()> {
         self.keys.push(key);
+        self.index_key(key);
         self.timestamps.push(timestamp);
         self.deleted.push(deleted);
         for (col_idx, bytes) in col_raw.iter().enumerate() {
@@ -3443,6 +3494,7 @@ impl ColumnarSSTableBuilder {
         let row: Vec<Value> = row_format::decode(row_data, col_types)?;
 
         self.keys.push(key);
+        self.index_key(key);
         self.timestamps.push(timestamp);
         self.deleted.push(deleted);
 
@@ -3667,6 +3719,11 @@ impl ColumnarSSTableBuilder {
         // (key, timestamp, deleted, row) — preserve the deleted flag so a
         // tombstone's newest version stays a tombstone after rebuild.
         let mut kept_rows: Vec<(u64, u64, bool, Vec<Value>)> = Vec::with_capacity(keep.len());
+        // 每个变长列解析到哪儿了: (缓冲区里的位置, 行号)。`keep` 里的行号是递增的,
+        // 所以下一行从上一行停下的地方接着解析。原来每个值都从缓冲区开头重新找起,
+        // 变长列上找齐 n 行要 n² 步 —— 十几万行不带序的缓冲区（几个线程同时插入时
+        // 就是这样）一次刷盘要十几秒, 而且是在自动提交写锁里。
+        let mut cursors: Vec<(usize, usize)> = vec![(0, 0); self.column_tags.len()];
         for &i in &keep {
             let mut row = Vec::with_capacity(col_types.len());
             for (ci, tag) in self.column_tags.iter().enumerate() {
@@ -3739,8 +3796,8 @@ impl ColumnarSSTableBuilder {
                         // concatenated (NULL = len 0 + null_flags).
                         let buf = &self.column_buffers[ci];
                         let is_null = self.null_flags.get(ci).and_then(|f| f.get(i)) == Some(&true);
-                        let mut p = 0usize;
-                        let mut r = 0usize;
+                        let mut p = cursors[ci].0;
+                        let mut r = cursors[ci].1;
                         let mut found = None;
                         while p + 4 <= buf.len() {
                             let len =
@@ -3757,11 +3814,15 @@ impl ColumnarSSTableBuilder {
                                 } else {
                                     found = Some(Value::Null);
                                 }
+                                // 这一行读过了: 游标越过它, 下一行接着往下解析
+                                p += len;
+                                r += 1;
                                 break;
                             }
                             p += len;
                             r += 1;
                         }
+                        cursors[ci] = (p, r);
                         row.push(found.unwrap_or(Value::Null));
                     }
                     ColumnTypeTag::Blob => {
@@ -3769,8 +3830,8 @@ impl ColumnarSSTableBuilder {
                         // UTF-8 lossy conversion).
                         let buf = &self.column_buffers[ci];
                         let is_null = self.null_flags.get(ci).and_then(|f| f.get(i)) == Some(&true);
-                        let mut p = 0usize;
-                        let mut r = 0usize;
+                        let mut p = cursors[ci].0;
+                        let mut r = cursors[ci].1;
                         let mut found = None;
                         while p + 4 <= buf.len() {
                             let len =
@@ -3787,18 +3848,22 @@ impl ColumnarSSTableBuilder {
                                 } else {
                                     found = Some(Value::Null);
                                 }
+                                // 这一行读过了: 游标越过它, 下一行接着往下解析
+                                p += len;
+                                r += 1;
                                 break;
                             }
                             p += len;
                             r += 1;
                         }
+                        cursors[ci] = (p, r);
                         row.push(found.unwrap_or(Value::Null));
                     }
                     ColumnTypeTag::Vector => {
                         // Vector layout: [dim:u16][f32×dim] per row, concatenated.
                         let buf = &self.column_buffers[ci];
-                        let mut p = 0usize;
-                        let mut r = 0usize;
+                        let mut p = cursors[ci].0;
+                        let mut r = cursors[ci].1;
                         let mut found = None;
                         while p + 2 <= buf.len() {
                             let dim = u16::from_le_bytes([buf[p], buf[p + 1]]) as usize;
@@ -3823,18 +3888,22 @@ impl ColumnarSSTableBuilder {
                                 } else {
                                     found = Some(Value::Null);
                                 }
+                                // 这一行读过了: 游标越过它, 下一行接着往下解析
+                                p += dim * 4;
+                                r += 1;
                                 break;
                             }
                             p += dim * 4;
                             r += 1;
                         }
+                        cursors[ci] = (p, r);
                         row.push(found.unwrap_or(Value::Null));
                     }
                     ColumnTypeTag::Spatial => {
                         // Spatial layout: [escape len-prefix][bincode(Geometry)] per row.
                         let buf = &self.column_buffers[ci];
-                        let mut p = 0usize;
-                        let mut r = 0usize;
+                        let mut p = cursors[ci].0;
+                        let mut r = cursors[ci].1;
                         let mut found = None;
                         while p + 2 <= buf.len() {
                             let Some((len, width)) = ColumnarSSTable::spatial_prefix_read(buf, p)
@@ -3856,11 +3925,15 @@ impl ColumnarSSTableBuilder {
                                         Err(_) => found = Some(Value::Null),
                                     }
                                 }
+                                // 这一行读过了: 游标越过它, 下一行接着往下解析
+                                p += len;
+                                r += 1;
                                 break;
                             }
                             p += len;
                             r += 1;
                         }
+                        cursors[ci] = (p, r);
                         row.push(found.unwrap_or(Value::Null));
                     }
                 };
@@ -3869,6 +3942,7 @@ impl ColumnarSSTableBuilder {
         }
         // 4. Reset buffers and re-add the deduplicated rows.
         self.keys.clear();
+        self.key_pos.clear();
         self.timestamps.clear();
         self.deleted.clear();
         for b in self.column_buffers.iter_mut() {
@@ -4272,6 +4346,7 @@ impl ColumnarSSTableBuilder {
         self.finished = false;
         self.num_rows = 0;
         self.keys.clear();
+        self.key_pos.clear();
         self.timestamps.clear();
         self.deleted.clear();
         self.column_buffers = vec![Vec::new(); num_cols];
@@ -4615,5 +4690,231 @@ mod tests {
             h.join().unwrap();
         }
         assert_eq!(sst.debug_resident_bytes().1, n as usize * 8);
+    }
+
+    /// 超过 8 MiB 的段文件打开时整个文件的缓冲是空的, `ensure_file_data_loaded` 在第一次
+    /// 用到时补读。8 个线程同时触发这一步, 每个线程读到的都必须是文件里的那一份, 而且
+    /// 只发布一份。此前这里是 `unsafe` 指针写的"再查一次、然后写", 与 `load_full_keys`
+    /// 修复之前是同一种竞争（同时写入时后写的先 drop 掉先写的那份, 或者把陈旧字节当成
+    /// 缓冲去释放）。竞争本身要 ThreadSanitizer 才看得见, 整体赋值的那一种它也看不见 ——
+    /// 所以这条测试钉住的是结果, 不是竞争。
+    #[test]
+    fn concurrent_first_loads_publish_file_data_once() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("big.col.sst");
+        let col_types = vec![
+            ColumnType::Integer,
+            ColumnType::Integer,
+            ColumnType::Integer,
+        ];
+        // 每行 3 列 × 8 字节加 key、时间戳各 8 字节: 40 万行约 16 MB, 超过打开时整文件
+        // 读入的 8 MiB 阈值
+        let n = 400_000u64;
+        let mut builder = ColumnarSSTableBuilder::new(&path, col_types.clone());
+        for i in 0..n {
+            let row = vec![
+                Value::Integer(i as i64),
+                Value::Integer((i % 1000) as i64),
+                Value::Integer((i * 3) as i64),
+            ];
+            let encoded = crate::storage::row_format::encode(&row, &col_types).unwrap();
+            builder.add_row(i + 1, 1_000 + i, false, &encoded).unwrap();
+        }
+        builder.finish().unwrap();
+        let file_len = std::fs::metadata(&path).unwrap().len();
+        assert!(file_len > 8 * 1024 * 1024, "{file_len}");
+        let file_bytes = std::fs::read(&path).unwrap();
+
+        let sst = Arc::new(ColumnarSSTable::open(&path).unwrap());
+        assert!(
+            !sst.file_data_resident(),
+            "files over the threshold open without the whole-file buffer"
+        );
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|t| {
+                let sst = Arc::clone(&sst);
+                let barrier = Arc::clone(&barrier);
+                let want = file_bytes.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    sst.ensure_file_data_loaded().unwrap();
+                    assert!(sst.file_data_resident(), "thread {t}");
+                    let got = sst.read_bytes_at(0, want.len()).unwrap().into_owned();
+                    assert_eq!(&*got, &*want, "thread {t}: whole-file buffer");
+                    let col = sst.read_fixed_i64(1).unwrap();
+                    for i in [0usize, 1, 12_345, 399_999] {
+                        assert_eq!(
+                            col.get_i64(i),
+                            Some((i as u64 % 1000) as i64),
+                            "thread {t}: column 1 row {i}"
+                        );
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let (file_data, _, _) = sst.debug_resident_bytes();
+        assert_eq!(
+            file_data, file_len as usize,
+            "exactly one copy is published"
+        );
+    }
+}
+
+#[cfg(test)]
+mod write_buffer_tests {
+    use super::*;
+
+    fn rows(b: &ColumnarSSTableBuilder, keys: &[u64]) -> Vec<Option<usize>> {
+        keys.iter().map(|k| b.position_of(*k)).collect()
+    }
+
+    /// 缓冲区里每个 key 记的是它最后一次出现的位置; 刷盘去掉前缀之后位置跟着挪
+    #[test]
+    fn key_positions_follow_appends_and_drains() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut b =
+            ColumnarSSTableBuilder::new(dir.path().join("b.sst"), vec![ColumnType::Integer]);
+        for k in [5u64, 9, 5, 3] {
+            b.add_values(k, 1, false, &[crate::types::Value::Integer(1)])
+                .unwrap();
+        }
+        assert_eq!(rows(&b, &[5, 9, 3, 7]), [Some(2), Some(1), Some(3), None]);
+        b.drain_prefix(2);
+        assert_eq!(rows(&b, &[5, 9, 3]), [Some(0), None, Some(1)]);
+        b.add_values(9, 1, true, &[crate::types::Value::Integer(1)])
+            .unwrap();
+        assert_eq!(rows(&b, &[5, 9, 3]), [Some(0), Some(2), Some(1)]);
+        b.drain_prefix(100);
+        assert_eq!(rows(&b, &[5, 9, 3]), [None, None, None]);
+        b.add_values(3, 1, false, &[crate::types::Value::Integer(1)])
+            .unwrap();
+        assert_eq!(rows(&b, &[3]), [Some(0)]);
+    }
+
+    /// 不带序、有重复 key 的缓冲区重建之后: key 有序、各剩最新的一个版本, 墓碑留着,
+    /// 每一种列类型的值都是最新版本的那一个
+    #[test]
+    fn unsorted_buffer_rebuild_keeps_the_newest_version_of_every_column() {
+        use crate::types::{ArcBytes, Date, Geometry, Point, Timestamp};
+        let col_types = vec![
+            ColumnType::Integer,
+            ColumnType::Float,
+            ColumnType::Boolean,
+            ColumnType::Timestamp,
+            ColumnType::Text,
+            ColumnType::Tensor(3),
+            ColumnType::Spatial,
+            ColumnType::Blob,
+            ColumnType::Date,
+        ];
+        let row = |n: i64, text: &str| -> Vec<Value> {
+            vec![
+                Value::Integer(n),
+                Value::Float(n as f64 / 2.0),
+                Value::Bool(n % 2 == 0),
+                Value::Timestamp(Timestamp::from_micros(n)),
+                Value::Text(text.into()),
+                Value::Vector(crate::types::ArcVec::new(vec![n as f32, 0.5, -1.0])),
+                Value::Spatial(Box::new(Geometry::Point(Point::new(n as f64, 1.0)))),
+                Value::Blob(ArcBytes::new(vec![n as u8, 255])),
+                Value::Date(Date::from_days(n as i32)),
+            ]
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("u.sst");
+        let mut b = ColumnarSSTableBuilder::new(&path, col_types.clone());
+        // 乱的顺序; 同一个 key 出现两次; 5 被后来的墓碑盖住
+        let script: [(u64, i64, &str, bool); 8] = [
+            (9, 1, "nine-old", false),
+            (3, 2, "three-old", false),
+            (7, 3, "seven", false),
+            (9, 4, "nine-new", false),
+            (5, 5, "five", false),
+            (5, 6, "five-deleted", true),
+            (3, 7, "three-new", false),
+            (1, 8, "one", false),
+        ];
+        for (k, n, text, deleted) in script {
+            b.add_values(k, n as u64, deleted, &row(n, text)).unwrap();
+        }
+        b.dedup_keys_newest_wins();
+        assert_eq!(b.keys, [1, 3, 5, 7, 9]);
+        b.finish().unwrap();
+
+        let sst = ColumnarSSTable::open(&path).unwrap();
+        sst.load_full_keys().unwrap();
+        assert_eq!(sst.num_rows, 5);
+        // 墓碑: 这一行在段里标着删除, 旧版本的值读不出来
+        assert!(sst.row_map.is_deleted(sst.find_row_by_key(5).unwrap()));
+        assert!(sst.get_row(5, &col_types).is_none());
+        for (k, n, text) in [
+            (9u64, 4i64, "nine-new"),
+            (3, 7, "three-new"),
+            (7, 3, "seven"),
+            (1, 8, "one"),
+        ] {
+            let i = sst.find_row_by_key(k).unwrap();
+            assert_eq!(sst.read_fixed_i64(0).unwrap().get_i64(i), Some(n));
+            assert_eq!(
+                sst.read_fixed_f64(1).unwrap().get_f64(i),
+                Some(n as f64 / 2.0)
+            );
+            assert_eq!(sst.read_fixed_i64(2).unwrap().get_bool(i), Some(n % 2 == 0));
+            assert_eq!(sst.read_fixed_i64(3).unwrap().get_i64(i), Some(n));
+            assert_eq!(sst.read_text_at(4, i).unwrap(), Some(text.to_string()));
+            assert_eq!(
+                sst.read_vector_at(5, i).unwrap(),
+                Some(vec![n as f32, 0.5, -1.0])
+            );
+            assert_eq!(
+                sst.read_binary(7).unwrap().get_bytes(i),
+                Some(&[n as u8, 255][..])
+            );
+            assert_eq!(sst.read_fixed_i64(8).unwrap().get_i64(i), Some(n));
+        }
+        let spatial = sst.read_spatial(6).unwrap();
+        let mut xs: Vec<(u64, f64)> = spatial
+            .iter()
+            .map(|(rid, g)| match g {
+                Geometry::Point(p) => (*rid, p.x),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        xs.sort_by_key(|(rid, _)| *rid);
+        assert_eq!(xs.len(), 4);
+        assert_eq!(
+            xs.iter().map(|(_, x)| *x as i64).collect::<Vec<_>>(),
+            [8, 7, 3, 4]
+        );
+    }
+
+    /// 占用的字节按还留着的行算, 不按 capacity
+    #[test]
+    fn buffered_bytes_counts_what_is_still_buffered() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut b = ColumnarSSTableBuilder::new(
+            dir.path().join("b.sst"),
+            vec![ColumnType::Integer, ColumnType::Text],
+        );
+        let text = crate::types::Value::Text("x".repeat(4096).into());
+        for k in 0..3_000u64 {
+            b.add_values(
+                k,
+                1,
+                false,
+                &[crate::types::Value::Integer(1), text.clone()],
+            )
+            .unwrap();
+        }
+        assert!(b.buffered_bytes() > 8 * 1024 * 1024);
+        b.drain_prefix(2_999);
+        // 只剩一行: 涨到 12 MB 时的容量还在, 但算出来只有这一行的字节
+        assert!(b.buffered_bytes() < 8 * 1024, "{}", b.buffered_bytes());
+        b.drain_prefix(100);
+        assert_eq!(b.buffered_bytes(), 0);
     }
 }

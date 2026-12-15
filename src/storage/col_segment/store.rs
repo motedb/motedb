@@ -1351,7 +1351,7 @@ impl ColSegmentStore {
         // snapshotted lock-free.
         let segs = if self.buffered_count.load(Ordering::Relaxed) > 0 {
             let buf = self.write_buf.lock();
-            if let Some(idx) = buf.keys.iter().rposition(|&k| k == key) {
+            if let Some(idx) = buf.position_of(key) {
                 // Found in buffer — newest version (rposition = last occurrence).
                 // If deleted, return None.
                 if buf.deleted[idx] {
@@ -1416,7 +1416,7 @@ impl ColSegmentStore {
         // only zeroed inside the drain+publish critical section.
         let segs = if self.buffered_count.load(Ordering::Relaxed) > 0 {
             let buf = self.write_buf.lock();
-            if let Some(idx) = buf.keys.iter().rposition(|&k| k == key) {
+            if let Some(idx) = buf.position_of(key) {
                 if buf.deleted[idx] {
                     return None;
                 }
@@ -1460,7 +1460,7 @@ impl ColSegmentStore {
         // (see get()).
         let segs = if self.buffered_count.load(Ordering::Relaxed) > 0 {
             let buf = self.write_buf.lock();
-            if let Some(idx) = buf.keys.iter().rposition(|&k| k == key) {
+            if let Some(idx) = buf.position_of(key) {
                 if buf.deleted[idx] {
                     return None;
                 }
