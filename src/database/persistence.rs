@@ -692,6 +692,21 @@ impl MoteDB {
         // the early return would silently discard the rebuilt state.
         self.flush_all_indexes()?;
 
+        // 🔴 0.18.7: 时间索引文件丢了（或者从没建过）而库里有带 TIMESTAMP 列的表时, 重建要
+        // 放在下面的"没有待处理的写入就整体早退"之前, 也不能因为后台建索引的流水线在跑
+        // 就跳过。重开之后什么都还没写的时候 checkpoint_full（关库走的也是它）在那里
+        // 早退, 丢掉的时间索引永远补不回来, `query_timestamp_range` 此后查不到任何一行。
+        // 索引文件在的时候照旧走后面的增量重建（只有那时候才需要扫时间列）。
+        if rebuild_indexes && self.timestamp_index.get_if_init().is_none() {
+            // 时间索引的锁不在后台建索引线程的手里; 它手上剩下的批次先等它做完, 与下面
+            // 增量重建之前的等待是同一个理由。
+            if self.has_pending_index_batches() {
+                self.wait_for_indexes_ready_timeout(std::time::Duration::from_secs(10));
+            }
+            self.rebuild_timestamp_index()?;
+            self.flush_all_indexes()?;
+        }
+
         let pending_before = self.pending_updates.load(Ordering::Acquire);
         if pending_before == 0 {
             let wal_dir = self.path.join("wal");

@@ -126,8 +126,11 @@ impl MoteDB {
         // Get max indexed timestamp to avoid reprocessing (0 when the lazy
         // index was never materialized — full scan indexes everything).
         let ts_handle = self.timestamp_index.get_if_init();
-        let max_indexed_ts = match &ts_handle {
-            Some(idx) => idx.read().max_key()?.unwrap_or(0),
+        // 🔴 0.18.7: 要补进索引的最小时间戳。索引文件已经在（哪怕它现在是空的）就只补
+        // 比它里面最大的那个更新的; 从来没建过就全部补。此前两种情况都写成 `> max`，
+        // 没建过时 `max` 取 0，恰好等于纪元（0 微秒）的行被漏掉。
+        let min_ts_to_index: u64 = match &ts_handle {
+            Some(idx) => idx.read().max_key()?.unwrap_or(0).saturating_add(1),
             None => 0,
         };
 
@@ -145,6 +148,30 @@ impl MoteDB {
                 .iter()
                 .position(|c| matches!(c.col_type, crate::types::ColumnType::Timestamp));
 
+            // 🔴 0.18.7: ColSegmentStore 的表按段读时间列（每个 key 取最新版本、跳过
+            // 墓碑）。此前重建只认 `columnar_sstables` 里"整张表一段"的那份旧视图，
+            // 多段的表落到下面的 LSM 扫描上 —— 而列存表的行不在 LSM 里。时间索引文件
+            // 丢了（或者坏了）之后重开再 checkpoint，多段的列存表一行也重建不出来，
+            // `query_timestamp_range` 此后一直查不到它们。
+            // 表的存储是按需建立的（重开之后还没有语句碰过它时, 登记表里没有它的条目）:
+            // 这里取不到就按盘上的段建一个, 不合并。
+            if let Ok(store) = self.get_or_create_col_segment_store(&table_name, &[]) {
+                if let Some(ts_pos) = first_ts_col {
+                    let _ = store.flush_buffer();
+                    let col = schema.columns[ts_pos].position;
+                    for (key, row) in store.scan_projected_filtered(None, &[col], &|_| true) {
+                        if let Some(crate::types::Value::Timestamp(ts)) = row.first() {
+                            let ts_micros = ts.as_micros_u64();
+                            if ts_micros >= min_ts_to_index {
+                                let row_id = (key & 0xFFFFFFFF) as RowId;
+                                entries_to_index.push((ts_micros, row_id));
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+
             // 🚀 Columnar fast path: read timestamps directly from FixedSegment
             if let Some(col_sst) = self.columnar_sstables.get(&table_name) {
                 if let Some(ts_pos) = first_ts_col {
@@ -156,7 +183,7 @@ impl MoteDB {
                                 continue;
                             }
                             if let Some(ts_micros) = seg.get_i64(i) {
-                                if ts_micros as u64 > max_indexed_ts {
+                                if ts_micros as u64 >= min_ts_to_index {
                                     let row_id = (col_sst.row_map.key(i) & 0xFFFFFFFF) as RowId;
                                     entries_to_index.push((ts_micros as u64, row_id));
                                 }
@@ -203,7 +230,7 @@ impl MoteDB {
                 if let Ok(row) = crate::storage::row_format::decode(&data_bytes, &col_types) {
                     if let Some(crate::types::Value::Timestamp(ts)) = row.get(ts_pos) {
                         let ts_micros = ts.as_micros_u64();
-                        if ts_micros > max_indexed_ts {
+                        if ts_micros >= min_ts_to_index {
                             entries_to_index.push((ts_micros, row_id));
                         }
                     }
@@ -275,18 +302,60 @@ impl MoteDB {
         // 1. Query from persisted index (flushed data). P1 lazy: an
         // uninitialized index holds no rows — query without materializing.
         let index_start = std::time::Instant::now();
-        let start_u64 = start as u64;
-        let end_u64 = end as u64;
-        let index_results: Vec<(u64, RowId)> = match self.timestamp_index.get_if_init() {
-            None => Vec::new(),
-            Some(idx) => {
-                if let Some(lim) = limit {
-                    idx.read().range_with_limit(&start_u64, &end_u64, lim)?
-                } else {
-                    idx.read().range(&start_u64, &end_u64)?
+        // 🔴 索引的键是非负的微秒（`Timestamp::as_micros_u64` 把纪元之前的时间戳一律记在
+        // 0 上）。此前两端直接 `as u64`: 起点为负时变成一个比终点还大的无符号数, 索引里
+        // 什么也查不到 —— `query_timestamp_range(i64::MIN, i64::MAX)` 这个"全部"的写法
+        // 返回 0 行, 任何横跨纪元的范围也是。现在:
+        //   - 两端夹到 0 以上再查;
+        //   - 范围里含着纪元（0 这个键）时, 记在 0 上的那些候选行逐个取回、按真实的
+        //     时间戳核对 —— 纪元之前的时间戳在索引里分不出先后, 也和恰好等于 0 的分不开,
+        //     不核对就会把范围之外的行也算进来。
+        let lo = start.max(0) as u64;
+        let hi = end.max(0) as u64;
+        let mut index_results: Vec<(u64, RowId)> = if start > end {
+            Vec::new()
+        } else {
+            match self.timestamp_index.get_if_init() {
+                None => Vec::new(),
+                Some(idx) => {
+                    let guard = idx.read();
+                    if start >= 0 {
+                        match limit {
+                            Some(lim) => guard.range_with_limit(&lo, &hi, lim)?,
+                            None => guard.range(&lo, &hi)?,
+                        }
+                    } else {
+                        // 记在 0 上的全部取出来核对; 之后的键照常按范围取
+                        let mut out = guard.range(&0, &0)?;
+                        if hi >= 1 {
+                            match limit {
+                                Some(lim) => {
+                                    let rest = lim.saturating_sub(out.len());
+                                    if rest > 0 {
+                                        out.extend(guard.range_with_limit(&1, &hi, rest)?);
+                                    }
+                                }
+                                None => out.extend(guard.range(&1, &hi)?),
+                            }
+                        }
+                        out
+                    }
                 }
             }
         };
+        // 范围里含着 0 这个键（起点不晚于纪元）: 记在 0 上的候选行逐个核对
+        if start <= 0 && start <= end {
+            index_results.retain(|(key, row_id)| {
+                if *key != 0 {
+                    return true;
+                }
+                match self.row_timestamp_of(*row_id) {
+                    // 行已经不在了: 索引里留下的条目不再返回
+                    None => false,
+                    Some(ts) => ts >= start && ts <= end,
+                }
+            });
+        }
         let mut result_ids: Vec<RowId> = index_results
             .into_iter()
             .map(|(_, row_id)| row_id)
@@ -326,6 +395,33 @@ impl MoteDB {
         };
 
         Ok((result_ids, profile))
+    }
+
+    /// 一个 row_id 当前行里的第一个时间戳（与写入索引时取的是同一个值）。row_id 不带表名,
+    /// 逐个带 TIMESTAMP 列的表去找。找不到（行已删除）返回 `None`。
+    fn row_timestamp_of(&self, row_id: RowId) -> Option<i64> {
+        let tables = self.table_registry.list_tables().ok()?;
+        for table in tables {
+            let has_ts = self
+                .table_registry
+                .get_table(&table)
+                .map(|s| {
+                    s.columns
+                        .iter()
+                        .any(|c| matches!(c.col_type, crate::types::ColumnType::Timestamp))
+                })
+                .unwrap_or(false);
+            if !has_ts {
+                continue;
+            }
+            if let Ok(Some(row)) = self.get_table_row(&table, row_id) {
+                return row.iter().find_map(|v| match v {
+                    crate::types::Value::Timestamp(ts) => Some(ts.as_micros()),
+                    _ => None,
+                });
+            }
+        }
+        None
     }
 
     /// Scan LSM MemTable with profiling

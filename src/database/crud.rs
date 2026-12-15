@@ -1949,6 +1949,11 @@ impl MoteDB {
     /// }
     /// println!("Total rows: {}", count);
     /// ```
+    ///
+    /// 行在 LSM 里的表按 LSM 的批次给; 列存（ColSegmentStore）的表按段流式读（key
+    /// 升序、每个 key 的最新版本、跳过墓碑 —— 与 [`Self::scan_table_rows_streaming`]
+    /// 同一批行）, 每批 `batch_size` 行, 最后一批可以更短。`batch_size` 为 0 时列存的表
+    /// 把剩下的行放在一个批次里。
     pub fn scan_table_rows_batched(
         &self,
         table_name: &str,
@@ -1957,6 +1962,23 @@ impl MoteDB {
         ensure_open!(self);
         // Get table schema first (validates table exists)
         let schema = self.table_registry.get_table(table_name)?;
+
+        // 🔴 0.18.7: 列存（ColSegmentStore）的表按段流式读, 再切成批。此前这类表也去
+        // 查 LSM —— 它们的行不在 LSM 里, 迭代器一个批次都不给（与
+        // `scan_table_rows_streaming` 对同一张表的结果不一致）。
+        if self.col_segment_stores.contains_key(table_name)
+            || self.columnar_sstables.contains_key(table_name)
+        {
+            return Ok(TableRowBatchedIterator {
+                lsm_iter: None,
+                stream: Some(self.scan_table_rows_streaming(table_name)?),
+                batch_size,
+                pending_err: None,
+                _table_name: table_name.to_string(),
+                col_types: None,
+                fixed_count: 0,
+            });
+        }
 
         // Use LSM batched scan
         let table_prefix = self.compute_table_prefix(table_name);
@@ -1968,7 +1990,10 @@ impl MoteDB {
             .scan_range_batched(start_key, end_key, batch_size)?;
 
         Ok(TableRowBatchedIterator {
-            lsm_iter,
+            lsm_iter: Some(lsm_iter),
+            stream: None,
+            batch_size,
+            pending_err: None,
             _table_name: table_name.to_string(),
             col_types: Some(schema.col_types().to_vec()),
             fixed_count: crate::storage::row_format::compute_fixed_count(schema.col_types()),
@@ -4403,7 +4428,13 @@ impl MoteDB {
 ///
 /// 每次返回一批行数据，避免一次性加载全部数据到内存。
 pub struct TableRowBatchedIterator {
-    lsm_iter: crate::storage::lsm::LSMBatchedIterator,
+    /// LSM 的批量扫描（行在 LSM 里的表）; 列存的表为 `None`。
+    lsm_iter: Option<crate::storage::lsm::LSMBatchedIterator>,
+    /// 列存的表: 流式扫描, 每次从它取 `batch_size` 行（0 = 剩下的全部一行一批）。
+    stream: Option<TableRowStreamingIterator>,
+    batch_size: usize,
+    /// 流式扫描里遇到的错误: 先把已经取到的这一批交出去, 下一次调用再报它。
+    pending_err: Option<crate::error::MoteDBError>,
     _table_name: String,
     col_types: Option<Vec<crate::types::ColumnType>>,
     fixed_count: usize,
@@ -4413,7 +4444,34 @@ impl Iterator for TableRowBatchedIterator {
     type Item = Result<Vec<(RowId, Row)>>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        match self.lsm_iter.next() {
+        if self.stream.is_some() {
+            if let Some(e) = self.pending_err.take() {
+                return Some(Err(e));
+            }
+            let it = self.stream.as_mut().unwrap();
+            let mut batch: Vec<(RowId, Row)> = Vec::new();
+            while self.batch_size == 0 || batch.len() < self.batch_size {
+                match it.next() {
+                    Some(Ok(item)) => batch.push(item),
+                    Some(Err(e)) => {
+                        // 已经取到的行先交出去, 错误留给下一次调用
+                        self.pending_err = Some(e);
+                        break;
+                    }
+                    None => {
+                        self.stream = None;
+                        break;
+                    }
+                }
+            }
+            return if !batch.is_empty() {
+                Some(Ok(batch))
+            } else {
+                // 手头没有行可交: 错误这一次就交出去（流还留着, 下一次接着读）
+                self.pending_err.take().map(Err)
+            };
+        }
+        match self.lsm_iter.as_mut()?.next() {
             Some(Ok(batch)) => {
                 let mut result = Vec::with_capacity(batch.len());
 
