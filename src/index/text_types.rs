@@ -263,6 +263,50 @@ pub struct DerivedPairs {
     pub max_tf: u16,
 }
 
+/// 词位置一段（section）新格式的开头。旧格式的段以"这一段里的文档数"（u32 小端）开头;
+/// 把这四个字节按旧格式读是 0x5053_5A02 ≈ 13.5 亿篇文档 —— 一段里不可能有这么多, 所以
+/// 新旧两种段可以在同一块里按顺序混着放、各自认得出。
+///
+/// 🔴 旧格式每个 (词, 文档) 固定 10 字节起（文档号差 4、个数 2、每个位置差再 4）, 而
+/// 位置是按词整块存放的: 一篇文档里出现一次就是 10 字节, 是倒排表本身的 5 倍, 整个
+/// 全文索引落盘体积的大头。varint 之后常见的情形是 3 字节。
+pub const POSITIONS_SECTION_MAGIC: [u8; 4] = [0x02, 0x5A, 0x53, 0x50];
+
+/// LEB128: 每字节 7 位, 最高位表示后面还有
+#[inline]
+fn push_uvarint(buf: &mut Vec<u8>, mut v: u32) {
+    loop {
+        let mut byte = (v & 0x7F) as u8;
+        v >>= 7;
+        if v != 0 {
+            byte |= 0x80;
+        }
+        buf.push(byte);
+        if v == 0 {
+            return;
+        }
+    }
+}
+
+/// 读一个 [`push_uvarint`] 写下的值, 返回 (值, 用掉的字节数)。越界、超过 5 个字节、
+/// 或者第 5 个字节带着超出 u32 的位, 都返回 `None`。
+#[inline]
+fn read_uvarint(data: &[u8], offset: usize) -> Option<(u32, usize)> {
+    let mut result: u32 = 0;
+    for used in 1..=5 {
+        let byte = *data.get(offset.checked_add(used - 1)?)?;
+        // 第 5 个字节只能带最高的 4 位: 再多就放不进 u32 了
+        if used == 5 && byte > 0x0F {
+            return None;
+        }
+        result |= ((byte & 0x7F) as u32) << (7 * (used - 1));
+        if byte & 0x80 == 0 {
+            return Some((result, used));
+        }
+    }
+    None
+}
+
 pub struct PostingList {
     /// Document IDs (Roaring Bitmap for 90%+ compression)
     doc_ids: RoaringBitmap,
@@ -744,47 +788,53 @@ impl PostingList {
         self.doc_ids.is_empty()
     }
 
-    /// Serialize positions for a subset of clean doc_ids.
-    /// Format: [num_docs(4)] then per doc: [doc_id_delta(4) num_pos(2) pos_deltas...]
+    /// Serialize positions for a subset of clean doc_ids — one self-contained
+    /// section in the varint format (see [`POSITIONS_SECTION_MAGIC`]).
+    ///
+    /// ```text
+    /// [magic: 4 bytes]
+    /// [num_docs: uvarint]
+    /// per doc: [doc_id_delta: uvarint] [num_pos: uvarint] [pos_deltas: uvarint...]
+    /// ```
+    ///
     /// Returns None if no positions are available.
     pub fn serialize_positions_for(&self, clean_doc_ids: &[u32]) -> Option<Vec<u8>> {
         let pos_map = self.positions.as_ref()?;
-        let mut buf = Vec::new();
-        buf.extend_from_slice(&0u32.to_le_bytes()); // count placeholder
-
+        let mut body = Vec::new();
         let mut count = 0u32;
         let mut prev_doc_id = 0u32;
         for &doc_id in clean_doc_ids {
             if let Some(pos_list) = pos_map.get(&(doc_id as u64)) {
-                let delta = doc_id.saturating_sub(prev_doc_id);
+                push_uvarint(&mut body, doc_id.saturating_sub(prev_doc_id));
                 prev_doc_id = doc_id;
-                buf.extend_from_slice(&delta.to_le_bytes());
-                buf.extend_from_slice(&(pos_list.len() as u16).to_le_bytes());
+                push_uvarint(&mut body, pos_list.len() as u32);
                 let mut prev_pos = 0u32;
                 for &pos in pos_list {
-                    let pd = pos.saturating_sub(prev_pos);
+                    push_uvarint(&mut body, pos.saturating_sub(prev_pos));
                     prev_pos = pos;
-                    buf.extend_from_slice(&pd.to_le_bytes());
                 }
                 count += 1;
             }
         }
 
-        buf[0..4].copy_from_slice(&count.to_le_bytes());
-        if count > 0 {
-            Some(buf)
-        } else {
-            None
+        if count == 0 {
+            return None;
         }
+        let mut buf = Vec::with_capacity(4 + 5 + body.len());
+        buf.extend_from_slice(&POSITIONS_SECTION_MAGIC);
+        push_uvarint(&mut buf, count);
+        buf.extend_from_slice(&body);
+        Some(buf)
     }
 
     /// Load positions from serialized bytes into this posting list.
     ///
-    /// The blob is a sequence of self-contained sections in the
-    /// `serialize_positions_for` format (each starts its doc-id deltas from
-    /// 0). Every flush appends one section for the docs it wrote; a doc
-    /// present in several sections (UPDATE) takes the last one. A blob
-    /// written before sections existed is simply a single section.
+    /// The blob is a sequence of self-contained sections (each starts its
+    /// doc-id deltas from 0). Every flush appends one section for the docs it
+    /// wrote; a doc present in several sections (UPDATE) takes the last one.
+    /// A section is either the varint format written since 0.18.7 (it starts
+    /// with [`POSITIONS_SECTION_MAGIC`]) or the fixed-width one earlier
+    /// releases wrote — both are read, in any order.
     pub fn load_positions(&mut self, data: &[u8]) {
         if data.len() < 4 {
             return;
@@ -796,6 +846,44 @@ impl PostingList {
 
         let mut offset = 0;
         while offset + 4 <= data.len() {
+            if data[offset..].starts_with(&POSITIONS_SECTION_MAGIC) {
+                // varint section
+                offset += POSITIONS_SECTION_MAGIC.len();
+                let next = |at: usize| -> Option<(u32, usize)> {
+                    read_uvarint(data, at).map(|(v, used)| (v, at + used))
+                };
+                let Some((num_docs, at)) = next(offset) else {
+                    return;
+                };
+                offset = at;
+                let mut prev_doc_id = 0u32;
+                for _ in 0..num_docs {
+                    let Some((delta, at)) = next(offset) else {
+                        return;
+                    };
+                    let doc_id = prev_doc_id.wrapping_add(delta);
+                    prev_doc_id = doc_id;
+                    let Some((num_pos, at)) = next(at) else {
+                        return;
+                    };
+                    let mut pos_list = Vec::new();
+                    let mut prev_pos = 0u32;
+                    let mut cursor = at;
+                    for _ in 0..num_pos {
+                        let Some((pd, at2)) = next(cursor) else {
+                            return;
+                        };
+                        let pos = prev_pos.wrapping_add(pd);
+                        prev_pos = pos;
+                        pos_list.push(pos);
+                        cursor = at2;
+                    }
+                    offset = cursor;
+                    positions.insert(doc_id as u64, pos_list);
+                }
+                continue;
+            }
+            // fixed-width section (0.18.6 and earlier)
             let num_docs = u32::from_le_bytes([
                 data[offset],
                 data[offset + 1],
@@ -1786,5 +1874,181 @@ mod tokenize_buf_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod positions_format_tests {
+    use super::*;
+
+    fn positions(pairs: &[(u64, Vec<u32>)]) -> PostingList {
+        let mut p = PostingList::new();
+        for (doc, poss) in pairs {
+            p.doc_ids.insert(*doc as u32);
+            p.doc_freqs.push(poss.len() as u16);
+            p.positions.as_mut().unwrap().insert(*doc, poss.clone());
+        }
+        p
+    }
+
+    fn read_back(blob: &[u8], docs: &[u32]) -> Vec<Vec<u32>> {
+        let mut p = PostingList::new_without_positions(false);
+        p.load_positions(blob);
+        docs.iter()
+            .map(|d| {
+                p.positions
+                    .as_ref()
+                    .unwrap()
+                    .get(&(*d as u64))
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn uvarint_round_trips_every_width() {
+        let mut buf = Vec::new();
+        for v in [
+            0u32,
+            1,
+            127,
+            128,
+            300,
+            16_383,
+            16_384,
+            2_097_151,
+            2_097_152,
+            u32::MAX,
+        ] {
+            push_uvarint(&mut buf, v);
+        }
+        let mut at = 0usize;
+        for v in [
+            0u32,
+            1,
+            127,
+            128,
+            300,
+            16_383,
+            16_384,
+            2_097_151,
+            2_097_152,
+            u32::MAX,
+        ] {
+            let (got, used) = read_uvarint(&buf, at).unwrap();
+            assert_eq!(got, v);
+            at += used;
+        }
+        assert_eq!(at, buf.len());
+        // 越界、截断、第 5 个字节带着超出 u32 的位
+        assert_eq!(read_uvarint(&[], 0), None);
+        assert_eq!(read_uvarint(&[0x80], 0), None);
+        assert_eq!(read_uvarint(&[0x80, 0x80, 0x80, 0x80, 0x7F], 0), None);
+        assert_eq!(read_uvarint(&[0xFF, 0xFF, 0xFF, 0xFF, 0x10], 0), None);
+        assert_eq!(
+            read_uvarint(&[0xFF, 0xFF, 0xFF, 0xFF, 0x0F], 0),
+            Some((u32::MAX, 5))
+        );
+    }
+
+    /// 一次出现 3 字节（文档号差、个数、位置差各一个 varint）: 旧格式是 10
+    #[test]
+    fn a_single_occurrence_costs_three_bytes() {
+        let pairs: Vec<(u64, Vec<u32>)> = (0..200u64).map(|d| (d * 3, vec![7])).collect();
+        let blob = positions(&pairs)
+            .serialize_positions_for(&(0..200u32).map(|d| d * 3).collect::<Vec<_>>())
+            .unwrap();
+        assert_eq!(blob.len(), POSITIONS_SECTION_MAGIC.len() + 2 + 200 * 3);
+    }
+
+    #[test]
+    fn varint_sections_round_trip() {
+        let docs: Vec<u32> = (0..500).map(|i| i * 7 + 1).collect();
+        let pairs: Vec<(u64, Vec<u32>)> = docs
+            .iter()
+            .map(|d| (*d as u64, vec![2, 45, 46, 300, 65_536]))
+            .collect();
+        let blob = positions(&pairs).serialize_positions_for(&docs).unwrap();
+        let want: Vec<Vec<u32>> = pairs.iter().map(|(_, p)| p.clone()).collect();
+        assert_eq!(read_back(&blob, &docs), want);
+    }
+
+    /// 0.18.6 及更早写下的固定宽度段落: [num_docs:u32] 每篇 [文档号差:u32][个数:u16]
+    /// [位置差:u32...]
+    fn legacy_section(pairs: &[(u32, Vec<u32>)]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&(pairs.len() as u32).to_le_bytes());
+        let mut prev_doc = 0u32;
+        for (doc, poss) in pairs {
+            buf.extend_from_slice(&(doc - prev_doc).to_le_bytes());
+            prev_doc = *doc;
+            buf.extend_from_slice(&(poss.len() as u16).to_le_bytes());
+            let mut prev = 0u32;
+            for p in poss {
+                buf.extend_from_slice(&(p - prev).to_le_bytes());
+                prev = *p;
+            }
+        }
+        buf
+    }
+
+    #[test]
+    fn legacy_sections_still_read() {
+        let blob = legacy_section(&[(5, vec![1, 9]), (400_000, vec![3, 70, 71])]);
+        assert_eq!(
+            read_back(&blob, &[5, 400_000]),
+            vec![vec![1, 9], vec![3, 70, 71]]
+        );
+    }
+
+    /// 一块里新旧段混着放（升级之后同一条词又 flush 过一次）; 同一篇文档出现在几段里,
+    /// 取最后一段的
+    #[test]
+    fn mixed_sections_read_in_order_last_wins() {
+        let old = legacy_section(&[(5, vec![1, 9]), (77, vec![4]), (400_000, vec![3, 70, 71])]);
+        let appended = positions(&[(9, vec![100, 101]), (77, vec![8, 12])])
+            .serialize_positions_for(&[9, 77])
+            .unwrap();
+        let mut blob = old.clone();
+        blob.extend_from_slice(&appended);
+        assert_eq!(
+            read_back(&blob, &[5, 400_000, 9, 77]),
+            vec![vec![1, 9], vec![3, 70, 71], vec![100, 101], vec![8, 12]]
+        );
+        // 旧段在前、新段在后倒过来也一样
+        let mut blob = appended.clone();
+        blob.extend_from_slice(&old);
+        assert_eq!(
+            read_back(&blob, &[5, 400_000, 9, 77]),
+            vec![vec![1, 9], vec![3, 70, 71], vec![100, 101], vec![4]]
+        );
+    }
+
+    /// 一个合法的旧段落不会撞上新格式的开头: 开头四个字节按旧格式读是 13.5 亿篇文档
+    #[test]
+    fn the_magic_cannot_be_a_legacy_document_count() {
+        let count = u32::from_le_bytes(POSITIONS_SECTION_MAGIC);
+        assert!(count > 1_000_000_000);
+    }
+
+    #[test]
+    fn truncated_sections_do_not_panic() {
+        let docs: Vec<u32> = (0..50).collect();
+        let blob = positions(
+            &docs
+                .iter()
+                .map(|d| (*d as u64, vec![1, 2, 3]))
+                .collect::<Vec<_>>(),
+        )
+        .serialize_positions_for(&docs)
+        .unwrap();
+        for cut in 0..blob.len() {
+            let mut p = PostingList::new_without_positions(false);
+            p.load_positions(&blob[..cut]);
+        }
+        let mut p = PostingList::new_without_positions(false);
+        p.load_positions(&POSITIONS_SECTION_MAGIC);
+        p.load_positions(&[0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
     }
 }

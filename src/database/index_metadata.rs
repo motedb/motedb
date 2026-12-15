@@ -80,7 +80,11 @@ impl IndexMetadata {
     pub(crate) fn paths_on_disk(&self, indexes_dir: &Path) -> Vec<std::path::PathBuf> {
         let name = &self.name;
         match self.index_type {
-            IndexType::Column => vec![indexes_dir.join(format!("column_{name}.idx"))],
+            // `.idx.tmp` 是重写索引文件时的临时文件（写到一半被 kill 会留下来）
+            IndexType::Column => vec![
+                indexes_dir.join(format!("column_{name}.idx")),
+                indexes_dir.join(format!("column_{name}.idx.tmp")),
+            ],
             IndexType::Vector => vec![indexes_dir.join(format!("vector_{name}"))],
             IndexType::Text => {
                 let base = indexes_dir.join(format!("text_{name}"));

@@ -2097,6 +2097,27 @@ impl MoteDB {
         // incremental updates lived only in the skipped in-memory buffers,
         // and load-time needs_rebuild=false disabled the async safety net.
         {
+            let registry_cols: Vec<String> = db
+                .index_registry
+                .list_by_type(crate::database::index_metadata::IndexType::Column);
+            // 🔴 0.18.7: 上一次不是正常关闭（崩溃、kill -9）时, 列索引文件一律不可信。
+            // 0.18.6 的 `flush` 是在原文件上重写 —— 写到一半被 kill, 留下"旧页表 + 新文件":
+            // 页表读得出来, 页缺了、或者已是新旧的混合（页里不存页号, 后一种打开时认不出来）。
+            // 此前只有"加载失败"和"加载出来是空的"两种情况会重建, 这样的文件被当成完好的
+            // 索引（`test_stability_round5` 里 kill 恰好落在建索引的那几毫秒、表还是空的:
+            // 重开之后走索引的查询一律报 "Page 1 not found in page table"）。索引是从表派生
+            // 的: 这种时候全部按表重建, 与时间 / 空间索引的"suspect"、全文索引的按行数核对
+            // 是同一条规矩。
+            if !clean_close {
+                let stale: Vec<String> = registry_cols
+                    .iter()
+                    .filter_map(|n| db.index_registry.resolve_index_name(n))
+                    .map(|(t, c)| format!("{t}.{c}"))
+                    .collect();
+                for name in registry_cols.iter().chain(stale.iter()) {
+                    db.column_indexes.remove(name);
+                }
+            }
             // Column indexes: registry-resolvable names only; the
             // "{table}.{column}" aliases point at the same Arc and would
             // double-populate it.
@@ -2105,13 +2126,13 @@ impl MoteDB {
                 .iter()
                 .map(|e| (e.key().clone(), Arc::clone(e.value())))
                 .collect();
-            // Registry column indexes that FAILED to load (corrupt/missing
-            // on-disk file → loader skipped them) are re-created empty and
-            // repopulated — corruption degrades to a rebuild, not a
-            // permanently missing index.
-            let registry_cols: Vec<String> = db
-                .index_registry
-                .list_by_type(crate::database::index_metadata::IndexType::Column)
+            // Registry column indexes that are not loaded — the on-disk file
+            // was corrupt/missing (the loader skipped it: among others a file
+            // cut short by a crash, which `GenericBTree::with_config` now
+            // recognises), or the last shutdown was not clean — are re-created
+            // empty and repopulated: corruption degrades to a rebuild, not a
+            // permanently missing (or broken) index.
+            let registry_cols: Vec<String> = registry_cols
                 .into_iter()
                 .filter(|n| !db.column_indexes.contains_key(n))
                 .collect();

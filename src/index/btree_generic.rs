@@ -113,7 +113,7 @@ pub struct GenericBTree<K: BTreeKey> {
     flush_lock: Arc<Mutex<()>>,
 
     /// Storage path
-    _storage_path: PathBuf,
+    storage_path: PathBuf,
 
     /// Configuration
     config: GenericBTreeConfig,
@@ -686,6 +686,10 @@ impl<K: BTreeKey> GenericBTree<K> {
 
         let exists = storage_path.exists();
 
+        // 上次重写（`flush` / `bulk_load`）写到一半被 kill 留下的临时文件: 新文件 rename 过来
+        // 之前原文件没动过, 它没有用, 删掉
+        let _ = std::fs::remove_file(Self::temp_path(&storage_path));
+
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -758,6 +762,60 @@ impl<K: BTreeKey> GenericBTree<K> {
                 )));
             }
 
+            // 🔴 0.18.7: 文件必须装得下页表里的每一页, 根页必须在页表里。`flush` 原来是原地
+            // 重写 —— 先在新位置写下所有的页、把文件截短, 最后才写新的页表; 写到一半被
+            // kill, 留下的是"旧页表 + 新文件", 偏移指向文件末尾之外、或者落在最后一页的中途。
+            // 这样的树打开得出来（页表读得到）: 列索引在下一次刷盘时把读不出的页当坏页跳过,
+            // 之后走它的查询一律报 "Page N not found in page table"; 全文索引不报错,
+            // `MATCH` 静默地少返回行。打开的时候认出来, 报 Corruption —— 索引是从表派生的,
+            // 打开流程按"索引文件损坏"删掉重建。
+            //
+            // 文件被截短时先少的是末尾, 所以只查偏移最大的那一页是否完整: 页按 `content_len`
+            // 算, 溢出页是整页 PAGE_SIZE。一次定位读, 不随页数增长。
+            let root_offset = superblock
+                .page_offsets
+                .get(superblock.root_page_id as usize)
+                .copied()
+                .unwrap_or(0);
+            let cut_short = if root_offset == 0 {
+                Some("the root page is not in the page table".to_string())
+            } else {
+                match superblock
+                    .page_offsets
+                    .iter()
+                    .enumerate()
+                    .filter(|(id, &off)| *id != 0 && off != 0)
+                    .max_by_key(|&(_, off)| off)
+                {
+                    None => None,
+                    Some((id, &off)) => {
+                        use crate::platform_io::PositionalRead as _;
+                        let mut header = [0u8; HEADER_SIZE];
+                        let page_len = if off + HEADER_SIZE as u64 <= file_len as u64
+                            && file.read_exact_at(&mut header, off).is_ok()
+                        {
+                            if Self::header_looks_regular(&header, superblock.next_page_id) {
+                                u16::from_le_bytes([header[13], header[14]]) as u64
+                            } else {
+                                PAGE_SIZE as u64
+                            }
+                        } else {
+                            u64::MAX
+                        };
+                        (off.saturating_add(page_len) > file_len as u64)
+                            .then(|| format!("page {id} lies past the end of the file"))
+                    }
+                }
+            };
+            if let Some(what) = cut_short {
+                return Err(StorageError::Corruption(format!(
+                    "page table and file disagree in {:?} ({} bytes, {} pages): {what}",
+                    storage_path,
+                    file_len,
+                    superblock.page_offsets.len(),
+                )));
+            }
+
             (
                 superblock.root_page_id,
                 superblock.next_page_id,
@@ -774,7 +832,7 @@ impl<K: BTreeKey> GenericBTree<K> {
             next_page_id: Arc::new(RwLock::new(next_page_id)),
             storage_file: Arc::new(RwLock::new(file)),
             flush_lock: Arc::new(Mutex::new(())),
-            _storage_path: storage_path,
+            storage_path,
             config,
             key_size,
             max_keys,
@@ -1610,6 +1668,103 @@ impl<K: BTreeKey> GenericBTree<K> {
     }
 
     /// Sync superblock to disk
+    /// 正在重写的索引文件的临时路径: `<文件>.tmp`
+    fn temp_path(path: &std::path::Path) -> PathBuf {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(".tmp");
+        PathBuf::from(name)
+    }
+
+    /// 把一整份新文件（`[页表][页…]`）写到旁边的临时文件里, 同步之后 rename 覆盖原文件。
+    ///
+    /// 🔴 0.18.7: 此前 `flush` / `bulk_load` 是在原文件上原地重写 —— 页先落到新位置、文件
+    /// 截短, 最后才写新的页表。写到一半被 kill, 留下的是"旧页表 + 新文件": 轻则页表里的
+    /// 偏移指向文件末尾之外（打开时认得出来, 见 `with_config`）, 重则偏移都还在文件里、
+    /// 指着的却是别的页 —— 页里不存页号, 读出来照样是一张合法的页, 查询静默地走错分支。
+    /// 全文索引的 postings 平时不按表重建, 这种文件会一直用下去。
+    ///
+    /// 现在新文件完整落盘之前原文件一个字节都不动: 任意时刻被 kill, 磁盘上是旧文件或新文件。
+    /// 代价是重写期间磁盘上要有两份的空间。留下来的 `.tmp` 在下次打开时删掉。
+    ///
+    /// 页从 `max(页表长度, min_base)` 开始。`write_pages` 把页依次写进文件（从给出的偏移
+    /// 开始）, 返回每一页的偏移（下标是页号, 共 `page_count` 项, 0 号留给页表）。页表的长度
+    /// 只取决于页数, 所以先按页数留出位置, 页写完再回头填。
+    fn publish_image(
+        &self,
+        page_count: usize,
+        root_page_id: u64,
+        next_page_id: u64,
+        min_base: u64,
+        write_pages: impl FnOnce(&mut File, u64) -> Result<Vec<u64>>,
+    ) -> Result<Vec<u64>> {
+        let temp = Self::temp_path(&self.storage_path);
+        let mut file = File::create(&temp)?;
+
+        let sb_len = Self::superblock_len(page_count)?;
+        let first_page_offset = (sb_len as u64).max(min_base);
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(&vec![0u8; sb_len])?;
+
+        let offsets = write_pages(&mut file, first_page_offset)?;
+        if offsets.len() != page_count || page_count == 0 {
+            return Err(StorageError::InvalidData(format!(
+                "page table has {} entries, reserved for {}",
+                offsets.len(),
+                page_count
+            )));
+        }
+
+        let superblock = SuperBlock {
+            magic: BTREE_MAGIC,
+            version: BTREE_VERSION,
+            root_page_id,
+            next_page_id,
+            key_size: self.key_size as u32,
+            page_offsets: offsets.clone(),
+        };
+        let sb_bytes = bincode::serialize(&superblock)
+            .map_err(|e| StorageError::Serialization(e.to_string()))?;
+        if 4 + sb_bytes.len() != sb_len {
+            return Err(StorageError::Corruption(format!(
+                "superblock for {} pages is {} bytes, reserved {}",
+                page_count,
+                4 + sb_bytes.len(),
+                sb_len
+            )));
+        }
+        // 页与页表一次同步: rename 之前两者都得在盘上（断电之后新文件不能带着空页表）
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(&(sb_bytes.len() as u32).to_le_bytes())?;
+        file.write_all(&sb_bytes)?;
+        file.sync_all()?;
+        drop(file);
+
+        std::fs::rename(&temp, &self.storage_path)?;
+        // 原来打开着的句柄指着已经被换掉的那个文件: 重新打开
+        *self.storage_file.write() = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&self.storage_path)?;
+
+        Ok(offsets)
+    }
+
+    /// 页表有 `page_count` 项时文件头的长度 `[len: u32 LE][SuperBlock]`。页表是定长整数
+    /// 序列化, 长度只取决于项数。
+    fn superblock_len(page_count: usize) -> Result<usize> {
+        let dummy = SuperBlock {
+            magic: BTREE_MAGIC,
+            version: BTREE_VERSION,
+            root_page_id: 0,
+            next_page_id: 0,
+            key_size: 0,
+            page_offsets: vec![0u64; page_count],
+        };
+        Ok(4 + bincode::serialize(&dummy)
+            .map_err(|e| StorageError::Serialization(e.to_string()))?
+            .len())
+    }
+
     fn sync_superblock(&self) -> Result<()> {
         let root_id = *self.root_page_id.read();
         let next_id = *self.next_page_id.read();
@@ -2301,44 +2456,38 @@ impl<K: BTreeKey> GenericBTree<K> {
         // silently dropped from the rewrite, losing index entries). The
         // table's serialized LENGTH is independent of the offset VALUES, so
         // a dummy with the final length pins the exact base first.
-        let sb_len = {
-            let dummy = SuperBlock {
-                magic: BTREE_MAGIC,
-                version: BTREE_VERSION,
-                root_page_id: root_id,
-                next_page_id: next_pid,
-                key_size: self.key_size as u32,
-                page_offsets: vec![0u64; next_pid as usize],
-            };
-            4 + bincode::serialize(&dummy)
-                .map_err(|e| StorageError::Serialization(e.to_string()))?
-                .len() as u64
-        };
+        let sb_len = Self::superblock_len(next_pid as usize)? as u64;
         let base = sb_len.max(SUPERBLOCK_RESERVE);
-        // `offsets` (acquired at the top of bulk_load) is still live here —
-        // shift in place under THAT guard; re-acquiring page_offsets.write()
-        // would self-deadlock.
-        for off in offsets.iter_mut() {
+
+        // 新页表只有这次写出的页。`offsets`（bulk_load 开头取得的那份）里页号更大的项是
+        // 旧树的, 原地重写时它们被原样抄进新文件: 没有谁能走到, 却占着位置、下次刷盘还要
+        // 被当成页读一遍。
+        let mut new_offsets: Vec<u64> = offsets.iter().copied().take(next_pid as usize).collect();
+        drop(offsets);
+        for off in new_offsets.iter_mut() {
             if *off != 0 {
                 *off += base - SUPERBLOCK_RESERVE;
             }
         }
-        drop(offsets);
 
-        {
-            let mut file = self.storage_file.write();
-            file.seek(SeekFrom::Start(base))?;
-            file.write_all(&write_buf)?;
-            file.sync_all()?;
-        }
+        // 🔴 0.18.7: 整份写进旁边的新文件再 rename 覆盖（见 `publish_image`）; 此前是在原
+        // 文件上就地覆盖、最后才写页表。
+        let offsets = self.publish_image(
+            next_pid as usize,
+            root_id,
+            next_pid,
+            SUPERBLOCK_RESERVE,
+            |file, _| {
+                file.seek(SeekFrom::Start(base))?;
+                file.write_all(&write_buf)?;
+                Ok(new_offsets)
+            },
+        )?;
 
         *self.root_page_id.write() = root_id;
         *self.next_page_id.write() = next_pid;
+        *self.page_offsets.write() = offsets;
         self.page_cache.write().clear();
-
-        // Write superblock using the SAME format as normal path — it now
-        // exactly fills [0, base) and cannot touch a page.
-        self.sync_superblock()?;
 
         Ok(())
     }
@@ -2462,21 +2611,51 @@ impl<K: BTreeKey> GenericBTree<K> {
         }
         pages.sort_by_key(|(id, _)| *id);
 
-        // Compute superblock size so pages start after it
-        let sb_size = {
-            let page_offsets = self.page_offsets.read();
-            let sb = SuperBlock {
-                magic: BTREE_MAGIC,
-                version: BTREE_VERSION,
-                root_page_id: *self.root_page_id.read(),
-                next_page_id: *self.next_page_id.read(),
-                key_size: self.key_size as u32,
-                page_offsets: page_offsets.clone(),
-            };
-            4 + bincode::serialize(&sb)
-                .map_err(|e| StorageError::Serialization(e.to_string()))?
-                .len()
-        };
+        // 🔴 0.18.7: 只保留还能从叶子的溢出标记走到的溢出页。`write_page` 每写一次带大值的
+        // 页, 都为其中每个大值新写一条溢出链 —— 调用方手里那一页仍是完整的值, 这一页再写
+        // 一次（再插一个键、分裂、批量写入的下一批落到同一个叶节）就再写一条。旧链的页号
+        // 还留在 page_offsets 和 overflow_page_ids 里, 而下面的重写此前把
+        // overflow_page_ids 里的页原样抄进新文件: 大值的每一个版本都永远留着。全文索引的
+        // 词位置是一个词一整块, 批量建立时每个叶节被写好几次 —— 2 万篇文档的一个索引里
+        // 9,376 个溢出页有 2,300 多个是这样留下的。
+        let mut live_overflow: HashSet<u64> = HashSet::new();
+        {
+            use crate::platform_io::PositionalRead as _;
+            let file = self.storage_file.read();
+            for (_, page) in &pages {
+                if !page.is_leaf {
+                    continue;
+                }
+                for value in &page.values {
+                    if value.len() != 20 || value[..4] != OVERFLOW_MARKER.to_le_bytes() {
+                        continue;
+                    }
+                    let mut pid = u64::from_le_bytes(value[4..12].try_into().expect("8 bytes"));
+                    let mut hops = 0usize;
+                    while pid != 0 && live_overflow.insert(pid) {
+                        // 与 read_overflow_chain 同一个上限
+                        hops += 1;
+                        if hops > 1000 {
+                            break;
+                        }
+                        let idx = pid as usize;
+                        if idx >= page_offsets_snapshot.len() || page_offsets_snapshot[idx] == 0 {
+                            break;
+                        }
+                        let mut head = [0u8; 8];
+                        if file
+                            .read_exact_at(&mut head, page_offsets_snapshot[idx])
+                            .is_err()
+                        {
+                            break;
+                        }
+                        pid = u64::from_le_bytes(head);
+                    }
+                }
+            }
+        }
+        // 之后自愈认出的溢出页并进这一份; 不再被引用的页不进新文件
+        *self.overflow_page_ids.write() = live_overflow.clone();
 
         // 🔑 Read every on-disk overflow page into memory BEFORE the
         // rewrite below. The rewrite starts right after the superblock and
@@ -2488,10 +2667,10 @@ impl<K: BTreeKey> GenericBTree<K> {
         // next open).
         use crate::platform_io::PositionalRead as _;
         let mut overflow_pages: Vec<(u64, [u8; PAGE_SIZE])> =
-            Vec::with_capacity(overflow_ids.len());
+            Vec::with_capacity(live_overflow.len());
         {
             let file = self.storage_file.read();
-            for overflow_id in &overflow_ids {
+            for overflow_id in &live_overflow {
                 let idx = *overflow_id as usize;
                 if idx >= page_offsets_snapshot.len() || page_offsets_snapshot[idx] == 0 {
                     continue; // not on disk yet
@@ -2501,64 +2680,47 @@ impl<K: BTreeKey> GenericBTree<K> {
                 overflow_pages.push((*overflow_id, page_buf));
             }
         }
-        // Rewrite all pages sequentially after superblock
-        let mut file = self.storage_file.write();
+        // 🔴 0.18.7: 页依次写进旁边的新文件, 页紧挨着页表; 写完、同步之后 rename 覆盖原文件
+        // （见 `publish_image`）。此前是在原文件上重写再截短, 被 kill 会留下旧页表配新文件。
+        // Note: large values were converted to overflow markers at insert time; pages are
+        // written here as they are.
+        let page_count = pages
+            .iter()
+            .map(|(id, _)| *id)
+            .chain(overflow_pages.iter().map(|(id, _)| *id))
+            .chain(healed_overflow.iter().map(|(id, _)| *id))
+            .max()
+            .unwrap_or(0) as usize
+            + 1;
+        let key_size = self.key_size;
+        let new_offsets = self.publish_image(
+            page_count,
+            *self.root_page_id.read(),
+            *self.next_page_id.read(),
+            0,
+            move |file, mut offset| {
+                let mut new_offsets = vec![0u64; page_count]; // index 0 = superblock
+                for (page_id, working) in pages {
+                    let buf = working.serialize(key_size)?;
+                    file.write_all(&buf)?;
+                    new_offsets[page_id as usize] = offset;
+                    offset += buf.len() as u64;
+                }
+                // Overflow pages are PAGE_SIZE bytes with format
+                // [next_page_id:8][data_len:4][data...].
+                for (overflow_id, page_buf) in overflow_pages.into_iter().chain(healed_overflow) {
+                    file.write_all(page_buf.as_slice())?;
+                    new_offsets[overflow_id as usize] = offset;
+                    offset += PAGE_SIZE as u64;
+                }
+                Ok(new_offsets)
+            },
+        )?;
 
-        let page_start = sb_size as u64;
-        let mut offset = page_start;
-        let mut new_offsets = vec![0u64]; // index 0 = superblock
-
-        for (page_id, mut working) in pages {
-            // Note: large values should already be converted to overflow markers
-            // during insert. We don't convert them here because that would require
-            // calling write_overflow_chain which acquires storage_file.write(),
-            // but we already hold it in this flush method.
-
-            let buf = working.serialize(self.key_size)?;
-
-            file.seek(SeekFrom::Start(offset))?;
-            file.write_all(&buf)?;
-
-            let idx = page_id as usize;
-            if idx >= new_offsets.len() {
-                new_offsets.resize(idx + 1, 0);
-            }
-            new_offsets[idx] = offset;
-            offset += buf.len() as u64;
-
-            // Update cache with clean page
-            let mut cache = self.page_cache.write();
-            working.dirty = false;
-            cache.put(page_id, Arc::new(RwLock::new(working)));
-        }
-
-        // Write the pre-read overflow pages at their new positions.
-        // Overflow pages are PAGE_SIZE bytes with format [next_page_id:8][data_len:4][data...].
-        for (overflow_id, page_buf) in overflow_pages.into_iter().chain(healed_overflow) {
-            file.seek(SeekFrom::Start(offset))?;
-            file.write_all(page_buf.as_slice())?;
-            let idx = overflow_id as usize;
-            if idx >= new_offsets.len() {
-                new_offsets.resize(idx + 1, 0);
-            }
-            new_offsets[idx] = offset;
-            offset += PAGE_SIZE as u64;
-        }
-        // Truncate file
-        file.set_len(offset)?;
-        drop(file);
-
-        // Update page_offsets
-        let mut offsets = self.page_offsets.write();
-        *offsets = new_offsets;
-        drop(offsets);
-
-        // Persist superblock
-        self.sync_superblock()?;
+        *self.page_offsets.write() = new_offsets;
 
         // Clear cache to free memory
-        let mut cache = self.page_cache.write();
-        cache.clear();
+        self.page_cache.write().clear();
 
         Ok(())
     }
@@ -2940,6 +3102,54 @@ mod tests {
         }
     }
 
+    /// 一个带大值的叶节每被写一次（更新、再插一个键、分裂）, `write_page` 就为其中每个
+    /// 大值再写一条溢出链, 旧链的页号还留在页表里。flush 重写文件时只能带上还连着叶子的
+    /// 那些溢出页 —— 此前旧链原样抄进新文件, 同样的数据多更新几遍文件就大几倍。
+    #[test]
+    fn flush_drops_overflow_pages_no_leaf_points_to() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("reuse.gbtree");
+        let big = |seed: u8| vec![seed; 2500];
+
+        let fresh = {
+            let mut tree = GenericBTree::<u32>::new(path.clone()).unwrap();
+            for k in 0..200u32 {
+                tree.insert(k, big(1)).unwrap();
+            }
+            tree.flush().unwrap();
+            std::fs::metadata(&path).unwrap().len()
+        };
+
+        // 同样的键、同样大小的值再写 6 遍: 活数据与第一遍一字节不差
+        {
+            let mut tree = GenericBTree::<u32>::new(path.clone()).unwrap();
+            for round in 2u8..=7 {
+                for k in 0..200u32 {
+                    tree.insert(k, big(round)).unwrap();
+                }
+                tree.flush().unwrap();
+            }
+            let len = std::fs::metadata(&path).unwrap().len();
+            assert!(
+                len <= fresh + 64 * 1024,
+                "same live data, file grew from {fresh} to {len} bytes"
+            );
+            for k in [0u32, 1, 57, 199] {
+                assert_eq!(tree.get(&k).unwrap(), Some(big(7)));
+            }
+        }
+
+        // 重开: 每个值都读得回来, 文件不再变大
+        let tree = GenericBTree::<u32>::new(path.clone()).unwrap();
+        for k in 0..200u32 {
+            assert_eq!(tree.get(&k).unwrap(), Some(big(7)));
+        }
+        let mut tree = tree;
+        tree.flush().unwrap();
+        let len = std::fs::metadata(&path).unwrap().len();
+        assert!(len <= fresh + 64 * 1024, "after reopen: {len} bytes");
+    }
+
     #[test]
     fn test_large_values() {
         let temp_dir = TempDir::new().unwrap();
@@ -2954,6 +3164,153 @@ mod tests {
         // Retrieve and verify
         let result = tree.get(&1u32).unwrap();
         assert_eq!(result, Some(large_value));
+    }
+
+    fn sb_len_of(bytes: &[u8]) -> usize {
+        4 + u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize
+    }
+
+    /// 建一棵 200 个键、刷过盘的树, 返回 (目录, 路径)
+    fn flushed_tree(dir: &std::path::Path, name: &str) -> (PathBuf, GenericBTree<u32>) {
+        let path = dir.join(name);
+        {
+            let mut tree = GenericBTree::<u32>::new(path.clone()).unwrap();
+            for i in 0..200u32 {
+                tree.insert(i, vec![i as u8; 8]).unwrap();
+            }
+            tree.flush().unwrap();
+        }
+        let tree = GenericBTree::<u32>::new(path.clone()).unwrap();
+        (path, tree)
+    }
+
+    /// 🔴 回归: 文件装不下页表里的页（`flush` 原来是原地重写, 写到一半被 kill 留下"旧页表 +
+    /// 新文件"）时, 打开必须报 Corruption, 而不是给出一棵缺页的树 —— 下一次刷盘把读不出的
+    /// 页当坏页跳过, 之后走它的查询一律报 "Page 1 not found in page table"; 全文索引则是
+    /// `MATCH` 静默地少返回行。打开流程据此把索引删掉重建。
+    #[test]
+    fn a_file_shorter_than_its_page_table_does_not_open() {
+        let dir = TempDir::new().unwrap();
+        let (path, tree) = flushed_tree(dir.path(), "cut.idx");
+        drop(tree);
+        let bytes = std::fs::read(&path).unwrap();
+        let sb_len = sb_len_of(&bytes);
+        assert!(
+            bytes.len() > sb_len,
+            "the file has pages after its page table"
+        );
+
+        // 页全没了, 只留下页表
+        let file = OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(sb_len as u64).unwrap();
+        drop(file);
+        let err = GenericBTree::<u32>::new(path.clone())
+            .err()
+            .expect("a file shorter than its page table must not open");
+        assert!(matches!(err, StorageError::Corruption(_)), "{err:?}");
+        let msg = format!("{err:?}");
+        assert!(msg.contains("past the end of the file"), "{msg}");
+
+        // 最后一页写到一半: 页头还在, 页的内容缺 3 个字节
+        let (path, tree) = flushed_tree(dir.path(), "cut2.idx");
+        drop(tree);
+        let len = std::fs::metadata(&path).unwrap().len();
+        let file = OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(len - 3).unwrap();
+        drop(file);
+        let err = GenericBTree::<u32>::new(path.clone())
+            .err()
+            .expect("a file whose last page is cut must not open");
+        assert!(matches!(err, StorageError::Corruption(_)), "{err:?}");
+        assert!(
+            format!("{err:?}").contains("past the end of the file"),
+            "{err:?}"
+        );
+
+        // 建到一半: 页表落盘了, 根页还没写
+        let (fresh, tree) = flushed_tree(dir.path(), "fresh.idx");
+        drop(tree);
+        let bytes = std::fs::read(&fresh).unwrap();
+        std::fs::write(&fresh, &bytes[..sb_len_of(&bytes)]).unwrap();
+        let err = GenericBTree::<u32>::new(fresh)
+            .err()
+            .expect("a page table whose pages are gone must not open");
+        assert!(matches!(err, StorageError::Corruption(_)), "{err:?}");
+    }
+
+    /// 🔴 `flush` / `bulk_load` 把新文件写完整再换掉旧文件: 任意时刻被 kill, 磁盘上是旧文件或
+    /// 新文件。刷盘之后不留临时文件; 留下来的（上次刷到一半被 kill）下次打开时删掉。
+    #[test]
+    fn a_rewrite_leaves_no_temp_file_and_a_leftover_one_is_removed_on_open() {
+        let dir = TempDir::new().unwrap();
+        let (path, mut tree) = flushed_tree(dir.path(), "atomic.idx");
+        for i in 200..300u32 {
+            tree.insert(i, vec![i as u8; 8]).unwrap();
+        }
+        tree.flush().unwrap();
+        assert!(!path.with_file_name("atomic.idx.tmp").exists());
+
+        // 旧文件被换掉之后, 这棵树用的还是新文件: 接着写、接着读
+        tree.insert(1000u32, vec![7; 8]).unwrap();
+        tree.flush().unwrap();
+        assert_eq!(tree.get(&1000).unwrap(), Some(vec![7u8; 8]));
+        drop(tree);
+
+        std::fs::write(path.with_file_name("atomic.idx.tmp"), b"half of a file").unwrap();
+        let tree = GenericBTree::<u32>::new(path.clone()).unwrap();
+        assert!(
+            !path.with_file_name("atomic.idx.tmp").exists(),
+            "the leftover temp file is removed on open"
+        );
+        assert_eq!(tree.get(&1000).unwrap(), Some(vec![7u8; 8]));
+        assert_eq!(tree.get(&250).unwrap(), Some(vec![250u8; 8]));
+    }
+
+    /// `bulk_load` 之后页表只含新树的页: 旧树里页号更大的页不再占着页表
+    #[test]
+    fn bulk_load_replaces_the_whole_page_table() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("shrink.idx");
+        {
+            let mut tree = GenericBTree::<u32>::new(path.clone()).unwrap();
+            for i in 0..5000u32 {
+                tree.insert(i, vec![]).unwrap();
+            }
+            tree.flush().unwrap();
+            let big = std::fs::metadata(&path).unwrap().len();
+            assert!(big > 50 * 1024, "{big}");
+
+            tree.bulk_load((0..3u32).collect()).unwrap();
+            assert_eq!(tree.get(&2).unwrap(), Some(vec![]));
+            assert_eq!(tree.get(&3).unwrap(), None);
+            assert_eq!(tree.get(&4999).unwrap(), None);
+        }
+        let tree = GenericBTree::<u32>::new(path.clone()).unwrap();
+        assert_eq!(tree.get(&0).unwrap(), Some(vec![]));
+        assert_eq!(tree.get(&2).unwrap(), Some(vec![]));
+        assert_eq!(tree.get(&3).unwrap(), None);
+        assert_eq!(tree.get(&4999).unwrap(), None);
+        let small = std::fs::metadata(&path).unwrap().len();
+        // 新文件: [页表(3 项)][…到 128 KiB][一页], 不再带着旧树的 5000 个键
+        assert!(small < 128 * 1024 + 8192, "{small}");
+    }
+
+    /// 完好的文件照旧打得开: 正常关闭再打开的每一个索引都走这条路
+    #[test]
+    fn an_intact_file_opens_and_answers() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("intact.idx");
+        {
+            let mut tree = GenericBTree::<u32>::new(path.clone()).unwrap();
+            for i in 0..200u32 {
+                tree.insert(i, vec![i as u8; 8]).unwrap();
+            }
+            tree.flush().unwrap();
+        }
+        let tree = GenericBTree::<u32>::new(path).unwrap();
+        assert_eq!(tree.get(&7).unwrap(), Some(vec![7u8; 8]));
+        assert_eq!(tree.get(&199).unwrap(), Some(vec![199u8; 8]));
+        assert_eq!(tree.get(&500).unwrap(), None);
     }
 
     /// 🔴 Regression: bulk_load sized the page table against the fixed
