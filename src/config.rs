@@ -134,13 +134,18 @@ impl DurabilityLevel {
         }
     }
 
-    /// 获取预期性能范围
+    /// 预期吞吐的量级（行/秒）。实测: release 构建、Apple M4、一条语句一行、逐行
+    /// `INSERT` 进同一张表; 括号里是 8 个线程同时写。
+    ///
+    /// 同步的两档由每次提交的 fsync 决定, 换一块盘就是一个数; `GroupCommit` 在这台
+    /// 机器上几乎不合并并发提交（8 个线程 304 行/秒, `Synchronous` 257）。另两档不等盘,
+    /// 数字只是量级 —— 多行 `INSERT` 快两三个数量级（见 docs/04）。
     pub fn expected_throughput(&self) -> &'static str {
         match self {
-            Self::Synchronous => "50 ops/s",
-            Self::GroupCommit { .. } => "5K-10K ops/s",
-            Self::Periodic { .. } => "50K+ ops/s",
-            Self::NoSync => "100K+ ops/s",
+            Self::Synchronous => "~260 rows/s (8 threads: ~260)",
+            Self::GroupCommit { .. } => "~270 rows/s (8 threads: ~300)",
+            Self::Periodic { .. } => "~280K rows/s (8 threads: ~170K)",
+            Self::NoSync => "~520K rows/s (8 threads: ~280K)",
         }
     }
 
@@ -166,13 +171,17 @@ pub struct WALConfig {
     /// 持久性级别
     pub durability_level: DurabilityLevel,
 
-    /// 接受、不读: WAL 固定在数据库目录下的 `wal/`。留着是为了旧版本写的配置还能加载
+    /// 接受、不读: WAL 固定在数据库目录下的 `wal/` —— 数据库目录自己就是完整的一份,
+    /// 拷走目录就带走了还没 checkpoint 的提交。设成别的值, 打开数据库时打一条警告
+    /// 日志, 数据照旧写在 `wal/`。留着这个字段是为了旧版本写的配置还能加载
     pub wal_dir: String,
 
-    /// 接受、不读: 什么时候切 WAL 文件由 checkpoint 决定（`DBConfig::auto_checkpoint`）
+    /// WAL 到了这个大小（字节）就触发 checkpoint。它和 `DBConfig::auto_checkpoint` 的
+    /// `max_wal_size_bytes` 是同一个开关的两个说法, 取小者生效; 为 0 或者
+    /// `auto_checkpoint` 为 `None` 时这个值不起作用
     pub max_wal_size: u64,
 
-    /// 接受、不读
+    /// 接受、不读: WAL 帧不压缩。设成 `true` 时打开数据库会打一条警告日志
     pub enable_compression: bool,
 }
 
@@ -431,10 +440,10 @@ pub struct DBConfig {
     /// - Realtime: All indexes updated immediately (lowest latency)
     pub index_update_strategy: IndexUpdateStrategy,
 
-    /// 🚀 P0: Query timeout (seconds)
+    /// 🚀 Query timeout (seconds)
     ///
-    /// 接受、不读: 没有查询会因为这个值被中止（默认 Some(30)）。留着是为了旧版本写的配置
-    /// 还能加载
+    /// 接受、不读: 没有查询会因为这个值被中止。默认 `None`; 设了的话打开数据库时打一条
+    /// 警告日志。留着是为了旧版本写的配置还能加载
     pub query_timeout_secs: Option<u64>,
 
     /// 🚀 Auto-checkpoint configuration
@@ -534,7 +543,7 @@ impl Default for DBConfig {
             max_result_rows: Some(100_000), // 🚀 P0-2: OOM 防护，默认 100K 行上限
             compact_storage: false,     // 高性能模式：Fixed/Text 裸存
             index_update_strategy: IndexUpdateStrategy::default(), // BatchOnly
-            query_timeout_secs: Some(30), // 30-second timeout by default
+            query_timeout_secs: None,   // 接受、不读 —— 默认不设, 免得看起来像有 30 秒的超时
             auto_checkpoint: Some(AutoCheckpointConfig::default()), // ✅ 默认启用自动 checkpoint
             columnar_config: crate::storage::columnar::config::ColumnarConfig::default(),
             col_cache_budget_mb: None, // 64MB default (store: DEFAULT_COL_CACHE_BUDGET_BYTES)
@@ -749,7 +758,35 @@ impl DBConfig {
                 "query_timeout_secs must be > 0 if set".into(),
             ));
         }
+        // 下面三项引擎不读。只警告、不拒绝: 旧版本写的配置要能照常打开。
+        if self.wal_config.wal_dir != "wal" {
+            crate::warn_log!(
+                "wal_config.wal_dir = {:?} 不生效: WAL 固定在数据库目录下的 wal/",
+                self.wal_config.wal_dir
+            );
+        }
+        if self.wal_config.enable_compression {
+            crate::warn_log!("wal_config.enable_compression = true 不生效: WAL 帧不压缩");
+        }
+        if self.query_timeout_secs.is_some() {
+            crate::warn_log!(
+                "query_timeout_secs = {:?} 不生效: 没有查询会因为这个值被中止",
+                self.query_timeout_secs
+            );
+        }
         Ok(())
+    }
+
+    /// 自动 checkpoint 实际用的配置: WAL 大小触发线是
+    /// `auto_checkpoint.max_wal_size_bytes` 与 `wal_config.max_wal_size` 里小的一个
+    /// （后者为 0 时不管）。
+    pub(crate) fn effective_auto_checkpoint(&self) -> Option<AutoCheckpointConfig> {
+        self.auto_checkpoint.map(|mut cfg| {
+            if self.wal_config.max_wal_size > 0 {
+                cfg.max_wal_size_bytes = cfg.max_wal_size_bytes.min(self.wal_config.max_wal_size);
+            }
+            cfg
+        })
     }
 }
 
@@ -819,7 +856,11 @@ mod tests {
     fn test_durability_levels() {
         let sync = DurabilityLevel::Synchronous;
         assert!(sync.requires_immediate_sync());
-        assert_eq!(sync.expected_throughput(), "50 ops/s");
+        assert_eq!(sync.expected_throughput(), "~260 rows/s (8 threads: ~260)");
+        // 数字带着测量条件; 它们是 release 构建下逐行 INSERT 的量级, 不是上界
+        assert!(DurabilityLevel::NoSync
+            .expected_throughput()
+            .contains("rows/s"));
 
         let group = DurabilityLevel::group_commit();
         assert!(!group.requires_immediate_sync());
@@ -828,6 +869,26 @@ mod tests {
         let no_sync = DurabilityLevel::NoSync;
         assert!(no_sync.is_no_sync());
         assert!(no_sync.safety_level().contains("不安全"));
+    }
+
+    /// `wal_config.max_wal_size` 与 `auto_checkpoint.max_wal_size_bytes` 取小者
+    #[test]
+    fn the_smaller_of_the_two_wal_limits_wins() {
+        let mut config = DBConfig::default();
+        config.wal_config.max_wal_size = 1024 * 1024;
+        let limit = |c: &DBConfig| c.effective_auto_checkpoint().map(|a| a.max_wal_size_bytes);
+        assert_eq!(limit(&config), Some(1024 * 1024));
+
+        config.wal_config.max_wal_size = 512 * 1024 * 1024;
+        assert_eq!(limit(&config), Some(16 * 1024 * 1024));
+
+        // 0 = 不管, 交给 auto_checkpoint
+        config.wal_config.max_wal_size = 0;
+        assert_eq!(limit(&config), Some(16 * 1024 * 1024));
+
+        // 不自动 checkpoint 时没有触发线
+        config.auto_checkpoint = None;
+        assert_eq!(config.effective_auto_checkpoint(), None);
     }
 
     #[test]

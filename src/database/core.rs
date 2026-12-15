@@ -483,7 +483,7 @@ impl MoteDB {
 
         // Create WAL directory with config
         std::fs::create_dir_all(&wal_path)?;
-        let wal_config = crate::txn::wal::WALConfig::from(config.wal_config);
+        let wal_config = crate::txn::wal::WALConfig::from(config.wal_config.clone());
         let wal = Arc::new(WALManager::create_with_config(
             &wal_path,
             num_partitions,
@@ -704,7 +704,7 @@ impl MoteDB {
         }
 
         // 🚀 Start auto-checkpoint thread if enabled
-        let auto_checkpoint_thread = config.auto_checkpoint.map(|auto_config| {
+        let auto_checkpoint_thread = config.effective_auto_checkpoint().map(|auto_config| {
             Self::start_auto_checkpoint_thread(db.clone_for_callback(), auto_config)
         });
 
@@ -2453,7 +2453,7 @@ impl MoteDB {
             None
         } else {
             config
-                .auto_checkpoint
+                .effective_auto_checkpoint()
                 .map(|cfg| Self::start_auto_checkpoint_thread(db.clone_for_callback(), cfg))
         };
 
