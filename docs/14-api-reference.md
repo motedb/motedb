@@ -459,7 +459,11 @@ Create a column index on a column — the same index as
 `CREATE INDEX users.email ON users (email)`. It is registered under the name
 `users.email`: `SHOW INDEXES FROM users` lists it and `DROP INDEX "users.email"`
 removes it. Called for a column that already has a column index, it does
-nothing.
+nothing. The column can be of any type but BLOB, VECTOR and GEOMETRY; a
+column of one of them, or a table or a column that does not exist, is an error and leaves
+nothing behind. (Before 0.18.7 a missing table or column returned `Ok` and
+created nothing, and an index on a BOOLEAN, TIMESTAMP or DATE column was
+created without the rows the table already had.)
 
 ```rust
 pub fn create_column_index(&self, table_name: &str, column_name: &str) -> Result<()>
@@ -473,6 +477,13 @@ db.create_column_index("users", "email")?;
 let row_ids = db
     .query_by_column("users", "email", &Value::Text("alice@example.com".into()))?;
 ```
+
+The index answers queries as soon as the call returns, and every later write
+maintains it. When a write cannot update it, the row is stored all the same
+and the index is taken out of service until it has been rebuilt from the
+table — at the next checkpoint, at `close()` or at the next `open()`; until
+then `query_by_column` returns its "not found" error and SQL falls back to a
+scan. [Column Index](./07-column-index.md) has the details.
 
 ### create_vector_index
 
@@ -589,7 +600,9 @@ pub fn query_by_column(
 
 Both this and `query_by_column_range` read the column index of the column:
 create one first (`create_column_index` or `CREATE INDEX`), otherwise they
-return an error.
+return an error. The same error is returned while an index is out of service —
+between a write that could not update it and its rebuild at the next
+checkpoint.
 
 **Example**:
 ```rust
@@ -604,7 +617,12 @@ let row_ids = db.query_by_column(
 
 ### query_by_column_range
 
-Query by column range (uses column index).
+Query by column range (uses column index). Both bounds are inclusive, and
+they follow the order of the values: a negative number comes before zero, a
+timestamp before 1970 before 1970. Before 0.18.7 a range that crossed zero
+on an `INT` column, or 1970 on a `TIMESTAMP` or `DATE` column, returned no
+row ids; an index file from such a release is rebuilt the first time it is
+opened with 0.18.7.
 
 ```rust
 pub fn query_by_column_range(

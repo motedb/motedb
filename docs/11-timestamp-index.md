@@ -1,9 +1,12 @@
 # Timestamp Index
 
 A range predicate on a `TIMESTAMP` column — `ts >= … AND ts < …`,
-`ts BETWEEN … AND …` — is evaluated as part of the table's columnar scan.
-There is no index to create: a table with a `TIMESTAMP` column answers time
-range queries as soon as it has rows.
+`ts BETWEEN … AND …` — is evaluated as part of the table's columnar scan, so
+a table with a `TIMESTAMP` column answers time range queries as soon as it
+has rows; there is no time-range index to create. A window that holds few
+rows — a few seconds of a sparse table — can also be answered from a
+[column index](./07-column-index.md) on the column, under the cut-off
+described there. Bounds before 1970 are included either way.
 
 On a table of one million rows — one row per second, release build on an
 Apple M4 — a `COUNT(*)` over an hour or over a day takes 1.1 ms,
@@ -25,6 +28,32 @@ CREATE TABLE sensor_data (
 - In SQL, write an instant as a quoted ISO string, `'2026-01-11 12:00:00'`,
   or as an integer number of microseconds. An integer is microseconds:
   `ts >= 1600000100` is the 13th of January 1970, not 2020.
+- Text in a `TIMESTAMP` column has to be a timestamp. These ten spellings all
+  name the same instant, 2026-01-01 00:00:05 UTC, whether written into a
+  column or compared with one:
+
+  | Spelling | |
+  |---|---|
+  | `'2026-01-01T00:00:05Z'` | `T` or a space between date and time |
+  | `'2026-01-01 00:00:05'` | no zone: UTC |
+  | `'2026-01-01T00:00:05+00:00'` | a zone as `±HH:MM` |
+  | `'2026-01-01T08:00:05+08'` | … as `±HH` |
+  | `'2026-01-01 08:00:05+0800'` | … as `±HHMM` |
+  | `'2025-12-31T19:00:05-05:00'` | the instant is what counts, not the clock |
+  | `'2026-01-01T00:00:05.500'` | a fraction of a second, up to nine digits |
+  | `'2026-01-01'` | a date alone is midnight |
+  | `'1767225605000000'` | microseconds, quoted |
+  | `1767225605000000` | microseconds, unquoted |
+
+  Every field is checked — the day has to exist on the calendar, the hour is
+  below 24, minute and second below 60 — and nothing may follow the zone.
+  Anything else is refused with `Type mismatch for column 'ts': expected
+  Timestamp`, by `INSERT`, `UPDATE` and the Rust API alike, and the row is
+  not stored. Before 0.18.7 such text was accepted and stored as
+  1970-01-01 00:00:00: `'…Z'`, `'…+08:00'` and `'not a timestamp'` alike,
+  and `'2024-02-30'` came back as March 1. The same parser reads a text
+  literal on the right of a comparison, so `WHERE ts = '2026-01-01T08:00:05+08:00'`
+  finds the rows.
 - `timestamp` is a keyword and cannot be a column name unless it is quoted;
   `ts` and `created_at` are the usual choices.
 - `CREATE TABLE readings (ts TIMESTAMP, v FLOAT) TIMESERIES(ts)` declares an
@@ -111,6 +140,8 @@ above.
   are merged, and queries over a table of few segments are the fastest
 - Write timestamps as ISO strings or `Value::Timestamp`, so that the unit is
   never in doubt
+- A zone in the literal is honoured; without one the text is read as UTC.
+  There is no session time zone
 
 ## Troubleshooting
 
@@ -119,6 +150,8 @@ above.
 | Slow queries | Check that the bounds are on the `TIMESTAMP` column itself (a function of it cannot use the column's order); verify the time unit — integers are microseconds |
 | No rows match | The bounds are in the wrong unit: `1600000100` is 1970. Write ISO strings |
 | `CREATE TABLE` fails with "Expected identifier" | A column is named `timestamp`; it is a keyword — quote it or use another name |
+| `INSERT` / `UPDATE` fails with "Type mismatch for column 'ts': expected Timestamp" | The text is not a timestamp: check the calendar day (`2024-02-30`), the hour (`25:00:00`), text after the zone (`…Z` is right, `… UTC` is not). A zone needs a time: `'2026-01-01+08:00'` alone is not accepted |
+| A row reads back as 1970-01-01 | It was written by a release before 0.18.7 with text that release could not parse; write it again |
 
 ---
 

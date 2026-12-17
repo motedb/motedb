@@ -2,6 +2,276 @@
 
 ## [0.18.7] — 开发中
 
+### 🔴 合并 / 压缩把读不出来的值写成 NULL: 一次 checkpoint 就是一列的永久丢失
+
+合并（checkpoint、`VACUUM`、自动压缩、`ALTER TABLE ADD COLUMN` 的回填都走它）是把旧段的
+值逐个读出来、写进新段, 再回收旧段。读不出来的值此前按 NULL 写回 —— 取值的每一层都把
+读失败当成"这一格是 NULL"。于是一列的损坏经过一次合并就成了永久的丢失, 全程不报错。
+
+已发布的 0.18.6 上（探针, 默认配置）: 1,000 行的表, 把段文件里文本列的列索引项改成空
+（这一列读不出来）, 重开、再写 10 行、`checkpoint()` —— 返回 `Ok(())`,
+`0000000001.sst` 被 `0000000003.sst` 取代。把段文件改回损坏之前的样子再重开:
+`body IS NULL` 是 1,000 行, `body LIKE 'nothing%'` 是 0 行。0.18.6 的 checkpoint 一律合并
+全部段（见下面"checkpoint 和 `close()`"一节）, 所以读不出来的段活不过下一次 checkpoint。
+
+修复（`src/storage/col_segment/`）:
+
+- 合并取值改走可失败的 `Segment::try_read_column_at_idx`: 读不出来是错误。只读路径照旧
+  把它当 NULL（见下面"已知的"）
+- 合并在第一个读不出来的值处中止。中止发生在新段落盘之前: 什么都不写, 旧段一个字节
+  不变, 清单不动
+- 这一段记下中止的原因, 之后的合并一进来就返回同一个错误, 不再把整张表重新走一遍;
+  重开之后清掉
+- 查询不因此失败: 查询入口处的合并（`prepare_for_query`）只记一条警告; checkpoint 的
+  合并失败从 debug 日志改成警告。`VACUUM` 把原因返回给调用方（其余步骤照常做完）——
+  此前它把合并的错误丢掉, 对一张读不出来值的表返回成功
+- `ALTER TABLE … ADD COLUMN` 靠同一次合并把旧段改成新的宽度。现在先改段的宽度、合并、
+  最后才改登记项; 合并中止时宽度放回去, 这条语句整体失败 —— 列没有加上, 表照常读写。
+  此前登记项先加列, 之后合并把读不出来的值写成 NULL, 语句报告成功
+
+同一个探针在修复之后: checkpoint 留下两个段, 损伤撤销之后 1,000 个值都在。回归:
+`tests/test_unreadable_column.rs` 的
+`a_merge_stops_at_a_value_that_cannot_be_read_and_keeps_the_old_segments`（0.18.6 上停在
+"the checkpoint replaced … — the values it could not read are gone"）与
+`alter_table_add_column_fails_as_a_whole_when_a_value_cannot_be_read`（0.18.6 上:
+"ALTER TABLE t ADD COLUMN c INT DEFAULT 7 succeeded although a column of table t cannot be
+read"）。
+
+### 读不出来的列: 空间近邻与 MATCH 报错, 越界的列索引项不再 panic
+
+- 没有空间索引时的 `ST_KNN_3D` 逐段扫几何列。读取器 `read_spatial` 对读不出来的列从不
+  返回错误: 字节不够 → 空列表, 读失败 → 空列表, 某个几何体解不出来 → 跳过。0.18.6 上把
+  几何列的列索引项改成空之后 `SELECT id FROM p WHERE ST_KNN_3D(c, 0, 0, 0, 5)` 返回
+  `[]`, 照常成功。现在 `try_read_spatial` 把这几种情况都报出来（"it holds 0 bytes,
+  fewer than its 300 rows need" 之类）, 近邻扫描报
+  `the spatial column 'c' of table 'p' cannot be read: …`。i-Octree 从旧的列式 SSTable
+  建索引、给行迭代器拼列视图的两处本来写着 `?`, 现在也改用它 —— 那两处的 `?` 此前接不到
+  任何错误
+- 没有 MATCH 索引时的 `MATCH` 扫描同样把读不出来的段整段跳过: 0.18.6 上 101 个命中的表
+  返回 1 行。现在报 `the text column 'body' of table 't' cannot be read: …`
+- 段文件的列索引（每列一项 `(offset, size)`）没有校验和覆盖, 而每个读取器都直接信它。
+  指向文件之外的条目此前在小文件（≤ 8 MiB, 整个读进内存）上让读取 panic
+  （`range end index 18446744073709551615 out of range for slice of length 12856`）。
+  现在打开段时把这样的条目换成空条目: 那一列读出来是错误（`SELECT` 里是 NULL）, 其余列
+  照常可读。解压时长度不够的载荷也不再切片越界
+
+行为变化: 读不出来的列上 `MATCH` / 空间近邻从"少给行 / 0 行"变成报错。回归:
+`tests/test_unreadable_column.rs` 的
+`a_scan_based_match_reports_a_text_column_that_cannot_be_read`、
+`a_scan_based_knn_reports_a_spatial_column_that_cannot_be_read`、
+`a_column_entry_outside_the_file_is_an_error_not_a_panic`（0.18.6 上三条都失败:
+"MATCH returned 1 rows from a table with 101 matches"、"ST_KNN_3D returned []"、上面那个
+panic）。
+
+### 🔴 列索引键的顺序: 0 以下的数、1970 年之前的时间戳和日期查不到
+
+列索引的键, 整数 / 时间戳 / 日期存的是大端 i64 的字节 —— 按字节比较时负数排在所有
+非负数之后, `i64::MIN` 排在最上面。索引里的顺序不是数的顺序, 范围查询在 0 以下取不到
+东西。已发布的 0.18.6 上, 表里 `x` 从 −10 到 10（`id = x + 100`）, 建了列索引:
+`query_by_column_range("t", "x", -5, 5)` 返回 `[]`（应为 10 个）, `(-10, 10)` 返回
+`[]`（应为 20 个）, `(i64::MIN, -1)` 反倒返回 10 个。SQL 的 `x > -3` 结果是对的
+（13 行）—— 它没有走索引。与时间索引早先修掉的那一处（`query_timestamp_range` 跨 1970
+年）是同一类问题, 换了一种编码。
+
+修复（`src/index/column_value.rs`）: 整数、时间戳（微秒）、日期（天数）的键改成保序的
+位模式（符号位取反）; 浮点数原本就是保序的。范围查询的下界不再被 `i64::MIN` 的排序位置
+挡住 —— 修到一半时规划套件抓到 `n <= 5010` 这种单边计划探到 0 行。文件格式版本 5
+（见下面"B-tree 文件头"一节）; 0.18.6 及更早的文件第一次打开时按表重建一次, 之后照常
+使用文件。
+
+回归: `test_column_index_integrity::keys_keep_the_order_of_numbers_below_zero` ——
+`query_by_column_range` 与 SQL 的 `BETWEEN` / `<` / `>` / `>= AND <=`（整数、时间戳、日期
+三种列, 含 1970 年前后的边界）, checkpoint 前后、重开之后结果相同（0.18.6 上失败）。
+
+### 🔴 有列索引的范围查询照旧扫整张表
+
+`WHERE n BETWEEN 5000 AND 5010`、`n >= 5000 AND n <= 5010`、`n > 29990` 这种形状在列上
+有索引时一样扫表。三处原因叠在一起:
+
+- **执行器对列存的表一律扫表**。`execute_range_query_streaming` 开头一句: 列存表
+  （`ColSegmentStore`, 也就是默认的表）回落到全表扫描 —— 注释是"数据不在 LSM 里"。
+  规划器给出的范围计划从来到不了索引
+- **规划器不认识这些形状**。`BETWEEN` 没有进范围提取; `AND` 两侧不是同一个列时也不往
+  里找（`cat = 'c500' AND n BETWEEN …`）。范围计划的代价按"值之间的距离"猜命中多少行,
+  没有看索引
+- **B-tree 的范围扫描读到叶子链的末尾**。`scan_leaf_chain` 从起点的叶页一路读到链尾,
+  不在上界之后停 —— 用上索引也是 45 ms（debug, 30 万行）
+
+修复:
+
+- 执行器支持列存的表: 按行号从段里取行; 行号先排序, 输出按行号升序（此前是索引序）。
+  仍然走扫描的情况: 主键上的范围、事务里对这张表有未提交的写入、没有索引或索引还在建
+- 规划器: 范围计划先探索引（`query_between_limited`, 取到取舍线为止就停）, 按确切的命中
+  行数定代价, 与等值查询同一条取舍线（见下面"等值查询走不走列索引"一节）; `BETWEEN`
+  与嵌套的 `AND` 都认
+- B-tree 范围扫描验证着提前停: 叶页按序链接时, 第一个键已经大于上界的页之后不再读;
+  链接乱了就照旧读到末尾
+
+实测（release, Apple M4; 机器上还有别的程序在跑, 每条 15 次取最好; docs/07 有完整的表）:
+
+| 表 | 查询 | 行数 | 没有索引 | 有索引, 0.18.6 | 有索引, 现在 |
+|---|---|---|---|---|---|
+| 30 万行; `n` 3 万个值 | `WHERE n BETWEEN 5000 AND 5010` | 110 | 2.0 ms | 1.9 ms | 0.41 ms |
+| 同上 | `WHERE n >= 5000 AND n <= 5010` | 110 | 1.9 ms | 1.9 ms | 0.44 ms |
+| 同上 | `SELECT * … WHERE n BETWEEN 5000 AND 5010` | 110 | 2.0 ms | 1.8 ms | 0.40 ms |
+| 同上 | `WHERE n BETWEEN 5000 AND 5010 AND f > 300` | 11 | 1.9 ms | 1.8 ms | 0.41 ms |
+| 同上 | `WHERE n > 29990` | 90 | 1.2 ms | 1.2 ms | 0.34 ms |
+| 同上 | `WHERE n < 5` | 50 | 1.2 ms | 1.3 ms | 0.19 ms |
+| 同上 | `WHERE cat >= 'c500' AND cat < 'c501'` | 300 | 2.3 ms | 2.1 ms | 2.3 ms —— 超过取舍线, 走扫描 |
+| 100 万行; `n` 5,000 个值 | `WHERE n BETWEEN 3 AND 5` | 600 | 6.7 ms | 6.3 ms | 2.4 ms |
+| 同上 | `WHERE n BETWEEN 500 AND 510` | 2,200 | 7.0 ms | 6.3 ms | 6.3 ms —— 超过取舍线, 走扫描 |
+
+`COUNT(*) … WHERE n BETWEEN …` 仍走聚合路径扫表（没有变）。回归:
+`test_column_index_planning::a_range_on_an_indexed_column_is_answered_from_the_index`
+（9 种写法 × checkpoint 前 / 后 / 重开; 0.18.6 上失败）。
+
+### 索引说"没有"不再直接信; 负数字面量走索引
+
+- **空结果回落扫表**。索引回答 0 行时, 规划器里 10 处、点查路径、`IN` 列表都再看一眼
+  "后台建索引的流水线在不在跑", 在跑就回落到扫描 —— 而这个流水线在开库期间一直在。
+  于是最便宜的那种查询（索引里没有这个值）反而扫整张表。现在只在"这个索引自己还没建完"
+  （登记项标着要重建, 或者条目数与表对不上）时回落
+- **负数字面量**。`WHERE n = -1`、`n < -1`、`n BETWEEN -5 AND -1`、`n IN (-1, -2)` 里的
+  负数是"一元减号 + 字面量", 规划器与执行器的谓词提取都不认, 整条查询落到扫描。现在
+  按数值折叠（带溢出检查）
+
+实测（release, 同上）: 30 万行的表上 `WHERE cat = 'nobody'`、`n = -1`、`n < 0`、
+`n BETWEEN -5 AND -1`、`cat = 'c500' AND n = -1` —— 都是 0 行 —— 在 0.18.6 上有索引时
+1.3–2.5 ms（扫表）, 现在 0.002–0.004 ms; 100 万行的表上 4.8–8.8 ms → 0.002–0.006 ms。
+`SELECT COUNT(*) … WHERE cat = 'nobody'` 两种构建都是约 1 ms（走的是聚合路径, 没有变）。
+回归:
+`test_column_index_planning::a_miss_on_an_index_costs_no_more_than_a_hit`（0.18.6 上
+失败）。
+
+### 🔴 每次 `open()` 重建每一个列索引, 每次 `close()` 重写
+
+已发布的 0.18.6 上, 列索引的文件几乎从没被用过。打开时判断"加载出来是空的"用的那个数
+永远是 0, 于是每一次 `open()` 都把每一个列索引按表重建一遍 —— 干净关闭刚落盘过的也是;
+`close()`（和 checkpoint）再把每一个文件整体重写一遍, 不管有没有变更。100 万行、两个
+列索引的库（release, 5 次取最好）: `open()` 523 ms, `close()` 488 ms。
+
+修复:
+
+- 打开时逐个索引决定用文件还是重建（`reconcile_column_indexes_at_open`）。上次是干净
+  关闭、这张表没有 WAL 回放、登记项没有标 stale（写进索引失败过）、也不是打开时才认领
+  来的, 才去核对; 核对的依据是文件头里的条目数等于表里这一列活着的非 NULL 值的个数 ——
+  有这一条, 前面几条只是省时间的捷径。其余按表重建; 重建不了的留在查询之外, 下一次
+  checkpoint 再试。核对条目数要数一遍列, 两个 100 万行的索引合计约 20 ms
+- 落盘只重写有变更的索引; 直接 `Drop`（没有调 `close`）时列索引也落盘 —— 此前它从来不
+  在这条路上刷盘, "干净关闭"的章却照盖
+
+同一个库、只带这一处修复的二进制: `open()` 523 → 353 ms, `close()` 488 → 111 ms。剩下
+的在下两节。回归: `test_column_index_integrity.rs` 的
+`a_clean_reopen_uses_the_index_file_as_it_is`（文件的时间戳与内容在 `open()` 前后相同）、
+`dropping_without_close_leaves_a_current_index_file`（0.18.6 上各失败）;
+`an_index_file_that_disagrees_with_the_table_is_rebuilt` 与 `a_damaged_index_file_is_rebuilt`
+在 0.18.6 上通过 —— 因为 0.18.6 每次都重建。
+
+### B-tree 文件头里记着哪些页是溢出页: 带大索引的库 `open()` 快了
+
+列索引和全文索引共用同一个 B-tree 文件格式。一页放不下的条目（全文索引里长的倒排
+列表）余下的部分存在溢出页上; 哪些页是溢出页此前不记在文件里, 每次打开都要把文件从头
+到尾一页一页读出页头来分辨 —— 列索引的条目再小、一个溢出页都没有, 也一样每页读一次。
+上一批"已知的"里那一条（带两个 110 万行列索引的库 `open()` 变慢）就是它, 采样看到的
+是 `reconstruct_overflow_ids` 里每个页一次 pread。
+
+修复（`src/index/btree_generic.rs`）: 超级块里多一个溢出页位图（页数的 1/8 字节）,
+刷盘时写进去, 打开时读出来。文件格式版本 5; 0.18.6 及更早的文件（版本 3）第一次打开时
+照旧扫一遍页头, 下一次整体写入之后就是当前版本。只有这一批的开发构建写过的版本 4
+（有条目数、没有位图）同样处理。
+
+同一个库（100 万行, 两个列索引; release, 5 次取最好）: `open()` 353 → 56 ms。353 是只带
+上一节那一处修复的二进制（见那一节; 0.18.6 是 523 ms）—— 也就是说重建去掉之后, 打开
+的时间几乎全在这一遍页头读上。回归:
+`btree_generic::tests::the_file_says_which_pages_are_overflow`（刷盘、重开之后位图与内存里
+的集合相同; 把文件头换回版本 3 的样子也还能打开, 下一次整体写入之后是当前版本）。
+
+### `close()` 不再为后台线程等 100 ms
+
+`close()` 通知后台线程退出之后等它们, 此前是按固定间隔轮询; 自动 checkpoint 线程在
+自己的一次 `sleep` 里, 要等它睡完才看得到退出信号。采样看到 `close()` 的时间几乎都花在
+`nanosleep` 里（没有索引的库写完 100 万行之后 `close()` 32–120 ms）。现在退出是一个
+可以叫醒的信号（`StopSignal`）, 等待先按 1 ms、100 ms 之后按 10 ms 轮询。带两个列索引
+的库（100 万行; release, 5 次取最好）: `close()` 111 → 6.7 ms —— 111 是只带前面两处修复的
+二进制, 0.18.6 是 488 ms。没有索引的库写完 100 万行之后: 32–120 ms → 15–18 ms;
+逐行写 5 万行之后: 44–60 ms → 19–33 ms。回归: `database::core::stop_signal_tests`。
+
+### 🔴 批量写入的行不进列索引: 走索引的查询不报错地少返回行
+
+`insert_rows` 写进去的行可以完全不进列索引, 而索引照常回答查询。已发布的 0.18.6 上
+（默认配置即可复现）: 表上先逐行写入 2,000 行 `tag = 'a'`、建列索引, 再 `insert_rows` 写
+14,000 行 `'a'`（与 NULL 交错）—— `SELECT id FROM t WHERE tag = 'a'` 返回 2,000 行,
+同一条件下 `SELECT COUNT(*)` 是 16,000。不报错。
+
+两处成因，各管一半:
+
+- `batch_insert` 遇到一个 NULL 就报错退出（NULL 没有键）, 调用方把错误吞了 —— 批里只要
+  有一行在这一列上是 NULL, 整批都不进索引。单行的 INSERT 一直是跳过 NULL 的
+- 小批量（`insert_rows` 走 `batch_insert_rows_to_table` 的那一条）只要表用了列式存储就
+  整批跳过列索引的维护 —— 注释里的假设是"查询都走列式过滤，不走 B-tree 索引", 表上建了
+  列索引时不成立。这一支跟 NULL 无关, 6 行的小批量一行也不进
+
+修复: NULL 不进索引、批里其余的行照常进; 小批量不再跳过。更重要的是规矩变了 —— **索引的
+一次更新失败之后它就与表不一致了（行本身已经写进去了）, 这种索引不能再回答查询**: 失败
+的那个索引立刻摘出查询可见的集合（`query_by_column` 报 "not found", SQL 回落到扫描）,
+登记项标上 stale 并落盘; 下一次 checkpoint（或 `close()`、或重开）挡住写入、按表重建,
+重建好的那一刻索引与表一致, 再放回查询。重建不了的留在查询之外, 下一次再试。此前更新
+失败只记一条 debug 日志、往登记项标一个没有任何人读的 stale 标志 —— 多线索引那一支连
+日志都没有。
+
+上一批"已知的、没有动的"里有一条说 `UPDATE / DELETE` 的 WHERE 连读盘错误也按假算:
+核对之后这句不对。它们的逐行求值是纯内存的, 读盘发生在求值之前的取行阶段, 那里的错误
+是报出来的; 按假算的只是求值本身的错误（未知的函数、类型不对）。
+
+### 🔴 BOOLEAN / TIMESTAMP / DATE 列上的列索引是坏的
+
+`CREATE INDEX … USING COLUMN` 在这三种列上建得出来, 但建索引时已有的行不进索引: 100 行的
+表上 `query_by_column("t", "flag", &Bool(true))` 返回 0 个（应为 50）, 之后每写一行索引多
+一条, 重开之后再清零; DATE 列上每次写入都更新失败（"Unsupported value type for indexing"）。
+0.18.6 上 SQL 的等值查询结果是对的 —— 因为索引给的是空结果, 回落到了扫描。
+
+成因: 建索引时的回填只认 Integer / Float / Text 三种列; 写入路径的键又是按 Value 的类型
+算的, 同一个存下来的值在两处可以是两种键（回填时 FLOAT 的 `-0.0` 也没有归一）。
+
+修复: 回填、写入、查询三处用同一份键编码 —— 键按"这一列存下来的值"算, Integer /
+Timestamp / Date 用同一种整数的位模式（随后"列索引键的顺序"一节把它改成保序的）, Float
+保序, Boolean 0/1, Text 前 64 字节。所以 `'2026-03-15'` 与它
+在 DATE 列里变成的那个值是同一个键, FLOAT 列里的 `-0.0` 与 `0.0` 也是, `5` 与 FLOAT 列里的
+`5.0` 也是。查询缓存同样按这个值做键: 修到一半时探针抓到 —— 缓存按查询用的 Value 存,
+`'2026-03-15'` 与 `Date` 各一份, 写入只让 `Date` 那份失效, 文本拼法的缓存项一直是建索引
+那一刻的旧行, `WHERE d = '2026-03-15'` 因此少返回行。
+
+- 列索引放不下的列类型, Rust API 的 `create_column_index` 直接报错, 什么都不留下
+  （BLOB、VECTOR、GEOMETRY）—— 此前建得出来, 之后每次写入都失败。SQL 的
+  `CREATE INDEX … USING COLUMN` 对 BLOB、VECTOR 报错; 在 GEOMETRY 列上建的是空间索引,
+  从来不是列索引
+- Rust API 的 `create_column_index` / `create_column_index_with_name` 在不存在的表 / 列上
+  从"返回 Ok、什么都不做"改成报错（SQL 的 `CREATE INDEX` 一直是报错的）
+- Rust API 用自定义名字建的列索引（`create_column_index_with_name`）建好就以 `"{表}.{列}"`
+  可查、可维护 —— 此前只有 SQL 建的会登记这个别名, Rust API 建的要重开一次才找得到
+
+### 🔴 TIMESTAMP 列接受任何文本, 存成 1970-01-01
+
+TIMESTAMP 列对字符串字面量不校验, 而写盘层只认它解析得出来的形式 —— 解析不出来的一律存成
+micros = 0。已发布的 0.18.6 上（默认配置即可复现）:
+
+| 写入 | 存成 |
+|---|---|
+| `'2026-01-01T00:00:05Z'`、`'2026-01-01 08:00:05+08:00'` | 1970-01-01 00:00:00 |
+| `'not a timestamp'`、`'2026-01-15 10:30:00xyz'` | 1970-01-01 00:00:00 |
+| `'2024-02-30'`、`'2024-02-30 10:00:00'` | 2024-03-01（悄悄进位） |
+| `'2024-01-15 25:00:00'` | 2024-01-16 01:00:00（悄悄溢出到第二天） |
+
+checkpoint 和重开之后都一样。`UPDATE … SET ts = 'garbage'`、Rust API `insert_row` 传文本
+同样。DATE 列一直是严格校验的。
+
+修复: 解析器逐字段校验（日历上的一天、时 < 24、分 / 秒 < 60、时区之后不能再有东西）,
+接受 `Z`、`±HH:MM`、`±HHMM`、`±HH` 四种时区写法（同一个时刻）; TIMESTAMP 列的文本必须解析
+得出来, 否则与 DATE 一样报 "Type mismatch for column 'ts': expected Timestamp"; 写盘层遇到
+解析不出来的文本报错而不是存 0, 并且先校验后写（此前文本超过 4 GiB 的检查在写了一半之后
+才报错, 把整批的列缓冲错开）。只有日期带时区（`'2024-01-15+01:00'`）与不带冒号的 `080005`
+不是支持的写法。
+
 ### 🔴 写缓冲"涨满"过一次之后, 每写一行刷一次盘
 
 一张表的写缓冲只要涨过刷盘的门槛一次（单行 INSERT / DELETE 是 8 MiB, UPDATE 与多行
@@ -1122,7 +1392,7 @@ ThreadSanitizer（nightly，`-Zsanitizer=thread`）下 8 个线程同时做第�
 本轮的每个修复都先在未修改的 0.18.6（`240a91d`，即已发布的 v0.18.6）上复现、后修复;
 例外有两类: "自己引入、又修掉的那几处"是这一轮的改动引出来的，见对应的小节; 上面
 key / 时间戳数组那一处的证据是 ThreadSanitizer 在单元测试这一层的报告（引擎一层没有观测
-到），不是一条失败的用例。27 个新回归
+到），不是一条失败的用例。30 个新回归
 套件在 0.18.6 上都有失败的用例，修复后两种模式下全部通过。括号里是 0.18.6 上的通过数 /
 用例数（两种模式相同）:
 
@@ -1191,7 +1461,9 @@ key / 时间戳数组那一处的证据是 ThreadSanitizer 在单元测试这一
   读回来是各自的最新版本（1 / 2）
 - `test_column_index_planning` — 等值查询走不走列索引按实际命中多少行选: 两个列上的 `AND`
   每一对都是候选, 不论谁在前; 经索引与不经索引的结果相同; 别的谓词不让同一批行取两遍;
-  `LIMIT` 取够就停; 不经解析器的快路径命中很多行时改走扫描（2 / 6）
+  `LIMIT` 取够就停; 不经解析器的快路径命中很多行时改走扫描; 索引说"没有"时不再扫表
+  （负数字面量走索引）; 有索引的范围查询从索引回答, 结果与扫描相同、超过取舍线的照旧
+  扫描（2 / 8; 通过的 2 条是"两种构建结果相同"的守卫）
 - `test_config_semantics` — `wal_config.max_wal_size` 调小之后 WAL 一过线就触发 checkpoint
   （0 / 1）
 - `test_text_index_size_semantics` — 全文索引不超过文本的 2 倍（重开、追加写入之后也是）;
@@ -1202,6 +1474,20 @@ key / 时间戳数组那一处的证据是 ThreadSanitizer 在单元测试这一
 - `test_index_crash_semantics` — 索引文件被截短: 空表的列索引、全文索引（只剩页表 / 最后
   一页缺 3 个字节）; 库开着时全文索引读不出来, 查询报错而不是 0 行; 非正常关闭之后列索引
   按表重建; 页表超过保留区的大列索引重开之后再关不 panic（0 / 5）
+- `test_unreadable_column` — 读不出来的列（段文件的列索引项被改坏）: checkpoint 不替换
+  这样的段、损伤撤销之后值都在; `VACUUM` 报出"the merge was stopped and the old
+  segments were kept", 文件一个字节不变; `ALTER TABLE … ADD COLUMN` 整体失败, 列没有
+  加上; 没有索引的 `MATCH` / `ST_KNN_3D` 报错; 列索引项指向文件之外时是错误不是
+  panic, 其它列照常可读（0 / 5; 0.18.6 上分别停在"the checkpoint replaced … — the
+  values it could not read are gone"、"ALTER TABLE … succeeded"、"MATCH returned 1
+  rows from a table with 101 matches"、"ST_KNN_3D returned []"、一个 panic）
+- `test_column_index_integrity` — 列索引文件与表一致: BOOLEAN / TIMESTAMP / DATE 列上
+  建索引时已有的行在索引里、之后的写入进索引、重开之后还是对的; 批里有一行是 NULL 时
+  其余的行照常进索引; 干净重开不重写文件; 直接 Drop 之后文件是全的; 放不下的列类型
+  直接报错; 键按列存下来的值算、保序（2 / 9; 通过的 2 条是"损坏的文件、与表对不上的
+  文件按表重建" —— 0.18.6 每次打开都重建）
+- `test_timestamp_literal_semantics` — TIMESTAMP 列的文本: 十种写法是同一个时刻; 不是
+  时间戳的文本被拒绝、行不存; DATE 列不变（0 / 3）
 
 `index_metadata` 里新增两条（`index_names_are_resolved_against_existing_tables_longest_table_name_first`、
 `index_files_without_a_registry_entry_are_adopted_when_table_and_column_exist`）守的是这一轮新写的
@@ -1237,6 +1523,16 @@ key / 时间戳数组那一处的证据是 ThreadSanitizer 在单元测试这一
   `bulk_load_replaces_the_whole_page_table`（110 万个键的树重灌成 3 个键之后, 页表与文件
   都只剩新树）; 头两条守的是这一轮新写的换文件（临时文件是这一轮才有的）, 第三条守的是
   "页表整体换掉"这个改法本身
+- `index::btree_generic::tests::the_file_says_which_pages_are_overflow`（见"B-tree 文件头"
+  一节: 刷盘、重开之后文件里的位图与内存里的集合相同; 文件头换回版本 3 的样子也还能
+  打开, 下一次整体写入之后是当前版本）
+- `types::timestamp::tests` 4 条: 四种时区后缀是同一个时刻; 日历日、时、分、秒逐字段
+  校验; 小数秒的位数与补零; 与 ISO 写法往返（含 1970 年之前）
+- `database::indexes::column::tests` 4 条: 写失败的索引在下一次 checkpoint 按表重建;
+  登记项标着 stale 的索引重开时重建; 重建不了的留在查询之外; 自定义名字的列索引建好
+  就以 `表.列` 可查、可维护
+- `database::core::stop_signal_tests::a_stopped_signal_ends_its_sleep_at_once`（见
+  "`close()` 不再为后台线程等 100 ms"一节）
 
 落盘时的两处扫描改成带缓冲读，各有一条守卫:
 `disk_graph::tests::sidecar_keeps_the_latest_record_of_every_node` 与
@@ -1263,17 +1559,17 @@ key / 时间戳数组那一处的证据是 ThreadSanitizer 在单元测试这一
   候选状态覆盖）。改后 30 轮在两种模式下各 4 / 4 通过
 
 回归（本轮提交的源码; 每个二进制内 `--test-threads=1`，与 CI 同一份跳过清单）:
-`cargo test --workspace --all-features` 的全量矩阵，372 个测试二进制 + 文档测试，
-向量化执行器关 / 开各一遍 —— 各 4,634 条通过、0 失败（219 条是既有的 ignored; 文档测试
-各 1 条通过）。这一遍是最终源码。它的前几遍里各有一处偶发或待查的失败: `test_m5_mines`
-一次（原因见上面 `test_m5_mines` 那一节）; 向量化执行器关闭的那一遍里
-`test_stability_round5` 一次（原因见"正在重写索引文件时被 kill"一节）。中途
-自己引入过三处问题（去掉查询时的合并之后 `MATCH` / 空间近邻读到旧版本; 落盘扫描的一版把
-记录长度算错; `DROP TABLE` 不再摘掉没登记的列索引），另有两条读路径落到空间列那个本来就是
-平方级的查找上，都被全量矩阵和既有测试拦下来修掉了，见上面对应的小节。
+`cargo test --workspace --all-features` 的全量矩阵，375 个测试二进制 + 文档测试，
+向量化执行器关 / 开各一遍 —— 各 4,665 条通过、0 失败（219 条是既有的 ignored; 文档测试
+各 1 条通过）。这一遍是最终源码，两种模式都没有失败。上一批的全量矩阵里有过的两处偶发或
+待查的失败（`test_m5_mines` 一次、关闭模式里 `test_stability_round5` 一次; 原因见对应的
+小节）这一遍都没有出现。中途自己引入或漏掉的问题 —— 去掉查询时的合并之后 `MATCH` /
+空间近邻读到旧版本; 落盘扫描的一版把记录长度算错; `DROP TABLE` 不再摘掉没登记的列索引;
+两条读路径落到空间列那个本来就是平方级的查找上; 这一批里空间近邻的报错分支在读取器改成
+可失败之前走不到、`ALTER TABLE ADD COLUMN` 在合并中止时登记项先加了列 —— 都被全量
+矩阵、既有测试和针对它们的回归测试拦下来修掉了，见上面对应的小节。
 
-
-CI 的"向量化执行器关闭"回归矩阵加入这 27 个套件。
+CI 的"向量化执行器关闭"回归矩阵加入这 30 个套件。
 
 ### 文档
 
@@ -1365,16 +1661,43 @@ CI 的"向量化执行器关闭"回归矩阵加入这 27 个套件。
   的核对）; docs/07 的"Bulk Write Strategy" 与 docs/09 补上索引文件被截短时重建、
   读不出来时报错
 
+这一批（读不出来的列、列索引键、范围与空结果、索引文件的打开与关闭、TIMESTAMP 字面量）:
+
+- docs/05: 新增 "A value that cannot be read"（合并中止时 `VACUUM` / `ALTER TABLE` /
+  checkpoint / 查询各自的行为、怎么恢复）与 "What happens to an index at open"（文件头的
+  条目数与溢出页位图、什么时候用文件、什么时候重建、核对条目数的代价、`open()` /
+  `close()` 的实测）; "How an index file is rewritten" 改成只写有变更的索引;
+  `close()` 等后台线程
+- docs/07: 实测表按这一轮重测（100 万行 / 30 万行两张表加上范围、空结果、负数的行,
+  0.18.6 的对照数字; 取舍线对范围同样适用）; "When to Use" 的范围与空结果两条; 键保序
+  与 0.18.6 的文件重建一次; 放不下的列类型; 新增 "What Keeps the Index Current"（每一种
+  写入怎么维护索引、写失败的索引怎么处理）; troubleshooting 加五行
+- docs/11: 窄的时间窗可以来自列索引; 1970 年之前的边界在里面
+- docs/13: TIMESTAMP 列接受的写法（一张表）与逐字段校验
+- docs/14: `create_column_index` 的报错与"不在服务中"时的语义; `query_by_column_range`
+  的边界与顺序
+- docs/16: 新增 "Does a checkpoint or `close()` rewrite my indexes?" 与 "`VACUUM` failed
+  with 'the merge was stopped …'"; "怎么确认索引被用到"按 `EXPLAIN` 的实际含义改写;
+  数据类型一节加 TIMESTAMP 与 DATE 两行
+
 已知的、这一轮没有动的:
 
-- 列索引查不到值时仍然扫整张表: 索引给出空结果而后台建索引线程在跑, 就回落到扫描 ——
-  而这个线程在开库期间一直在。可以收窄成"这个索引还没建完", 但列索引的写入路径会吞掉
-  更新错误（只记日志）, 手头没有一个可靠的"索引已完整"的信号, 收窄它有返回错误空结果的
-  风险。连带地, 两个等值谓词的交集为空时（100 万行上 `cat = 'c500' AND n = 3`）与没有
-  索引一样快慢（5.2 ms）
+- 读路径把读不出来的值当 NULL: `SELECT` 里是 NULL, `WHERE` 里当不匹配。现在合并遇到它
+  会中止（见上面"合并 / 压缩把读不出来的值写成 NULL"一节）, 没有 MATCH 索引的 `MATCH`
+  与没有空间索引的近邻查询报错; 其余几十处（逐行物化的那条扫描路径、段级扫描函数里
+  的 `.ok()`）没有逐个改成报错。另外段文件的载荷没有校验和: 长度对得上的垃圾读出来
+  就是垃圾值, 这一层查不出来
+- 合并被中止的段在重开之前不再参与合并: 之后写入的尾巴段照常合并, 底段留着,
+  checkpoint 每次记一条警告 —— 直到段文件修好
+- `COUNT(*)` 与其它聚合带 WHERE 谓词时仍走聚合路径扫表: 100 万行上
+  `SELECT COUNT(*) … WHERE cat = 'nobody'` 约 1 ms, 同一条件的 `SELECT id` 是
+  0.002 ms
+- 索引上的范围查询没有 `LIMIT` 下推: 规划时取到取舍线为止（100 万行上 790 行）,
+  `… LIMIT 10` 也是先取回这些行再分页
 - 按行号取一行约 5 µs（键不在缓冲区里就一个段一个段地找; 机器忙时 10 µs 以上）, 所以
-  命中上千行的等值查询现在走扫描（100 万行上 `cat = 'c500'`, 1,000 行: 走索引空载
-  4.7 ms、忙时 10.5 ms, 扫描 5.2 / 8.4 ms）。让"一批行号"按段去取能把这条线往上推
+  命中上千行的等值查询、取到取舍线的范围查询走扫描（100 万行上 `cat = 'c500'`,
+  1,000 行: 走索引空载 4.7 ms、忙时 10.5 ms, 扫描 5.2 / 8.4 ms）。让"一批行号"按段去取
+  能把这条线往上推
 - `EXPLAIN` 回放的是逐行物化的那条执行路径, 不是 `execute()` 实际走的流式路径: 它报
   "col_segment full scan" 的查询, `execute()` 可能是从索引回答的（docs/07）
 - `GroupCommit` 几乎不合并并发提交: 8 个线程逐行 `INSERT` 每秒 304 行, `Synchronous`
@@ -1393,11 +1716,10 @@ CI 的"向量化执行器关闭"回归矩阵加入这 27 个套件。
   表和列都对得上的那些在打开时被认领并重建（见上），对不上的只是占着磁盘
 - 多段的表上，表达式上的聚合与 JOIN 走逐行物化的那条路（上面"读多段的表"一节）
 - `WHERE` 求值出错按"这一行不满足条件"算的写法还有几处: 通用路径里现在只有读盘 / 数据
-  损坏的错误报出来, 其它求值错误（未知的函数、类型不对）照旧; JOIN 的 `ON` 条件、
-  UPDATE / DELETE 的 WHERE、向量化扫描的过滤三处连读盘错误也按假算（上面"正在重写索引
-  文件时被 kill"一节）
-- 带两个 110 万行列索引的库, `open()` 0.25 s（0.18.6）→ 0.40 s: 上一批提交里就有, 没有
-  查是哪一处
+  损坏的错误报出来, 其它求值错误（未知的函数、类型不对）照旧; JOIN 的 `ON` 条件与
+  向量化扫描的过滤连读盘错误也按假算（上面"正在重写索引文件时被 kill"一节）。
+  `UPDATE` / `DELETE` 的 WHERE 取行阶段的读盘错误是报出来的（见"批量写入的行不进列
+  索引"一节末尾）
 
 ## [0.18.6] — 2026-12-07
 

@@ -88,6 +88,16 @@ let value = Value::Timestamp(ts);
 ```
 
 - Stored internally as microseconds; supports range queries and sorting
+- A `TIMESTAMP` column also takes its string spelling, and the text has to be
+  a timestamp: `YYYY-MM-DD`, with `T` or a space and a time, optional
+  fraction of a second, optional zone (`Z`, `+08:00`, `-0500`, `+08`). An
+  integer is microseconds. `'not a timestamp'`, `'2024-02-30'` and
+  `'2024-01-15 25:00:00'` are refused ("Type mismatch for column …: expected
+  Timestamp"). Before 0.18.7 they were stored as 1970-01-01. All the forms:
+  [Timestamp Index](./11-timestamp-index.md#data-modeling)
+- A `DATE` column takes `YYYY-MM-DD` (and one-digit month and day:
+  `'2024-2-9'`), a timestamp or an integer number of days; the day has to
+  exist
 
 #### Date/time functions
 

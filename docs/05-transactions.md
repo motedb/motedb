@@ -173,22 +173,82 @@ single segment where a fast path exists — on a table of one million rows
 table that is read a lot and written rarely, `VACUUM` brings it back to one
 segment.
 
+### A value that cannot be read
+
+A merge copies every value of the old segments into the new one. When a value
+cannot be read — a segment file truncated or torn, a column's bytes unreadable
+— the merge stops at that value, before anything is written: the old segments
+stay as they are, the manifest is not touched, and the table keeps answering
+queries. What you see depends on the statement that ran the merge:
+
+- `VACUUM` returns the error after its other steps —
+  `table 't': the merge was stopped and the old segments were kept — segment
+  12, row 3, column 1: … cannot be read: …`
+- `ALTER TABLE … ADD COLUMN` returns the error and the column is not added
+- a checkpoint (explicit, automatic, or the one `close()` runs) and a query
+  that folds the tail segments write a warning to the log and carry on
+
+A segment that stopped a merge is skipped by the next merge until the database
+is reopened; the merge returns the same error at once instead of walking the
+table again. Reads are not affected: a value that cannot be read is `NULL` to
+a `SELECT`, and `MATCH` or a spatial nearest-neighbour query without an index
+on that column returns an error. The old segments are intact, so the data is
+whatever the damaged file still holds — repair it from a backup rather than
+waiting for a merge.
+
+Before 0.18.7 the merge wrote `NULL` for every value it could not read and
+then retired the old segments: one checkpoint turned a damaged column into an
+empty one for good, and `VACUUM` reported success. Regression:
+`tests/test_unreadable_column.rs`.
+
 ### How an index file is rewritten
 
 A column index and the postings of a full-text index are each one B-tree
-file: a page table at the front, the pages after it. A checkpoint, `close()`
-and `CREATE INDEX` rewrite such a file as a whole — into a temporary file
-next to it (`<name>.tmp`), synced, then renamed over the old one. A process
-killed during the rewrite leaves the old file or the new one, never a mix; a
-`.tmp` file left behind is removed the next time the index is opened. While
-a checkpoint runs there are briefly two copies of each index file on disk —
-plan for that space. When an index file is opened it is checked against the
-file's length; one that is shorter than its page table is rebuilt from the
-table. Before 0.18.7 the rewrite happened in place: a kill in the middle
-left an old page table over a new file, and after the reopen a column index
-reported "Page … not found in page table" while a full-text index answered
-`MATCH` with fewer rows, or none, without an error. Regression:
-`tests/test_index_crash_semantics.rs`.
+file: a header with the page table, the pages after it. When the tree has
+changed since its last full write, a checkpoint, `close()` and `CREATE INDEX`
+rewrite such a file as a whole — into a temporary file next to it
+(`<name>.tmp`), synced, then renamed over the old one. An index nothing was
+written to is left alone: a checkpoint with nothing to flush does not touch
+its file. A process killed during the rewrite leaves the old file or the new
+one, never a mix; a `.tmp` file left behind is removed the next time the index
+is opened. While a checkpoint runs there are briefly two copies of each index
+file it rewrites on disk — plan for that space. When an index file is opened
+it is checked against the file's length; one that is shorter than its page
+table is rebuilt from the table. Before 0.18.7 the rewrite happened in place:
+a kill in the middle left an old page table over a new file, and after the
+reopen a column index reported "Page … not found in page table" while a
+full-text index answered `MATCH` with fewer rows, or none, without an error.
+Regression: `tests/test_index_crash_semantics.rs`.
+
+### What happens to an index at open
+
+The header of an index file says two things about its pages: how many entries
+the leaves hold, and which pages carry overflow data. So opening one reads
+its header and no page — the first page is read by the first query that
+needs it. (Before 0.18.7 the first 16 bytes of every page were read at every
+`open()`, to tell overflow pages from the others — about 0.3 s for two column
+indexes of a million rows each.)
+
+A column index file is then used as it is only when all of this holds: the
+last close was clean, the table had no WAL replay, no write into the index
+has failed, the file was not written by a release before 0.18.7 — and, the
+check that makes the rest shortcuts, its entry count equals the number of
+live rows whose value in that column is not `NULL`. That count is one walk
+over the column, about 10 ms per million values. Anything else is rebuilt
+from the table before `open()` returns; one that cannot be rebuilt is left
+out of service — queries scan the table — until the next checkpoint manages
+it. A full-text index is checked the same way, by its row count.
+
+Before 0.18.7 every `open()` rebuilt every column index from the table, also
+after a clean close, and every `close()` wrote each of them out again. For a
+database with two column indexes of a million rows each (release build, best
+of five, with other applications using the machine): `open()` 523 ms → 56 ms,
+`close()` 488 ms → 7 ms.
+
+`close()` also tells its background threads to stop and waits for them; the
+wait ends as soon as they have stopped. Before 0.18.7 it was a fixed wait of
+about 100 ms — a database without indexes took 32–120 ms to close after a
+bulk load of a million rows, and takes 15–18 ms now.
 
 ### Dropping an index or a table
 

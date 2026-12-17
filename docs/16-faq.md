@@ -11,7 +11,7 @@ A: `db.transaction_stats().active_transactions` counts them; roll one back with 
 ## Indexes
 
 **Q: Queries are still slow after creating an index?**
-A: Run `EXPLAIN SELECT` to inspect the execution plan and confirm that the WHERE columns match the indexed columns; `SHOW INDEXES FROM <table>` lists the indexes a table has. (There is no `ANALYZE` statement: the index statistics the planner uses are taken from the data as needed.)
+A: A column index is used only when the equality or the range matches few rows — about 0.08% of the table, 790 rows in a million — because fetching a row by its id costs about a thousand times what meeting it in a scan does; past that the scan is the cheaper plan and is chosen ([Column Index](./07-column-index.md)). Run `SHOW INDEXES FROM <table>` to confirm the index exists, and check that the `WHERE` compares the indexed column with a literal: `n = 5`, `n BETWEEN 3 AND 5` and `n < 0` qualify, `n + 1 = 5` does not. There is no `ANALYZE` statement: the planner looks the value up in the index before choosing.
 
 **Q: Low recall from vector index?**
 A: Ensure the `Vector` dimensions match those used at index creation time. Increase `R/L` parameters or add a reranking step at the SQL layer.
@@ -43,13 +43,19 @@ A: `db.flush()` writes the rows that are still in the write buffer out to the ta
 **Q: Does a checkpoint rewrite the whole table?**
 A: No. A checkpoint merges only the segments written since the last merge; the bulk of a large table stays as it is, so the cost of a checkpoint after a small write does not grow with the size of the table. Superseded row versions and delete tombstones in that bulk are reclaimed when the newer segments grow to half its size, or by `VACUUM` (which rewrites each table into one segment). Queries do not rewrite the table either, and `close()` does what a checkpoint does. Before 0.18.7 a checkpoint, `close()` and many kinds of query rewrote every segment of the table. See "What a checkpoint rewrites" in [Transactions](./05-transactions.md).
 
+**Q: Does a checkpoint or `close()` rewrite my indexes?**
+A: Only the ones written to since their last full write; a checkpoint with nothing to flush does not touch an index file, and neither does `close()`. Opening the database uses each column index file as it is when it agrees with the table — its entry count against the table's number of values — and rebuilds it otherwise. Before 0.18.7 every `open()` rebuilt every column index and every `close()` wrote each of them again. See "What happens to an index at open" in [Transactions](./05-transactions.md).
+
+**Q: `VACUUM` failed with "the merge was stopped and the old segments were kept — … cannot be read". Is my data lost?**
+A: Not by that statement. A merge copies every value of the old segments into the new one; this one stopped at the first value it could not read, before writing anything. The old segments are as they were and the table keeps answering queries. The damaged column is whatever its file still holds: a value that cannot be read comes back as `NULL`, and `MATCH` or a spatial nearest-neighbour query on that column returns an error. Restore the segment files from a backup. Until then every `VACUUM` returns the same error, `ALTER TABLE … ADD COLUMN` fails, and checkpoints log a warning and leave the table as it is (see "A value that cannot be read" in [Transactions](./05-transactions.md#a-value-that-cannot-be-read)). Before 0.18.7 the merge wrote `NULL` over every value it could not read and then retired the old segments — the column was lost for good, and `VACUUM` reported success.
+
 **Q: Can I disable WAL?**
 A: No — there is no switch for it; every write goes to `<database>/wal`. What you can choose is when it is synced, with `wal_config.durability_level`: `GroupCommit` (the default) fsyncs before a write is acknowledged, `Periodic` every `interval_ms`, and `NoSync` never fsyncs — benchmarks only.
 
 ## Debugging
 
 **Q: How can I verify that an index is being used?**
-A: Run `SHOW INDEXES FROM <table>` to list indexes. Use `EXPLAIN` to display which index names are used in the query plan.
+A: `SHOW INDEXES FROM <table>` lists the indexes. `EXPLAIN SELECT …` replays the statement on the row-by-row path and reports what that path does; `execute()` streams the statement and may answer it from an index without `EXPLAIN` showing it. To tell which one answered a query, time it with and without the index ([Column Index](./07-column-index.md)).
 
 **Q: How can I check current memory and index status?**
 A: `db.vector_index_stats(name)` returns the number of vectors, the dimension, the cache hit rate and the memory and disk usage of a vector index; `db.transaction_stats()` returns the transaction counters. There is no statistics call for spatial, full-text or column indexes.
