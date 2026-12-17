@@ -1,14 +1,119 @@
 //! Column Index Operations
 //!
-//! Extracted from database_legacy.rs
 //! Provides column value indexing for WHERE clause optimization
 
 use crate::database::core::MoteDB;
 use crate::database::index_metadata::{IndexMetadata, IndexType};
-use crate::index::column_value::{ColumnValueIndex, ColumnValueIndexConfig};
-use crate::types::{RowId, Value};
+use crate::index::column_value::{
+    normalize_for_column, sortable_f64_bits, sortable_i64_bits, value_key_bytes, ColumnValueIndex,
+    ColumnValueIndexConfig,
+};
+use crate::types::{ColumnType, RowId, Value};
 use crate::{Result, StorageError};
 use std::sync::Arc;
+
+/// The column types a column index can be built on.
+pub(crate) fn column_is_indexable(col_type: &ColumnType) -> bool {
+    matches!(
+        col_type,
+        ColumnType::Integer
+            | ColumnType::Float
+            | ColumnType::Boolean
+            | ColumnType::Timestamp
+            | ColumnType::Date
+            | ColumnType::Text
+    )
+}
+
+/// The key a stored `value` of a `col_type` column has in a column index —
+/// the same bytes `ColumnValueIndex` derives for it.
+fn stored_key_of_value(col_type: &ColumnType, value: &Value) -> Result<[u8; 64]> {
+    normalize_for_column(col_type, value).and_then(|v| value_key_bytes(&v))
+}
+
+/// One column of one stored table image, opened for an index fill.
+enum ColumnRead {
+    Fixed(crate::storage::lsm::columnar::FixedSegment),
+    Text(crate::storage::lsm::columnar::TextSegment),
+}
+
+impl ColumnRead {
+    /// Column `col_position` of a `col_type` column in a stored table
+    /// image. An error rather than a missing column: an index built by
+    /// skipping what it could not read answers queries with rows missing and
+    /// no sign of it. `where_` names the image in the message.
+    fn open(
+        sst: &crate::storage::lsm::columnar::ColumnarSSTable,
+        col_position: usize,
+        col_type: &ColumnType,
+        where_: &str,
+    ) -> Result<Self> {
+        let unreadable = |what: &str, e: StorageError| {
+            StorageError::Corruption(format!(
+                "column {col_position} ({what}) of {where_} cannot be read: {e}"
+            ))
+        };
+        if matches!(col_type, ColumnType::Text) {
+            sst.read_text(col_position)
+                .map(ColumnRead::Text)
+                .map_err(|e| unreadable("text", e))
+        } else {
+            sst.read_fixed_i64(col_position)
+                .map(ColumnRead::Fixed)
+                .map_err(|e| unreadable("fixed", e))
+        }
+    }
+
+    /// The key the value in row `i` has in an index on a `col_type` column;
+    /// `None` when it is NULL. Byte for byte what `ColumnValueIndex` derives
+    /// for the same stored value — Integer, Timestamp (micros) and Date (days)
+    /// as an order-preserving i64, Float order-preserving, Boolean as 0/1,
+    /// Text as its first 64 bytes.
+    fn key_at(&self, col_type: &ColumnType, i: usize) -> Result<Option<[u8; 64]>> {
+        let mut buf = [0u8; 64];
+        let present = match (self, col_type) {
+            (
+                ColumnRead::Fixed(f),
+                ColumnType::Integer | ColumnType::Timestamp | ColumnType::Date,
+            ) => match f.get_i64(i) {
+                Some(v) => {
+                    buf[..8].copy_from_slice(&sortable_i64_bits(v).to_be_bytes());
+                    true
+                }
+                None => false,
+            },
+            (ColumnRead::Fixed(f), ColumnType::Float) => match f.get_f64(i) {
+                Some(v) => {
+                    buf[..8].copy_from_slice(&sortable_f64_bits(v).to_be_bytes());
+                    true
+                }
+                None => false,
+            },
+            (ColumnRead::Fixed(f), ColumnType::Boolean) => match f.get_bool(i) {
+                Some(b) => {
+                    buf[0] = u8::from(b);
+                    true
+                }
+                None => false,
+            },
+            (ColumnRead::Text(t), ColumnType::Text) => match t.get_str(i) {
+                Some(s) => {
+                    let raw = s.as_bytes();
+                    let len = raw.len().min(64);
+                    buf[..len].copy_from_slice(&raw[..len]);
+                    true
+                }
+                None => false,
+            },
+            _ => {
+                return Err(StorageError::Index(format!(
+                    "{col_type:?} columns cannot have a column index"
+                )))
+            }
+        };
+        Ok(present.then_some(buf))
+    }
+}
 
 impl MoteDB {
     /// Create a column value index for WHERE clause optimization
@@ -30,6 +135,10 @@ impl MoteDB {
     }
 
     /// Create a column value index with custom name
+    ///
+    /// The index can hold Integer, Float, Boolean, Timestamp, Date and Text
+    /// columns. It is filled from the table before this returns; a fill that
+    /// fails leaves no index behind (the error says why).
     pub fn create_column_index_with_name(
         &self,
         table_name: &str,
@@ -37,9 +146,13 @@ impl MoteDB {
         index_name: &str,
     ) -> Result<()> {
         ensure_open!(self);
-        let indexes_dir = self.path.join("indexes");
-        std::fs::create_dir_all(&indexes_dir)?;
-        let index_path = indexes_dir.join(format!("column_{}.idx", index_name));
+        let col_type = self.indexed_column_type(table_name, column_name)?;
+        let index_path = self.column_index_path(index_name);
+        if let Some(dir) = index_path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        // Whatever file is there is not a starting point for a new index.
+        let _ = std::fs::remove_file(&index_path);
 
         // During CREATE INDEX, use a larger buffer (32 MB) to reduce BTree flush
         // frequency. With default 1 MB, 300K entries require ~21 flushes.
@@ -49,34 +162,44 @@ impl MoteDB {
             ..Default::default()
         };
         let index = ColumnValueIndex::create(
-            index_path,
+            &index_path,
             table_name.to_string(),
             column_name.to_string(),
             config,
         )?;
-
+        index.set_column_type(col_type.clone());
         let index_arc = Arc::new(index);
+
+        // Visible from the first row of the fill on, under both names: a write
+        // that lands meanwhile finds the index and maintains it itself.
+        let standard = format!("{}.{}", table_name, column_name);
         self.column_indexes
             .insert(index_name.to_string(), index_arc.clone());
+        self.column_indexes
+            .entry(standard)
+            .or_insert_with(|| index_arc.clone());
 
-        // Populate from existing data
-        let _ = self.populate_column_index(&index_arc, table_name, column_name);
-
+        let built = self
+            .populate_column_index_counted(&index_arc, table_name, column_name, &col_type)
+            .and_then(|_| index_arc.flush());
         // 🔑 Shrink the build buffer back to steady state. The ≥32MB buffer
         // above is only for the one-shot populate; kept at runtime it lets
         // incremental inserts pile up ~500K entries before a single giant
         // drain (multi-second stall inside one INSERT batch).
-        let _ = index_arc.flush_buffer();
         index_arc.set_mem_buffer_size(self.column_index_buffer_size);
+        if let Err(e) = built {
+            self.forget_column_index(&index_arc);
+            let _ = std::fs::remove_file(&index_path);
+            return Err(e);
+        }
+        index_arc.mark_rebuilt();
 
         // 🔴 0.18.7: 登记项。SQL 的 CREATE INDEX 自己登记（那条路径调到这里, 名字已经
         // 在登记表里, 这里就不再写一遍）; Rust 的 create_column_index /
         // create_column_index_with_name 此前不登记 —— SHOW INDEXES 看不到这个索引,
         // DROP INDEX 报 "not found", DROP TABLE 不清理, 重开时 WAL 重放触发的重建也
         // 只认登记项: 表重放回了旧行, 索引停在落盘时的样子。表和列都在时才登记。
-        if self.index_registry.get(index_name).is_none()
-            && self.table_has_column(table_name, column_name)
-        {
+        if self.index_registry.get(index_name).is_none() {
             self.index_registry.register(IndexMetadata::new(
                 index_name.to_string(),
                 table_name.to_string(),
@@ -88,335 +211,633 @@ impl MoteDB {
         Ok(())
     }
 
-    /// (Re)populate a column index from the table's current data.
+    /// The file of column index `index_name`.
+    pub(crate) fn column_index_path(&self, index_name: &str) -> std::path::PathBuf {
+        self.path
+            .join("indexes")
+            .join(format!("column_{index_name}.idx"))
+    }
+
+    /// The type of `table.column`, after checking a column index can hold it.
+    pub(crate) fn indexed_column_type(
+        &self,
+        table_name: &str,
+        column_name: &str,
+    ) -> Result<ColumnType> {
+        let schema = self.table_registry.get_table(table_name)?;
+        let col_def = schema
+            .columns
+            .iter()
+            .find(|c| c.name == column_name)
+            .ok_or_else(|| StorageError::ColumnNotFound(column_name.to_string()))?;
+        if !column_is_indexable(&col_def.col_type) {
+            return Err(StorageError::Index(format!(
+                "a column index cannot be built on {}.{}: {:?} columns are not supported \
+                 (Integer, Float, Boolean, Timestamp, Date, Text)",
+                table_name, column_name, col_def.col_type
+            )));
+        }
+        Ok(col_def.col_type.clone())
+    }
+
+    /// Build the column index `index_name` on `table.column` from scratch and
+    /// return it — not yet visible to queries or writes; that is the caller's
+    /// step. A new file is written, whatever was there is not read.
     ///
-    /// Shared by CREATE INDEX and the reopen path: under the async index
-    /// pipeline close() skips index flushes (indexes are derived data,
-    /// "rebuilt on restart"), so every open must rebuild from storage or
-    /// the index reloads stale/empty and `needs_rebuild=false` disables
-    /// the async rebuild safety net.
+    /// With writers locked out around the call, the index and the table agree
+    /// the moment it becomes visible. The fill and the file are both checked:
+    /// the file has to end up saying it holds exactly as many entries as the
+    /// table has values.
+    pub(crate) fn rebuild_column_index(
+        &self,
+        table_name: &str,
+        column_name: &str,
+        index_name: &str,
+    ) -> Result<Arc<ColumnValueIndex>> {
+        let col_type = self.indexed_column_type(table_name, column_name)?;
+        let index_path = self.column_index_path(index_name);
+        if let Some(dir) = index_path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        // Stale, damaged or half-written: none of it is a starting point.
+        let _ = std::fs::remove_file(&index_path);
+
+        let config = ColumnValueIndexConfig {
+            mem_buffer_size: self.column_index_buffer_size.max(32 * 1024 * 1024),
+            ..Default::default()
+        };
+        let index = ColumnValueIndex::create(
+            &index_path,
+            table_name.to_string(),
+            column_name.to_string(),
+            config,
+        )?;
+        index.set_column_type(col_type.clone());
+        let index_arc = Arc::new(index);
+        let built = self
+            .populate_column_index_counted(&index_arc, table_name, column_name, &col_type)
+            .and_then(|built| {
+                index_arc.flush()?;
+                match index_arc.stored_entry_count() {
+                    Some(n) if n == built => Ok(()),
+                    other => Err(StorageError::Corruption(format!(
+                        "column index '{}' was built with {} entries, its file says {:?}",
+                        index_name, built, other
+                    ))),
+                }
+            });
+        index_arc.set_mem_buffer_size(self.column_index_buffer_size);
+        if let Err(e) = built {
+            let _ = std::fs::remove_file(&index_path);
+            return Err(e);
+        }
+        index_arc.mark_rebuilt();
+        Ok(index_arc)
+    }
+
+    /// Make `index` the column index queries and writes see for
+    /// `table.column`, under its own name and under `"{table}.{column}"`.
+    pub(crate) fn publish_column_index(
+        &self,
+        table_name: &str,
+        column_name: &str,
+        index_name: &str,
+        index: Arc<ColumnValueIndex>,
+    ) {
+        let standard = format!("{}.{}", table_name, column_name);
+        self.column_indexes
+            .insert(index_name.to_string(), index.clone());
+        self.column_indexes.insert(standard, index);
+    }
+
+    /// Take an index out of the query-visible set under every name it has.
+    pub(crate) fn forget_column_index(&self, index: &Arc<ColumnValueIndex>) {
+        let names: Vec<String> = self
+            .column_indexes
+            .iter()
+            .filter(|e| Arc::ptr_eq(e.value(), index))
+            .map(|e| e.key().clone())
+            .collect();
+        for name in names {
+            self.column_indexes.remove(&name);
+        }
+    }
+
+    /// A write into the column index on `table.column` failed. The row itself
+    /// is stored, so the index is wrong from here on — and a wrong index
+    /// answers queries with rows missing, or rows that are gone. Take it out
+    /// of the query-visible set until it has been rebuilt from the table, and
+    /// say so in the registry, which outlives this process: the next
+    /// checkpoint, close or open rebuilds it.
+    pub(crate) fn column_index_write_failed(
+        &self,
+        table_name: &str,
+        column_name: &str,
+        error: &StorageError,
+    ) {
+        warn_log!(
+            "[column index] {}.{}: a write failed ({}); the index is taken out of service \
+             until it has been rebuilt from the table",
+            table_name,
+            column_name,
+            error
+        );
+        let standard = format!("{}.{}", table_name, column_name);
+        if let Some(index_ref) = self.column_indexes.get(&standard) {
+            let index = Arc::clone(index_ref.value());
+            drop(index_ref);
+            index.mark_incomplete();
+            self.forget_column_index(&index);
+        }
+        match self
+            .index_registry
+            .find_by_column(table_name, column_name, IndexType::Column)
+        {
+            Some(name) => self.index_registry.mark_stale(&name),
+            None => self.index_registry.mark_stale(&standard),
+        }
+    }
+
+    /// Rebuild the column indexes a failed write took out of service.
+    ///
+    /// With every writer locked out (the checkpoint's lock order: all
+    /// autocommit stripes, then the global write lock), so that no row can
+    /// land between the fill and the moment the new index becomes visible.
+    /// One that cannot be rebuilt stays out of service and is tried again
+    /// next time; queries scan the table meanwhile.
+    pub(crate) fn rebuild_stale_column_indexes(&self) {
+        let stale: Vec<(String, String, String)> = self
+            .index_registry
+            .list_by_type(IndexType::Column)
+            .into_iter()
+            .filter_map(|name| {
+                let meta = self.index_registry.get(&name)?;
+                meta.stale
+                    .then_some((name, meta.table_name, meta.column_name))
+            })
+            .collect();
+        if stale.is_empty() {
+            return;
+        }
+        let _stripes: Vec<parking_lot::MutexGuard<'_, ()>> =
+            self.autocommit_locks.iter().map(|s| s.lock()).collect();
+        let _writers = self.write_lock.lock();
+        for (name, table, column) in stale {
+            match self.rebuild_column_index(&table, &column, &name) {
+                Ok(index) => {
+                    self.publish_column_index(&table, &column, &name, index);
+                    self.index_registry.clear_stale(&name);
+                }
+                Err(e) => warn_log!(
+                    "[column index] '{}': rebuild failed ({}); it stays out of service",
+                    name,
+                    e
+                ),
+            }
+        }
+    }
+
+    /// An index that could not be written whole is not trusted with queries
+    /// either: out of service until it has been rebuilt from the table.
+    pub(crate) fn column_index_unusable(&self, index: &Arc<ColumnValueIndex>) {
+        index.mark_incomplete();
+        self.forget_column_index(index);
+        if let Some(name) = self.index_registry.find_by_column(
+            index.table_name(),
+            index.column_name(),
+            IndexType::Column,
+        ) {
+            self.index_registry.mark_stale(&name);
+        }
+    }
+
+    /// Flush every column index whose file is behind, each with a deadline —
+    /// for Drop, which must not hang. `false` when one of them could not be
+    /// written whole: the caller then withholds its clean-close stamp, and
+    /// the next open rebuilds.
+    pub(crate) fn try_flush_column_indexes_bounded(&self, timeout: std::time::Duration) -> bool {
+        let mut all_written = true;
+        for index in self.distinct_column_indexes() {
+            if !index.try_flush(timeout) {
+                warn_log!(
+                    "[column index] '{}.{}': could not be written whole before close; \
+                     it is taken out of service and rebuilt",
+                    index.table_name(),
+                    index.column_name()
+                );
+                self.column_index_unusable(&index);
+                all_written = false;
+            }
+        }
+        all_written
+    }
+
+    /// The loaded column indexes, one object each: a custom-named index is
+    /// in the map twice, under its own name and under `"{table}.{column}"`.
+    pub(crate) fn distinct_column_indexes(&self) -> Vec<Arc<ColumnValueIndex>> {
+        let mut seen: Vec<*const ColumnValueIndex> = Vec::new();
+        self.column_indexes
+            .iter()
+            .filter(|e| {
+                let ptr = Arc::as_ptr(e.value());
+                if seen.contains(&ptr) {
+                    false
+                } else {
+                    seen.push(ptr);
+                    true
+                }
+            })
+            .map(|e| Arc::clone(e.value()))
+            .collect()
+    }
+
+    /// Whether the column index on `table.column` cannot vouch for its own
+    /// answers yet: `CREATE INDEX` makes an index visible to writes before it
+    /// is filled, and until the fill is done "no such value" may only mean
+    /// "not reached so far". A filled index is maintained by every write; its
+    /// empty answer is the table's.
+    pub(crate) fn column_index_is_filling(&self, table: &str, column: &str) -> bool {
+        let key = format!("{table}.{column}");
+        self.column_indexes
+            .get(&key)
+            .is_some_and(|index| index.value().needs_rebuild() || !index.value().is_complete())
+    }
+
+    /// Whether the file of `index` is the index of `table.column` as the
+    /// table stands now: it says how many entries it holds, and the table has
+    /// exactly that many live, non-NULL values in the column.
+    fn column_index_file_is_current(
+        &self,
+        index: &ColumnValueIndex,
+        table: &str,
+        column: &str,
+    ) -> Result<bool> {
+        let col_type = self.indexed_column_type(table, column)?;
+        let Some(stored) = index.stored_entry_count() else {
+            return Ok(false);
+        };
+        Ok(stored == self.count_indexable_values(table, column, &col_type)?)
+    }
+
+    /// Decide, for every column index the database knows about, whether to
+    /// use its file or rebuild it. Called once, at open.
+    ///
+    /// A file is used as it is only when all of this holds: the last close
+    /// was clean, the table had no WAL replay, the index is not marked stale
+    /// (a write into it failed), and — the check that makes the rest mere
+    /// shortcuts — the file's own entry count equals the table's number of
+    /// live non-NULL values in the column. Everything else is rebuilt from
+    /// the table. One that cannot be rebuilt is left out: queries scan the
+    /// table, and the next checkpoint tries again.
+    pub(crate) fn reconcile_column_indexes_at_open(
+        &self,
+        clean_close: bool,
+        replayed_tables: &std::collections::HashSet<String>,
+        adopted_indexes: &[(String, IndexType)],
+    ) {
+        // (index name, table, column), from the registry and — for a file
+        // whose index was never registered — from the file's name.
+        let mut work: Vec<(String, String, String)> = Vec::new();
+        for name in self.index_registry.list_by_type(IndexType::Column) {
+            if let Some((table, column)) = self.index_registry.resolve_index_name(&name) {
+                work.push((name, table, column));
+            }
+        }
+        let unregistered: Vec<String> = self
+            .column_indexes
+            .iter()
+            .map(|e| e.key().clone())
+            .filter(|key| self.index_registry.get(key).is_none())
+            .collect();
+        for key in unregistered {
+            if let Some((table, column)) = key.split_once('.') {
+                if self
+                    .index_registry
+                    .find_by_column(table, column, IndexType::Column)
+                    .is_none()
+                    && !work.iter().any(|(_, t, c)| t == table && c == column)
+                {
+                    work.push((key.clone(), table.to_string(), column.to_string()));
+                }
+            }
+        }
+
+        for (index_name, table, column) in work {
+            let standard = format!("{table}.{column}");
+            let existing = self
+                .column_indexes
+                .get(&index_name)
+                .map(|r| Arc::clone(r.value()))
+                .or_else(|| {
+                    self.column_indexes
+                        .get(&standard)
+                        .map(|r| Arc::clone(r.value()))
+                });
+            let registered = self.index_registry.get(&index_name).is_some();
+            let stale = self.index_registry.is_stale(&index_name);
+            let adopted = adopted_indexes
+                .iter()
+                .any(|(n, k)| n == &index_name && *k == IndexType::Column);
+
+            if let Some(index) = &existing {
+                let may_trust =
+                    clean_close && !stale && !adopted && !replayed_tables.contains(&table);
+                let current = if may_trust {
+                    match self.column_index_file_is_current(index, &table, &column) {
+                        Ok(current) => current,
+                        Err(e) => {
+                            // Nothing left to index.
+                            if matches!(
+                                e,
+                                StorageError::TableNotFound(_) | StorageError::ColumnNotFound(_)
+                            ) || matches!(&e, StorageError::Index(_))
+                            {
+                                debug_log!("[Recovery] column index '{index_name}' dropped: {e}");
+                                self.forget_column_index(index);
+                                continue;
+                            }
+                            warn_log!(
+                                "[Recovery] column index '{index_name}' cannot be checked ({e}); \
+                                 it is rebuilt"
+                            );
+                            false
+                        }
+                    }
+                } else {
+                    false
+                };
+                if current {
+                    debug_log!("[Recovery] column index '{index_name}' is current, using its file");
+                    if let Ok(col_type) = self.indexed_column_type(&table, &column) {
+                        index.set_column_type(col_type);
+                    }
+                    if stale {
+                        self.index_registry.clear_stale(&index_name);
+                    }
+                    continue;
+                }
+            }
+
+            if self.read_only {
+                if let Some(index) = &existing {
+                    warn_log!(
+                        "[Recovery] column index '{index_name}' cannot be rebuilt in a \
+                         read-only database; queries scan the table"
+                    );
+                    self.forget_column_index(index);
+                }
+                continue;
+            }
+            let started = std::time::Instant::now();
+            match self.rebuild_column_index(&table, &column, &index_name) {
+                Ok(index) => {
+                    debug_log!(
+                        "[Recovery] column index '{index_name}' rebuilt in {:?}",
+                        started.elapsed()
+                    );
+                    self.publish_column_index(&table, &column, &index_name, index);
+                    if registered {
+                        self.index_registry.clear_stale(&index_name);
+                    }
+                }
+                Err(e) => {
+                    if let Some(index) = &existing {
+                        self.forget_column_index(index);
+                    }
+                    if registered {
+                        self.index_registry.mark_stale(&index_name);
+                    }
+                    warn_log!(
+                        "[Recovery] ⚠️ column index '{index_name}' rebuild failed: {:?}; \
+                         queries scan the table and the next checkpoint tries again",
+                        e
+                    );
+                }
+            }
+        }
+    }
+
+    /// How many entries a current column index on `table.column` has: one per
+    /// live row whose value there is not NULL.
+    pub(crate) fn count_indexable_values(
+        &self,
+        table_name: &str,
+        column_name: &str,
+        col_type: &ColumnType,
+    ) -> Result<u64> {
+        let schema = self.table_registry.get_table(table_name)?;
+        let col_def = schema
+            .columns
+            .iter()
+            .find(|c| c.name == column_name)
+            .ok_or_else(|| StorageError::ColumnNotFound(column_name.to_string()))?;
+        self.walk_column_index_keys(table_name, col_def.position, col_type, None)
+    }
+
+    /// (Re)populate a column index from the table's current data.
     pub fn populate_column_index(
         &self,
         index_arc: &Arc<ColumnValueIndex>,
         table_name: &str,
         column_name: &str,
     ) -> Result<()> {
-        // Populate from existing data
-        if let Ok(schema) = self.table_registry.get_table(table_name) {
-            if let Some(col_def) = schema.columns.iter().find(|c| c.name == column_name) {
-                let col_position = col_def.position;
-                let col_types = schema.col_types();
+        ensure_open!(self);
+        let col_type = self.indexed_column_type(table_name, column_name)?;
+        if index_arc.column_type().is_none() {
+            index_arc.set_column_type(col_type.clone());
+        }
+        self.populate_column_index_counted(index_arc, table_name, column_name, &col_type)?;
+        index_arc.mark_rebuilt();
+        Ok(())
+    }
 
-                debug_log!("[create_column_index] Building index...");
-                let start_time = std::time::Instant::now();
+    /// Fill an index from the table; returns how many entries it took.
+    ///
+    /// An error means the index did not take every live value. Nothing is
+    /// skipped silently: an index missing rows it cannot see is wrong in the
+    /// one way no query can detect.
+    fn populate_column_index_counted(
+        &self,
+        index_arc: &Arc<ColumnValueIndex>,
+        table_name: &str,
+        column_name: &str,
+        col_type: &ColumnType,
+    ) -> Result<u64> {
+        let schema = self.table_registry.get_table(table_name)?;
+        let col_def = schema
+            .columns
+            .iter()
+            .find(|c| c.name == column_name)
+            .ok_or_else(|| StorageError::ColumnNotFound(column_name.to_string()))?;
 
-                let mut indexed_count = 0;
-                const SORT_BATCH: usize = 50000;
+        let start_time = std::time::Instant::now();
+        let mut raw_entries: Vec<([u8; 64], RowId)> = Vec::new();
+        let indexed_count = self.walk_column_index_keys(
+            table_name,
+            col_def.position,
+            col_type,
+            Some(&mut raw_entries),
+        )?;
+        debug_log!(
+            "[create_column_index] Read {} values of {}.{} in {:?}",
+            indexed_count,
+            table_name,
+            column_name,
+            start_time.elapsed()
+        );
+        // One bulk_insert_raw call — triggers bulk_load (fastest). bulk_load
+        // writes all pages + syncs superblock. No flush needed.
+        index_arc.bulk_insert_raw(std::mem::take(&mut raw_entries))?;
+        Ok(indexed_count)
+    }
 
-                // S8: multi-segment ColSegmentStore path. Flush pending buffer
-                // (cheap delta), then iterate each segment's target column directly
-                // — same O(1)-per-value access as the legacy single-SSTable fast
-                // path, extended to N segments with newest-version-wins dedup.
-                if self.has_col_segment_store(table_name) {
-                    let store = self.get_or_create_col_segment_store(table_name, col_types)?;
-                    // Only flush if there are buffered rows. Avoid triggering compaction.
-                    if store.buffered_row_count() > 0 {
-                        store.flush_buffer()?;
+    /// Every live row's value in column `col_position` of `table_name`, once,
+    /// its newest version — in a segment or still in the write buffer — the
+    /// way an index on that column has to see them.
+    ///
+    /// With `into`, the index key of each non-NULL value is pushed: the same
+    /// bytes `ColumnValueIndex` derives, so the fill, later writes and queries
+    /// all mean the same thing by a key. Either way the number of non-NULL
+    /// values is returned — what a current index has to hold.
+    /// A value that cannot be read is an error, never a skipped row.
+    fn walk_column_index_keys(
+        &self,
+        table_name: &str,
+        col_position: usize,
+        col_type: &ColumnType,
+        mut into: Option<&mut Vec<([u8; 64], RowId)>>,
+    ) -> Result<u64> {
+        // S8: multi-segment ColSegmentStore path — read the target column of
+        // each segment directly (O(1) per value), newest version per key.
+        if self.has_col_segment_store(table_name) {
+            let schema = self.table_registry.get_table(table_name)?;
+            let store = self.get_or_create_col_segment_store(table_name, schema.col_types())?;
+            // Segments and buffer as of one moment: no flush or merge in between.
+            let _flush = store.flush_lock();
+            let segs = store.segments_snapshot();
+            let mut readers: Vec<Option<ColumnRead>> = (0..segs.len()).map(|_| None).collect();
+            let mut seg_failure: Option<StorageError> = None;
+            let mut buf_failure: Option<StorageError> = None;
+            let mut seg_count = 0u64;
+            let mut buf_count = 0u64;
+            let mut buffered: Vec<([u8; 64], RowId)> = Vec::new();
+            store.for_each_live_row_of_column(
+                &segs,
+                col_position,
+                &mut |s, i| {
+                    if seg_failure.is_some() {
+                        return;
                     }
-                    // 🚀 Collect ALL entries as raw [u8;64] bytes.
-                    let segs = store.segments_snapshot();
-                    let single_seg = segs.len() == 1;
-                    let mut raw_entries: Vec<([u8; 64], RowId)> = Vec::new();
-                    use std::collections::HashSet;
-                    let mut seen_keys: Option<HashSet<u64>> = if single_seg {
-                        None
-                    } else {
-                        Some(HashSet::new())
+                    if readers[s].is_none() {
+                        match ColumnRead::open(
+                            &segs[s].sst,
+                            col_position,
+                            col_type,
+                            &format!("segment {}", segs[s].id),
+                        ) {
+                            Ok(read) => readers[s] = Some(read),
+                            Err(e) => seg_failure = Some(e),
+                        }
+                    }
+                    let Some(read) = readers[s].as_ref() else {
+                        return;
                     };
-                    for seg in segs.iter().rev() {
-                        let n = seg.sst.num_rows;
-                        let has_deletions = seg.sst.row_map.has_any_deleted();
-                        let _ = seg.sst.load_full_keys();
-                        if seg.sst.column_tags[col_position].is_fixed() {
-                            if let Ok(fseg) = seg.sst.read_fixed_i64(col_position) {
-                                raw_entries.reserve(n);
-                                for i in 0..n {
-                                    if has_deletions && seg.sst.row_map.is_deleted(i) {
-                                        continue;
-                                    }
-                                    let key = seg.sst.row_map.key(i);
-                                    if let Some(ref mut s) = seen_keys {
-                                        if !s.insert(key) {
-                                            continue;
-                                        }
-                                    }
-                                    let row_id = (key & 0xFFFFFFFF) as RowId;
-                                    let mut buf = [0u8; 64];
-                                    let ok = match &col_types[col_position] {
-                                        crate::types::ColumnType::Integer => fseg
-                                            .get_i64(i)
-                                            .map(|v| {
-                                                buf[..8].copy_from_slice(&v.to_be_bytes());
-                                            })
-                                            .is_some(),
-                                        crate::types::ColumnType::Float => fseg
-                                            .get_f64(i)
-                                            .map(|v| {
-                                                let bits = v.to_bits();
-                                                let sortable = if bits & (1u64 << 63) != 0 {
-                                                    !bits
-                                                } else {
-                                                    bits ^ (1u64 << 63)
-                                                };
-                                                buf[..8].copy_from_slice(&sortable.to_be_bytes());
-                                            })
-                                            .is_some(),
-                                        _ => false,
-                                    };
-                                    if ok {
-                                        raw_entries.push((buf, row_id));
-                                    }
-                                }
-                            }
-                        } else if let Ok(tseg) = seg.sst.read_text(col_position) {
-                            let n = seg.sst.num_rows;
-                            raw_entries.reserve(n);
-                            if has_deletions || !single_seg {
-                                // Slow path: need deletion checks and/or dedup.
-                                let extracted = tseg.bulk_extract_raw_keys();
-                                for (buf, row_idx) in extracted {
-                                    if has_deletions && seg.sst.row_map.is_deleted(row_idx) {
-                                        continue;
-                                    }
-                                    let key = seg.sst.row_map.key(row_idx);
-                                    if let Some(ref mut s) = seen_keys {
-                                        if !s.insert(key) {
-                                            continue;
-                                        }
-                                    }
-                                    let row_id = (key & 0xFFFFFFFF) as RowId;
-                                    raw_entries.push((buf, row_id));
-                                }
-                            } else {
-                                // Fast path: single segment, no deletions.
-                                let extracted = tseg.extract_all_raw_keys_unchecked();
-                                for (buf, row_idx) in extracted {
-                                    let key = seg.sst.row_map.key(row_idx);
-                                    let row_id = (key & 0xFFFFFFFF) as RowId;
-                                    raw_entries.push((buf, row_id));
-                                }
+                    match read.key_at(col_type, i) {
+                        Ok(Some(key)) => {
+                            seg_count += 1;
+                            if let Some(out) = into.as_deref_mut() {
+                                // The stored key is table_id << 32 | row_id.
+                                out.push((key, segs[s].sst.row_map.key(i) & 0xFFFF_FFFF));
                             }
                         }
+                        Ok(None) => {}
+                        Err(e) => seg_failure = Some(e),
                     }
-
-                    indexed_count = raw_entries.len();
-                    // Single bulk_insert_raw call — triggers bulk_load (fastest).
-                    // bulk_load writes all pages + syncs superblock. No flush needed.
-                    let _ = index_arc.bulk_insert_raw(raw_entries);
-                    let elapsed = start_time.elapsed();
-                    debug_log!(
-                        "[create_column_index] ColSegment path: {} values in {:?}",
-                        indexed_count,
-                        elapsed
-                    );
-                } else if let Some(col_sst) = self
-                    .columnar_sstables
-                    .get(table_name)
-                    .map(|r| r.value().clone())
-                {
-                    // 🔒 The Arc is cloned out of the guard — the read Ref is
-                    // dropped immediately. The old code held it across the
-                    // entire index backfill (full-column reads + sort + batch
-                    // insert + flush, seconds on large tables), blocking any
-                    // concurrent columnar_sstables write on the same shard.
-                    let num_rows = col_sst.num_rows;
-                    let _ = col_sst.load_full_keys();
-                    let mut batch: Vec<(crate::types::Value, RowId)> =
-                        Vec::with_capacity(SORT_BATCH);
-
-                    if col_sst.column_tags[col_position].is_fixed() {
-                        if let Ok(seg) = col_sst.read_fixed_i64(col_position) {
-                            for i in 0..num_rows {
-                                if col_sst.row_map.is_deleted(i) {
-                                    continue;
-                                }
-                                let row_id = (col_sst.row_map.key(i) & 0xFFFFFFFF) as RowId;
-                                let val = match &col_types[col_position] {
-                                    crate::types::ColumnType::Integer => {
-                                        seg.get_i64(i).map(crate::types::Value::Integer)
-                                    }
-                                    crate::types::ColumnType::Float => {
-                                        seg.get_f64(i).map(crate::types::Value::Float)
-                                    }
-                                    _ => None,
-                                }
-                                .unwrap_or(crate::types::Value::Null);
-                                if !matches!(val, crate::types::Value::Null) {
-                                    batch.push((val, row_id));
-                                    if batch.len() >= SORT_BATCH {
-                                        batch.sort_by(|a, b| {
-                                            a.0.partial_cmp(&b.0)
-                                                .unwrap_or(std::cmp::Ordering::Equal)
-                                        });
-                                        indexed_count += batch.len();
-                                        let _ = index_arc.batch_insert(std::mem::take(&mut batch));
-                                        batch = Vec::with_capacity(SORT_BATCH);
-                                    }
-                                }
-                            }
-                        }
-                    } else if let Ok(seg) = col_sst.read_text(col_position) {
-                        for i in 0..num_rows {
-                            if col_sst.row_map.is_deleted(i) {
-                                continue;
-                            }
-                            let row_id = (col_sst.row_map.key(i) & 0xFFFFFFFF) as RowId;
-                            if let Some(s) = seg.get_str(i) {
-                                let val = crate::types::Value::Text(crate::types::ArcString(
-                                    std::sync::Arc::from(s),
-                                ));
-                                batch.push((val, row_id));
-                                if batch.len() >= SORT_BATCH {
-                                    batch.sort_by(|a, b| {
-                                        a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)
-                                    });
-                                    indexed_count += batch.len();
-                                    let _ = index_arc.batch_insert(std::mem::take(&mut batch));
-                                    batch = Vec::with_capacity(SORT_BATCH);
-                                }
-                            }
-                        }
+                },
+                &mut |row_key, value| {
+                    if buf_failure.is_some() || matches!(value, Value::Null) {
+                        return;
                     }
-
-                    // Flush remaining
-                    if !batch.is_empty() {
-                        batch.sort_by(|a, b| {
-                            a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)
-                        });
-                        indexed_count += batch.len();
-                        let _ = index_arc.batch_insert(batch);
-                    }
-                    let _ = index_arc.flush();
-
-                    let elapsed = start_time.elapsed();
-                    debug_log!(
-                        "[create_column_index] Columnar path: {} values in {:?}",
-                        indexed_count,
-                        elapsed
-                    );
-                } else {
-                    // Fallback: scan LSM tree
-                    let table_id = self.table_registry.get_table_id(table_name).unwrap_or(0) as u64;
-                    let start_key = table_id << 32;
-                    let end_key = (table_id + 1) << 32;
-
-                    match self.lsm_engine.scan_range_streaming(start_key, end_key) {
-                        Ok(mut lsm_iter) => {
-                            let mut batch: Vec<(crate::types::Value, RowId)> =
-                                Vec::with_capacity(SORT_BATCH);
-
-                            loop {
-                                match lsm_iter.next() {
-                                    Some(Ok((composite_key, value))) => {
-                                        if value.deleted {
-                                            continue;
-                                        }
-                                        let row_id = (composite_key & 0xFFFFFFFF) as RowId;
-
-                                        let col_value = match &value.data {
-                                            crate::storage::lsm::ValueData::Inline(bytes) => {
-                                                crate::storage::row_format::get_column(
-                                                    bytes,
-                                                    col_types,
-                                                    col_position,
-                                                )
-                                                .unwrap_or(crate::types::Value::Null)
-                                            }
-                                            crate::storage::lsm::ValueData::Blob(blob_ref) => {
-                                                match self.lsm_engine.resolve_blob(blob_ref) {
-                                                    Ok(data) => {
-                                                        crate::storage::row_format::get_column(
-                                                            &data,
-                                                            col_types,
-                                                            col_position,
-                                                        )
-                                                        .unwrap_or(crate::types::Value::Null)
-                                                    }
-                                                    Err(_) => continue,
-                                                }
-                                            }
-                                        };
-
-                                        if !matches!(col_value, crate::types::Value::Null) {
-                                            batch.push((col_value, row_id));
-                                        }
-
-                                        if batch.len() >= SORT_BATCH {
-                                            // Sort by value before inserting — faster BTreeMap inserts
-                                            batch.sort_by(|a, b| {
-                                                a.0.partial_cmp(&b.0)
-                                                    .unwrap_or(std::cmp::Ordering::Equal)
-                                            });
-                                            indexed_count += batch.len();
-                                            if let Err(_e) =
-                                                index_arc.batch_insert(std::mem::take(&mut batch))
-                                            {
-                                                debug_log!(
-                                                    "[create_column_index] batch_insert failed: {}",
-                                                    _e
-                                                );
-                                            }
-                                            batch = Vec::with_capacity(SORT_BATCH);
-                                        }
-                                    }
-                                    Some(Err(_e)) => {
-                                        debug_log!("[create_column_index] scan error: {}", _e);
-                                        break;
-                                    }
-                                    None => break,
-                                }
-                            }
-
-                            // Sort and flush remaining batch
-                            if !batch.is_empty() {
-                                batch.sort_by(|a, b| {
-                                    a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)
-                                });
-                                indexed_count += batch.len();
-                                if let Err(_e) = index_arc.batch_insert(batch) {
-                                    debug_log!(
-                                        "[create_column_index] final batch_insert failed: {}",
-                                        _e
-                                    );
-                                }
-                            }
-
-                            // Final flush to disk
-                            if let Err(e) = index_arc.flush() {
-                                debug_log!("[create_column_index] Flush failed: {}", e);
-                            }
+                    match stored_key_of_value(col_type, value) {
+                        Ok(key) => {
+                            buf_count += 1;
+                            buffered.push((key, row_key & 0xFFFF_FFFF));
                         }
-                        Err(e) => {
-                            debug_log!("[create_column_index] scan_range_streaming failed: {}", e);
-                        }
+                        Err(e) => buf_failure = Some(e),
                     }
-                } // end else (fallback LSM scan)
-
-                let _scan_time = start_time.elapsed();
-                if indexed_count > 0 {
-                    debug_log!(
-                        "[create_column_index] Indexed {} values in {:?}",
-                        indexed_count,
-                        _scan_time
-                    );
-                }
-
-                // Index is fully populated from LSM — clear the rebuild flag.
-                index_arc.mark_rebuilt();
+                },
+            );
+            if let Some(e) = seg_failure.or(buf_failure) {
+                return Err(e);
             }
+            if let Some(out) = into.as_deref_mut() {
+                out.extend(buffered);
+            }
+            return Ok(seg_count + buf_count);
         }
 
-        Ok(())
+        // Single legacy columnar SSTable.
+        if let Some(builder) = self
+            .columnar_sstables
+            .get(table_name)
+            .map(|r| Arc::clone(r.value()))
+        {
+            // 🔒 The Arc is cloned out of the map's guard — the read Ref is
+            // dropped immediately. (Holding it across the backfill blocked
+            // every writer on this shard.)
+            let num_rows = builder.num_rows;
+            let _ = builder.load_full_keys();
+            let read = ColumnRead::open(&builder, col_position, col_type, "the columnar SSTable")?;
+            let mut count = 0u64;
+            for i in 0..num_rows {
+                if builder.row_map.is_deleted(i) {
+                    continue;
+                }
+                if let Some(key) = read.key_at(col_type, i)? {
+                    count += 1;
+                    if let Some(out) = into.as_deref_mut() {
+                        out.push((key, builder.row_map.key(i) & 0xFFFF_FFFF));
+                    }
+                }
+            }
+            return Ok(count);
+        }
+
+        // Fallback: scan the LSM tree.
+        let schema = self.table_registry.get_table(table_name)?;
+        let col_types = schema.col_types();
+        let table_id = self.table_registry.get_table_id(table_name).unwrap_or(0) as u64;
+        let start_key = table_id << 32;
+        let end_key = (table_id + 1) << 32;
+        let mut count = 0u64;
+        let lsm_iter = self.lsm_engine.scan_range_streaming(start_key, end_key)?;
+        for item in lsm_iter {
+            let (composite_key, value) = item?;
+            if value.deleted {
+                continue;
+            }
+            let row_id = (composite_key & 0xFFFF_FFFF) as RowId;
+            let resolved;
+            let data: &[u8] = match &value.data {
+                crate::storage::lsm::ValueData::Inline(bytes) => bytes.as_slice(),
+                crate::storage::lsm::ValueData::Blob(blob_ref) => {
+                    resolved = self.lsm_engine.resolve_blob(blob_ref)?;
+                    resolved.as_slice()
+                }
+            };
+            // A row stored before ALTER TABLE ADD COLUMN has no such column.
+            let col_value = crate::storage::row_format::get_column(data, col_types, col_position)
+                .unwrap_or(Value::Null);
+            if matches!(col_value, Value::Null) {
+                continue;
+            }
+            let key = stored_key_of_value(col_type, &col_value)?;
+            count += 1;
+            if let Some(out) = into.as_deref_mut() {
+                out.push((key, row_id));
+            }
+        }
+        Ok(count)
     }
 
     /// Get all column indexes for a table
@@ -430,14 +851,22 @@ impl MoteDB {
             .collect()
     }
 
-    /// Flush column index to disk
+    /// Flush column index to disk. A write that does not come out whole
+    /// takes the index out of service: its file would be missing changes.
     pub fn flush_column_index(&self, table_name: &str, column_name: &str) -> Result<()> {
         let index_name = format!("{}.{}", table_name, column_name);
-        let index_ref = self.column_indexes.get(&index_name).ok_or_else(|| {
-            StorageError::Index(format!("Column index '{}' not found", index_name))
-        })?;
+        let index = self
+            .column_indexes
+            .get(&index_name)
+            .map(|r| Arc::clone(r.value()))
+            .ok_or_else(|| {
+                StorageError::Index(format!("Column index '{}' not found", index_name))
+            })?;
 
-        index_ref.value().flush()?;
+        if let Err(e) = index.flush() {
+            self.column_index_unusable(&index);
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -552,6 +981,8 @@ impl MoteDB {
 
 #[cfg(test)]
 mod tests {
+    use crate::database::index_metadata::{IndexMetadata, IndexType};
+    use crate::types::Value;
     use crate::Database;
     use tempfile::TempDir;
 
@@ -688,5 +1119,141 @@ mod tests {
         if let QueryResult::Select { rows, .. } = result.materialize().unwrap() {
             assert_eq!(rows.len(), 7, "should find 7 rows with cat_0");
         }
+    }
+    fn a_of(db: &Database) -> Result<Vec<crate::types::RowId>, crate::StorageError> {
+        db.query_by_column("t", "tag", &Value::Text("a".into()))
+    }
+
+    fn fill(db: &Database, range: std::ops::Range<i64>) {
+        for i in range {
+            db.execute(&format!("INSERT INTO t VALUES ({i}, 'a')"))
+                .unwrap();
+        }
+    }
+
+    /// 一次写入失败了（`insert_row` 在索引报错时做的事, 由 `column_index_write_failed`
+    /// 代为模拟）: 索引立刻摘出查询, SQL 照常走扫描; 下一次 checkpoint 按表重建, 之后
+    /// 重新回答查询 —— 这期间写进表的行也在里面。
+    #[test]
+    fn an_index_a_failed_write_left_behind_is_rebuilt_at_the_next_checkpoint() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("t.mote");
+        let db = Database::create(&root).unwrap();
+        db.execute("CREATE TABLE t (id INT PRIMARY KEY, tag TEXT)")
+            .unwrap();
+        db.execute("CREATE INDEX t_tag ON t (tag) USING COLUMN")
+            .unwrap();
+        fill(&db, 0..20);
+        assert_eq!(a_of(&db).unwrap().len(), 20);
+
+        db.engine().column_index_write_failed(
+            "t",
+            "tag",
+            &crate::StorageError::Index("injected write failure".into()),
+        );
+        assert!(a_of(&db).is_err(), "the index is out of service");
+        assert!(!db.engine().column_indexes.contains_key("t.tag"));
+        assert!(!db.engine().column_indexes.contains_key("t_tag"));
+        assert!(db.engine().index_registry.is_stale("t_tag"));
+
+        fill(&db, 20..30);
+        let found = db.query("SELECT id FROM t WHERE tag = 'a'").unwrap().len();
+        assert_eq!(found, 30, "SQL scans while the index is out of service");
+
+        db.checkpoint().unwrap();
+        assert!(
+            !db.engine().index_registry.is_stale("t_tag"),
+            "rebuilt: no longer stale"
+        );
+        assert_eq!(a_of(&db).unwrap().len(), 30, "rebuilt with every row");
+
+        fill(&db, 30..40);
+        assert_eq!(a_of(&db).unwrap().len(), 40, "and maintained again");
+        db.close().unwrap();
+        let db = Database::open(&root).unwrap();
+        assert_eq!(a_of(&db).unwrap().len(), 40);
+        let _ = db.close();
+    }
+
+    /// 没等到 checkpoint 就关了: 登记表里的 stale 标记落了盘, 重开时重建。
+    #[test]
+    fn a_stale_index_is_rebuilt_on_reopen() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("t.mote");
+        {
+            let db = Database::create(&root).unwrap();
+            db.execute("CREATE TABLE t (id INT PRIMARY KEY, tag TEXT)")
+                .unwrap();
+            db.execute("CREATE INDEX t_tag ON t (tag) USING COLUMN")
+                .unwrap();
+            fill(&db, 0..20);
+            db.checkpoint().unwrap();
+            db.engine().column_index_write_failed(
+                "t",
+                "tag",
+                &crate::StorageError::Index("injected write failure".into()),
+            );
+            fill(&db, 20..25);
+        }
+        let db = Database::open(&root).unwrap();
+        assert!(!db.engine().index_registry.is_stale("t_tag"));
+        assert_eq!(
+            a_of(&db).unwrap().len(),
+            25,
+            "rebuilt from the table on open"
+        );
+        let _ = db.close();
+    }
+
+    /// 一个重建不了的索引留在查询之外, 登记项保持 stale, 下一次再试。
+    #[test]
+    fn an_index_that_cannot_be_rebuilt_stays_out_of_service() {
+        let dir = TempDir::new().unwrap();
+        let db = Database::create(dir.path()).unwrap();
+        db.execute("CREATE TABLE t (id INT PRIMARY KEY, tag TEXT)")
+            .unwrap();
+        db.execute("CREATE INDEX t_tag ON t (tag) USING COLUMN")
+            .unwrap();
+        fill(&db, 0..5);
+        // The table is gone but its index is registered again and marked
+        // stale: there is nothing to rebuild from.
+        db.execute("DROP TABLE t").unwrap();
+        db.engine()
+            .index_registry
+            .register(IndexMetadata::new(
+                "t_tag".into(),
+                "t".into(),
+                "tag".into(),
+                IndexType::Column,
+            ))
+            .unwrap();
+        db.engine().index_registry.mark_stale("t_tag");
+        db.engine().rebuild_stale_column_indexes();
+        assert!(
+            db.engine().index_registry.is_stale("t_tag"),
+            "tried again next time"
+        );
+        assert!(db.engine().column_indexes.get("t_tag").is_none());
+        assert!(db.engine().column_indexes.get("t.tag").is_none());
+        assert!(db.query("SELECT 1").is_ok(), "the database is fine");
+        let _ = db.close();
+    }
+
+    /// Rust API 建的自定义名字的列索引: 建好就以 `"{表}.{列}"` 可查、可维护。
+    #[test]
+    fn a_custom_named_index_is_reachable_and_maintained_right_away() {
+        let dir = TempDir::new().unwrap();
+        let db = Database::create(dir.path()).unwrap();
+        db.execute("CREATE TABLE t (id INT PRIMARY KEY, tag TEXT)")
+            .unwrap();
+        fill(&db, 0..5);
+        db.engine()
+            .create_column_index_with_name("t", "tag", "my_idx")
+            .unwrap();
+        assert_eq!(a_of(&db).unwrap().len(), 5);
+        fill(&db, 5..8);
+        assert_eq!(a_of(&db).unwrap().len(), 8);
+        assert!(db.engine().index_registry.get("my_idx").is_some());
+        let _ = db.close();
     }
 }

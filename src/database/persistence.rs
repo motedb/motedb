@@ -692,6 +692,10 @@ impl MoteDB {
         // the early return would silently discard the rebuilt state.
         self.flush_all_indexes()?;
 
+        // 🔴 0.18.7: 更新失败、被摘出查询的列索引在这里按表重建（拿写锁、挡住写入, 重建好
+        // 的那一刻索引和表是一致的）。放在下面"没有待处理的写入就整体早退"之前。
+        self.rebuild_stale_column_indexes();
+
         // 🔴 0.18.7: 时间索引文件丢了（或者从没建过）而库里有带 TIMESTAMP 列的表时, 重建要
         // 放在下面的"没有待处理的写入就整体早退"之前, 也不能因为后台建索引的流水线在跑
         // 就跳过。重开之后什么都还没写的时候 checkpoint_full（关库走的也是它）在那里
@@ -937,14 +941,14 @@ impl MoteDB {
         self.flush_text_indexes()?;
         self.flush_ioctree_indexes()?;
 
-        let indexes_to_flush: Vec<_> = self
-            .column_indexes
-            .iter()
-            .map(|entry| entry.value().clone())
-            .collect();
-
+        // 🔴 0.18.7: 写不出整份的列索引摘出查询 —— 它的文件缺着表里已有的变更
+        // （见 `column_index_unusable`）。
+        let indexes_to_flush = self.distinct_column_indexes();
         for index in indexes_to_flush {
-            index.flush()?;
+            if let Err(e) = index.flush() {
+                self.column_index_unusable(&index);
+                return Err(e);
+            }
         }
 
         Ok(())
@@ -981,13 +985,12 @@ impl MoteDB {
         self.flush_vector_indexes()?;
         self.flush_text_indexes()?;
         self.flush_ioctree_indexes()?;
-        let indexes_to_flush: Vec<_> = self
-            .column_indexes
-            .iter()
-            .map(|entry| entry.value().clone())
-            .collect();
+        let indexes_to_flush = self.distinct_column_indexes();
         for index in indexes_to_flush {
-            index.flush()?;
+            if let Err(e) = index.flush() {
+                self.column_index_unusable(&index);
+                return Err(e);
+            }
         }
         Ok(())
     }

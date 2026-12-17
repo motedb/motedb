@@ -519,18 +519,17 @@ impl MoteDB {
                     index_key_buf.push_str(table_name);
                     index_key_buf.push('.');
                     index_key_buf.push_str(col_name);
-                    if let Some(index_ref) = self.column_indexes.get(&index_key_buf) {
-                        // NULL values are valid SQL but not indexable — skip silently
-                        if !matches!(col_value, Value::Null) {
-                            if let Err(_e) = index_ref.value().insert(col_value, row_id) {
-                                debug_log!(
-                                    "[insert_row] Failed to update column index '{}': {}",
-                                    col_name,
-                                    _e
-                                );
-                                index_errors.push(index_key_buf.clone());
-                            }
+                    // NULL values are valid SQL but not indexable — skipped.
+                    // 🔴 0.18.7: 更新失败的列索引摘出查询, 直到按表重建成功 —— 行本身已经
+                    // 写进去了（见 `column_index_write_failed`）。
+                    let failed = match self.column_indexes.get(&index_key_buf) {
+                        Some(index_ref) if !matches!(col_value, Value::Null) => {
+                            index_ref.value().insert(col_value, row_id).err()
                         }
+                        _ => None,
+                    };
+                    if let Some(e) = failed {
+                        self.column_index_write_failed(table_name, col_name, &e);
                     }
                 }
 
@@ -1109,6 +1108,7 @@ impl MoteDB {
                 index_key_buf.push('.');
                 index_key_buf.push_str(col_name);
             }
+            let mut column_index_error: Option<crate::StorageError> = None;
             if let Some(index_ref) = self.column_indexes.get(&index_key_buf) {
                 let index = index_ref.value();
                 let old_is_null = old_value.is_none() || matches!(old_value, Some(Value::Null));
@@ -1119,62 +1119,44 @@ impl MoteDB {
                     if !old_is_null {
                         if let Some(old_val) = old_value {
                             if let Err(_e) = index.delete(old_val, row_id) {
-                                debug_log!(
-                                    "[update_row] Failed to delete column index '{}': {}",
-                                    col_name,
-                                    _e
-                                );
-                                index_errors.push(index_key_buf.clone());
+                                column_index_error = Some(_e);
                             }
                         }
                     }
                     if !new_is_null {
                         if let Some(new_val) = new_value {
                             if let Err(_e) = index.insert(new_val, eff_rid) {
-                                debug_log!(
-                                    "[update_row] Failed to insert column index '{}': {}",
-                                    col_name,
-                                    _e
-                                );
-                                index_errors.push(index_key_buf.clone());
+                                column_index_error = Some(_e);
                             }
                         }
                     }
                 } else if !old_is_null && !new_is_null {
                     if let (Some(old_val), Some(new_val)) = (old_value, new_value) {
                         if let Err(_e) = index.update(old_val, new_val, row_id) {
-                            debug_log!(
-                                "[update_row] Failed to update column index '{}': {}",
-                                col_name,
-                                _e
-                            );
-                            index_errors.push(index_key_buf.clone());
+                            column_index_error = Some(_e);
                         }
                     }
                 } else if !old_is_null && new_is_null {
                     if let Some(old_val) = old_value {
                         if let Err(_e) = index.delete(old_val, row_id) {
-                            debug_log!(
-                                "[update_row] Failed to delete column index '{}': {}",
-                                col_name,
-                                _e
-                            );
-                            index_errors.push(index_key_buf.clone());
+                            column_index_error = Some(_e);
                         }
                     }
                 } else if old_is_null && !new_is_null {
                     if let Some(new_val) = new_value {
                         if let Err(_e) = index.insert(new_val, eff_rid) {
-                            debug_log!(
-                                "[update_row] Failed to insert column index '{}': {}",
-                                col_name,
-                                _e
-                            );
-                            index_errors.push(index_key_buf.clone());
+                            column_index_error = Some(_e);
                         }
                     }
                 }
                 // NULL -> NULL: no index change needed
+            }
+            // 🔴 0.18.7: 列索引的一次更新失败之后, 它与表就不一致了 —— 行本身已经写进去。
+            // 把它摘出查询, 直到按表重建成功（见 `column_index_write_failed`）。此前只记一条
+            // debug 日志、往登记项上标一个没有人读的 stale 标志: 之后走这个索引的查询照常
+            // 返回少行的结果。
+            if let Some(e) = column_index_error {
+                self.column_index_write_failed(table_name, col_name, &e);
             }
 
             // 6.2 Vector Index
@@ -1322,7 +1304,10 @@ impl MoteDB {
                 table_name
             );
             for meta in self.index_registry.list_table_indexes(table_name) {
-                self.index_registry.mark_stale(&meta.name);
+                // 列索引只在自己的一次更新失败时才 stale（见上）。
+                if meta.index_type != crate::database::index_metadata::IndexType::Column {
+                    self.index_registry.mark_stale(&meta.name);
+                }
             }
         }
 
@@ -1358,15 +1343,12 @@ impl MoteDB {
             col_index_key.push_str(table_name);
             col_index_key.push('.');
             col_index_key.push_str(col_name);
-            if let Some(index_ref) = self.column_indexes.get(&col_index_key) {
-                if let Err(_e) = index_ref.value().delete(col_value, row_id) {
-                    debug_log!(
-                        "[delete_row] Failed to delete from column index '{}': {}",
-                        col_name,
-                        _e
-                    );
-                    self.index_registry.mark_stale(&col_index_key);
-                }
+            let failed = match self.column_indexes.get(&col_index_key) {
+                Some(index_ref) => index_ref.value().delete(col_value, row_id).err(),
+                None => None,
+            };
+            if let Some(e) = failed {
+                self.column_index_write_failed(table_name, col_name, &e);
             }
 
             // Vector Index
@@ -3550,18 +3532,10 @@ impl MoteDB {
         // 7.1 Collect data for all column indexes, then insert in parallel.
         //     Each column index is independent — no shared state between them.
         //
-        //     🚀 Skip index updates when using columnar storage — WHERE/LIKE/aggregate
-        //     queries use columnar filter paths instead of BTree indexes.
-        //     Saves ~22MB per index on embedded devices.
-        if self.columnar_sstables.contains_key(table_name)
-            || self.columnar_write_bufs.contains_key(table_name)
+        //     🔴 0.18.7: 不再因为"表用了列式存储"就整批跳过。那条假设（查询都走列式过滤、
+        //     不走 B-tree 索引）在表上建了列索引时不成立: 批量写进去的行永远不进索引, 之后
+        //     走索引的查询不报错地少返回行。表上没有列索引时, 下面这个循环本来就什么都不做。
         {
-            debug_log!(
-                "[batch_insert] Skipping column index updates — columnar storage active for '{}'",
-                table_name
-            );
-            // Still need to handle vector/text/spatial indexes below
-        } else {
             let prefix_len = table_name.len() + 1;
             let mut column_tasks: Vec<(
                 Arc<crate::index::column_value::ColumnValueIndex>,
@@ -3596,33 +3570,36 @@ impl MoteDB {
 
             // Parallel insert into column indexes (one thread per index).
             // Each index has its own mem_buffer and BTree — no shared state.
+            // 🔴 0.18.7: 更新失败的列索引摘出查询, 直到按表重建成功 —— 行本身已经写进去了
+            // （见 `column_index_write_failed`）。此前多线索引那一支连日志都不留, 单线那一支标一个
+            // 没有人读的 stale 标志: 批里有一个 NULL 就整批不进索引, 之后走这个索引的查询照常
+            // 少返回行。
+            let failed: std::sync::Mutex<Vec<(String, crate::StorageError)>> =
+                std::sync::Mutex::new(Vec::new());
             if column_tasks.len() > 1 {
+                let failed = &failed;
                 std::thread::scope(|s| {
                     for (index, data, key) in column_tasks {
                         s.spawn(move || {
-                            if let Err(_e) = index.batch_insert(data) {
-                                debug_log!(
-                                    "[batch_insert] Failed to batch update column index '{}': {}",
-                                    key,
-                                    _e
-                                );
+                            if let Err(e) = index.batch_insert(data) {
+                                failed.lock().unwrap().push((key, e));
                             }
                         });
                     }
                 });
             } else {
                 for (index, data, key) in column_tasks {
-                    if let Err(_e) = index.batch_insert(data) {
-                        debug_log!(
-                            "[batch_insert] Failed to batch update column index '{}': {}",
-                            key,
-                            _e
-                        );
-                        self.index_registry.mark_stale(&key);
+                    if let Err(e) = index.batch_insert(data) {
+                        failed.lock().unwrap().push((key, e));
                     }
                 }
             }
-        } // end else (columnar SSTable exists → skip column indexes)
+            let prefix = format!("{table_name}.");
+            for (key, e) in failed.into_inner().unwrap() {
+                let column = key.strip_prefix(&prefix).unwrap_or(&key).to_string();
+                self.column_index_write_failed(table_name, &column, &e);
+            }
+        }
 
         // 7.2 Non-column indexes (vector, text, spatial) — shared with
         //     fast_batch_insert so neither path can leave one behind.
@@ -3902,31 +3879,34 @@ impl MoteDB {
                 }
             }
         }
+        // 🔴 0.18.7: 更新失败的列索引摘出查询, 直到按表重建成功 —— 行本身已经写进去了
+        // （见 `column_index_write_failed`）。此前多线索引那一支连日志都不留, 单线那一支标一个
+        // 没有人读的 stale 标志: 批里有一个 NULL 就整批不进索引, 之后走这个索引的查询照常
+        // 少返回行。
+        let failed: std::sync::Mutex<Vec<(String, crate::StorageError)>> =
+            std::sync::Mutex::new(Vec::new());
         if column_tasks.len() > 1 {
+            let failed = &failed;
             std::thread::scope(|s| {
                 for (index, data, key) in column_tasks {
                     s.spawn(move || {
-                        if let Err(_e) = index.batch_insert(data) {
-                            debug_log!(
-                                "[fast_batch_insert] Failed to batch update column index '{}': {}",
-                                key,
-                                _e
-                            );
+                        if let Err(e) = index.batch_insert(data) {
+                            failed.lock().unwrap().push((key, e));
                         }
                     });
                 }
             });
         } else {
             for (index, data, key) in column_tasks {
-                if let Err(_e) = index.batch_insert(data) {
-                    debug_log!(
-                        "[fast_batch_insert] Failed to batch update column index '{}': {}",
-                        key,
-                        _e
-                    );
-                    self.index_registry.mark_stale(&key);
+                if let Err(e) = index.batch_insert(data) {
+                    failed.lock().unwrap().push((key, e));
                 }
             }
+        }
+        let prefix = format!("{table_name}.");
+        for (key, e) in failed.into_inner().unwrap() {
+            let column = key.strip_prefix(&prefix).unwrap_or(&key).to_string();
+            self.column_index_write_failed(table_name, &column, &e);
         }
 
         let __tc = std::time::Instant::now();

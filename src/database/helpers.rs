@@ -158,19 +158,24 @@ impl MoteDB {
                 .collect()
         };
 
-        for (index, _col_name, batch) in indexes_with_data {
+        for (index, col_name, batch) in indexes_with_data {
             if !batch.is_empty() {
                 let batch_refs: Vec<(RowId, &Value)> = batch
                     .iter()
                     .map(|(row_id, value)| (*row_id, value))
                     .collect();
 
-                index.insert_batch(&batch_refs)?;
+                // 🔴 0.18.7: 建失败的索引留在查询里就是少行的结果 —— 与写入路径同一条规矩:
+                // 摘出查询、标 stale, 下一次 checkpoint 按表重建（见 `column_index_write_failed`）。
+                if let Err(e) = index.insert_batch(&batch_refs) {
+                    self.column_index_write_failed(table_name, &col_name, &e);
+                    return Err(e);
+                }
                 index.mark_rebuilt();
                 debug_log!(
                     "[ColumnIndex]   ✓ Built {} entries for column '{}'",
                     batch.len(),
-                    _col_name
+                    col_name
                 );
             }
         }

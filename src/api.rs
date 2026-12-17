@@ -154,6 +154,15 @@ pub struct Database {
     reg_key: Option<std::path::PathBuf>,
 }
 
+#[cfg(test)]
+impl Database {
+    /// The engine behind this handle — for the crate's own tests, which
+    /// exercise engine internals through the public API's object.
+    pub(crate) fn engine(&self) -> &MoteDB {
+        &self.inner
+    }
+}
+
 /// 🔑 In-process shared-handle registry: canonical db dir ->
 /// (engine Weak, live-connection counter). flock() locks are per
 /// open-file-description, so a second open() in the same process used to

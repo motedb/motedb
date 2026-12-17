@@ -152,7 +152,7 @@ impl BTreeKey for IndexKey {
 /// - Reads never hold both btree lock and tombstone lock simultaneously (no deadlock)
 pub struct ColumnValueIndex {
     /// Table name
-    _table_name: String,
+    table_name: String,
     /// Column name
     column_name: String,
     /// Storage path
@@ -176,6 +176,14 @@ pub struct ColumnValueIndex {
     /// The async pipeline checks this flag; if false, the index is already
     /// up-to-date from synchronous INSERT/UPDATE/DELETE paths.
     needs_rebuild: std::sync::atomic::AtomicBool,
+    /// A write has failed since the index was opened or rebuilt: the tree is
+    /// missing a change the table has. See [`ColumnValueIndex::is_complete`].
+    incomplete: std::sync::atomic::AtomicBool,
+    /// What the indexed column holds, once its owner has said so
+    /// ([`Self::set_column_type`]). Keys come from the value *as the column
+    /// stores it*, so the backfill, later writes and a query's literal all
+    /// derive the same key for the same stored value.
+    column_type: std::sync::OnceLock<crate::types::ColumnType>,
 }
 
 impl ColumnValueIndex {
@@ -198,7 +206,7 @@ impl ColumnValueIndex {
         let btree = GenericBTree::with_config(storage_path.clone(), btree_config)?;
 
         Ok(Self {
-            _table_name: table_name,
+            table_name,
             column_name,
             _storage_path: storage_path,
             btree: Arc::new(RwLock::new(btree)),
@@ -209,7 +217,54 @@ impl ColumnValueIndex {
             drain_lock: Mutex::new(()),
             drain_threshold: config.drain_threshold,
             needs_rebuild: std::sync::atomic::AtomicBool::new(true),
+            incomplete: std::sync::atomic::AtomicBool::new(false),
+            column_type: std::sync::OnceLock::new(),
         })
+    }
+
+    /// The table whose column is indexed.
+    pub fn table_name(&self) -> &str {
+        &self.table_name
+    }
+
+    /// The indexed column.
+    pub fn column_name(&self) -> &str {
+        &self.column_name
+    }
+
+    /// Say what the indexed column holds. Call once, right after `create` /
+    /// `open`; the first call is the one that counts.
+    ///
+    /// Keys are then derived from the value as the column stores it. The
+    /// spellings a write coerces — `5` for a FLOAT, `1767225605000000`,
+    /// `'2026-01-01'` or `'2026-01-01T00:00:05+08:00'` for a TIMESTAMP, a
+    /// timestamp for a DATE — coerce the same way here, so one key means one
+    /// stored value however a query spells it. A value the column cannot hold
+    /// is an error, not a key nobody would look for. Without a column type the
+    /// value's own type decides, as before.
+    pub fn set_column_type(&self, column_type: crate::types::ColumnType) {
+        let _ = self.column_type.set(column_type);
+    }
+
+    /// The indexed column's type, if `set_column_type` was called.
+    pub fn column_type(&self) -> Option<crate::types::ColumnType> {
+        self.column_type.get().cloned()
+    }
+
+    /// Leaf keys in the image the file describes, as the file itself says —
+    /// `None` for a file written before it counted, or one whose page table
+    /// was synced in place. A full `flush` always leaves a count behind.
+    pub fn stored_entry_count(&self) -> Option<u64> {
+        self.btree.read().stored_entry_count()
+    }
+
+    /// Whether anything of this index lives only in memory: a buffered
+    /// write, a delete still to apply, or a page written since the last full
+    /// flush. False means the file on disk is the whole index.
+    pub fn has_unflushed_changes(&self) -> bool {
+        !self.mem_buffer.is_empty()
+            || !self.pending_deletes.lock().is_empty()
+            || self.btree.read().is_dirty()
     }
 
     /// Open an existing index from disk.
@@ -230,8 +285,17 @@ impl ColumnValueIndex {
         Ok(index)
     }
 
-    /// Insert a value → row_id mapping
+    /// Insert a value → row_id mapping. A NULL has no key — nothing to look
+    /// up — so the row is simply not in the index.
     pub fn insert(&self, value: &Value, row_id: RowId) -> Result<()> {
+        self.tracked(self.insert_impl(value, row_id))
+    }
+
+    fn insert_impl(&self, value: &Value, row_id: RowId) -> Result<()> {
+        if matches!(value, Value::Null) {
+            return Ok(());
+        }
+        let value = &self.normalize(value)?;
         let value_bytes = self.value_to_bytes(value)?;
         let key = IndexKey {
             value_bytes,
@@ -261,27 +325,45 @@ impl ColumnValueIndex {
         Ok(())
     }
 
+    /// Every mutation goes through here. One that fails has left the index
+    /// behind the table — a row the table has and the index does not, or the
+    /// other way round — which no later write repairs: the index is marked
+    /// incomplete, stops being flushed, and has to be rebuilt from the table
+    /// before it answers anything.
+    fn tracked(&self, result: Result<()>) -> Result<()> {
+        if result.is_err() {
+            self.mark_incomplete();
+        }
+        result
+    }
+
     /// 🚀 Bulk insert for CREATE INDEX. If the B+Tree is fresh, collects ALL
     /// entries and uses bulk_load (O(N/B) sequential page writes). Otherwise
-    /// falls back to per-row insert with tombstone/LRU skip.
+    /// falls back to per-row insert with tombstone/LRU skip. NULLs are skipped.
     pub fn bulk_insert_entry(&self, entries: &[(Value, RowId)]) -> Result<()> {
+        let entries: Vec<(Value, RowId)> = entries
+            .iter()
+            .filter(|(value, _)| !matches!(value, Value::Null))
+            .cloned()
+            .collect();
         if entries.is_empty() {
             return Ok(());
         }
 
-        // Pre-serialize all values to IndexKey bytes.
-        let keys: Vec<IndexKey> = entries
-            .iter()
-            .map(|(value, row_id)| {
-                let value_bytes = self.value_to_bytes(value).unwrap_or([0u8; 64]);
-                IndexKey {
-                    value_bytes,
-                    row_id: *row_id,
-                }
-            })
-            .collect();
-
-        self.bulk_load_or_insert(keys)
+        // Pre-serialize all values to IndexKey bytes. A value with no key is
+        // an error: mapped to zero bytes it would answer queries for 0 / "" / false.
+        self.tracked(
+            entries
+                .iter()
+                .map(|(value, row_id)| {
+                    Ok(IndexKey {
+                        value_bytes: self.value_to_bytes(value)?,
+                        row_id: *row_id,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()
+                .and_then(|keys| self.bulk_load_or_insert(keys)),
+        )
     }
 
     /// 🚀 Fastest CREATE INDEX path: takes pre-serialized [u8;64] bytes
@@ -298,7 +380,7 @@ impl ColumnValueIndex {
                 row_id,
             })
             .collect();
-        self.bulk_load_or_insert(keys)
+        self.tracked(self.bulk_load_or_insert(keys))
     }
 
     fn bulk_load_or_insert(&self, mut keys: Vec<IndexKey>) -> Result<()> {
@@ -321,8 +403,21 @@ impl ColumnValueIndex {
 
     /// Atomic update: delete old_value→row_id and insert new_value→row_id.
     /// Acquires locks once instead of twice, and drains at most once.
+    /// A NULL on either side is "not indexed", as everywhere else.
     pub fn update(&self, old_value: &Value, new_value: &Value, row_id: RowId) -> Result<()> {
+        self.tracked(self.update_impl(old_value, new_value, row_id))
+    }
+
+    fn update_impl(&self, old_value: &Value, new_value: &Value, row_id: RowId) -> Result<()> {
+        match (old_value, new_value) {
+            (Value::Null, Value::Null) => return Ok(()),
+            (Value::Null, _) => return self.insert_impl(new_value, row_id),
+            (_, Value::Null) => return self.delete_impl(old_value, row_id),
+            _ => {}
+        }
+        let old_value = &self.normalize(old_value)?;
         let old_value_bytes = self.value_to_bytes(old_value)?;
+        let new_value = &self.normalize(new_value)?;
         let new_value_bytes = self.value_to_bytes(new_value)?;
         let old_key = IndexKey {
             value_bytes: old_value_bytes,
@@ -376,8 +471,18 @@ impl ColumnValueIndex {
         Ok(())
     }
 
-    /// Batch insert for improved performance
+    /// Batch insert for improved performance. NULLs are skipped — one NULL
+    /// used to fail the key derivation and with it the whole batch, leaving
+    /// every row of an `insert_rows` call out of the index.
     pub fn batch_insert(&self, items: Vec<(Value, RowId)>) -> Result<()> {
+        self.tracked(self.batch_insert_impl(items))
+    }
+
+    fn batch_insert_impl(&self, items: Vec<(Value, RowId)>) -> Result<()> {
+        let items: Vec<(Value, RowId)> = items
+            .into_iter()
+            .filter(|(value, _)| !matches!(value, Value::Null))
+            .collect();
         if items.is_empty() {
             return Ok(());
         }
@@ -386,6 +491,7 @@ impl ColumnValueIndex {
         let mut keys: Vec<(IndexKey, Value)> = items
             .into_iter()
             .map(|(value, row_id)| {
+                let value = self.normalize(&value)?;
                 let value_bytes = self.value_to_bytes(&value)?;
                 let key = IndexKey {
                     value_bytes,
@@ -430,11 +536,14 @@ impl ColumnValueIndex {
     /// Get row IDs for a value — returns Arc to avoid cloning the Vec on cache hits.
     pub fn get_arc(&self, value: &Value) -> Result<Arc<Vec<RowId>>> {
         // Try LRU cache first (no locks needed)
+        let value = &self.normalize(value)?;
         if let Some(cached_ids) = self.lru_cache.get(value) {
             return Ok(cached_ids);
         }
 
         self.lru_cache.record_miss();
+
+        let value = &self.normalize(value)?;
 
         let value_bytes = self.value_to_bytes(value)?;
         let start_key = IndexKey {
@@ -492,11 +601,14 @@ impl ColumnValueIndex {
 
     pub fn get(&self, value: &Value) -> Result<Vec<RowId>> {
         // Try LRU cache first (no locks needed)
+        let value = &self.normalize(value)?;
         if let Some(cached_ids) = self.lru_cache.get(value) {
             return Ok((*cached_ids).clone());
         }
 
         self.lru_cache.record_miss();
+
+        let value = &self.normalize(value)?;
 
         let value_bytes = self.value_to_bytes(value)?;
         let start_key = IndexKey {
@@ -549,7 +661,9 @@ impl ColumnValueIndex {
 
     /// Range query: get all row_ids where start <= value <= end
     pub fn range(&self, start: &Value, end: &Value) -> Result<Vec<RowId>> {
+        let start = &self.normalize(start)?;
         let start_bytes = self.value_to_bytes(start)?;
+        let end = &self.normalize(end)?;
         let end_bytes = self.value_to_bytes(end)?;
 
         let start_key = IndexKey {
@@ -636,6 +750,7 @@ impl ColumnValueIndex {
 
     /// Range query: value < upper_bound
     pub fn query_less_than(&self, upper_bound: &Value) -> Result<Vec<RowId>> {
+        let upper_bound = &self.normalize(upper_bound)?;
         let upper_bytes = self.value_to_bytes(upper_bound)?;
 
         let start_key = IndexKey {
@@ -684,6 +799,7 @@ impl ColumnValueIndex {
 
     /// Range query: value > lower_bound
     pub fn query_greater_than(&self, lower_bound: &Value) -> Result<Vec<RowId>> {
+        let lower_bound = &self.normalize(lower_bound)?;
         let lower_bytes = self.value_to_bytes(lower_bound)?;
 
         let start_key = IndexKey {
@@ -732,6 +848,7 @@ impl ColumnValueIndex {
 
     /// Range query: value <= upper_bound (inclusive)
     pub fn query_less_than_or_equal(&self, upper_bound: &Value) -> Result<Vec<RowId>> {
+        let upper_bound = &self.normalize(upper_bound)?;
         let upper_bytes = self.value_to_bytes(upper_bound)?;
 
         let start_key = IndexKey {
@@ -774,6 +891,7 @@ impl ColumnValueIndex {
 
     /// Range query: value >= lower_bound (inclusive)
     pub fn query_greater_than_or_equal(&self, lower_bound: &Value) -> Result<Vec<RowId>> {
+        let lower_bound = &self.normalize(lower_bound)?;
         let lower_bytes = self.value_to_bytes(lower_bound)?;
 
         let start_key = IndexKey {
@@ -822,7 +940,51 @@ impl ColumnValueIndex {
         upper_bound: &Value,
         upper_inclusive: bool,
     ) -> Result<Vec<RowId>> {
+        self.query_between_impl(
+            lower_bound,
+            lower_inclusive,
+            upper_bound,
+            upper_inclusive,
+            None,
+        )
+        .map(|(ids, _)| ids)
+    }
+
+    /// [`Self::query_between`] that gives up after `limit` row ids: the ids
+    /// it has, and whether the range holds any more. A range that turns out
+    /// wide is left there instead of being read to its end — the planner asks
+    /// for one id more than it is willing to fetch rows for, and scans the
+    /// table when the answer is "more".
+    pub fn query_between_limited(
+        &self,
+        lower_bound: &Value,
+        lower_inclusive: bool,
+        upper_bound: &Value,
+        upper_inclusive: bool,
+        limit: usize,
+    ) -> Result<(Vec<RowId>, bool)> {
+        self.query_between_impl(
+            lower_bound,
+            lower_inclusive,
+            upper_bound,
+            upper_inclusive,
+            Some(limit),
+        )
+    }
+
+    /// `limit`: stop after that many ids (`true` in the second slot when the
+    /// range was cut). `None`: the whole range.
+    fn query_between_impl(
+        &self,
+        lower_bound: &Value,
+        lower_inclusive: bool,
+        upper_bound: &Value,
+        upper_inclusive: bool,
+        limit: Option<usize>,
+    ) -> Result<(Vec<RowId>, bool)> {
+        let lower_bound = &self.normalize(lower_bound)?;
         let lower_bytes = self.value_to_bytes(lower_bound)?;
+        let upper_bound = &self.normalize(upper_bound)?;
         let upper_bytes = self.value_to_bytes(upper_bound)?;
 
         let start_key = IndexKey {
@@ -861,9 +1023,22 @@ impl ColumnValueIndex {
         }
 
         // 2. Btree
-        {
+        // With a limit, one id more than it is asked for: in hand, that
+        // settles whether the range has more without reading it to the end.
+        // The buffer alone may already have.
+        let mut cut = results.len() > limit.unwrap_or(usize::MAX);
+        if !cut {
             let btree = self.btree.read();
-            let btree_results = btree.range(&start_key, &end_key)?;
+            let btree_results = match limit {
+                None => btree.range(&start_key, &end_key)?,
+                Some(limit) => {
+                    let wanted = limit + 1 - results.len();
+                    let found = btree.range_with_limit(&start_key, &end_key, wanted)?;
+                    // A scan that stopped at `wanted` keys may have had more.
+                    cut = found.len() == wanted;
+                    found
+                }
+            };
             for (key, _) in btree_results {
                 if accept(&key) {
                     results.push(key);
@@ -872,12 +1047,25 @@ impl ColumnValueIndex {
         }
         drop(tombstones);
 
-        let row_ids: Vec<RowId> = results.into_iter().map(|key| key.row_id).collect();
-        Ok(row_ids)
+        let more = cut || results.len() > limit.unwrap_or(usize::MAX);
+        let row_ids: Vec<RowId> = results
+            .into_iter()
+            .take(limit.unwrap_or(usize::MAX))
+            .map(|key| key.row_id)
+            .collect();
+        Ok((row_ids, more))
     }
 
-    /// Delete a value → row_id mapping
+    /// Delete a value → row_id mapping. A NULL was never indexed: nothing to do.
     pub fn delete(&self, value: &Value, row_id: RowId) -> Result<()> {
+        self.tracked(self.delete_impl(value, row_id))
+    }
+
+    fn delete_impl(&self, value: &Value, row_id: RowId) -> Result<()> {
+        if matches!(value, Value::Null) {
+            return Ok(());
+        }
+        let value = &self.normalize(value)?;
         let value_bytes = self.value_to_bytes(value)?;
         let key = IndexKey {
             value_bytes,
@@ -902,7 +1090,17 @@ impl ColumnValueIndex {
 
     /// Delete range with smart cache invalidation
     pub fn delete_range(&self, start: &Value, end: &Value) -> Result<usize> {
+        let result = self.delete_range_impl(start, end);
+        if result.is_err() {
+            self.mark_incomplete();
+        }
+        result
+    }
+
+    fn delete_range_impl(&self, start: &Value, end: &Value) -> Result<usize> {
+        let start = &self.normalize(start)?;
         let start_bytes = self.value_to_bytes(start)?;
+        let end = &self.normalize(end)?;
         let end_bytes = self.value_to_bytes(end)?;
 
         let start_key = IndexKey {
@@ -960,12 +1158,23 @@ impl ColumnValueIndex {
         Ok(deleted_count)
     }
 
-    /// Flush mem buffer to persistent btree, then btree to disk
+    /// Flush mem buffer to persistent btree, then btree to disk. Costs
+    /// nothing when the file already is the index.
+    ///
+    /// An incomplete index is not written: the file would claim an exact
+    /// count for a tree that is missing changes. It has to be rebuilt from
+    /// the table first.
     pub fn flush(&self) -> Result<()> {
-        self.flush_buffer()?;
-        let mut btree = self.btree.write();
-        btree.flush()?;
-        Ok(())
+        if !self.is_complete() {
+            return Err(StorageError::Index(format!(
+                "column index '{}' is incomplete — it has to be rebuilt from the table",
+                self.column_name
+            )));
+        }
+        self.tracked((|| {
+            self.flush_buffer()?;
+            self.btree.write().flush()
+        })())
     }
 
     /// Drain immutable buffers to btree (called when buffer is full or during checkpoint)
@@ -1049,58 +1258,106 @@ impl ColumnValueIndex {
     /// Flush all buffered entries (active + immutable) to persistent btree.
     /// Drains everything including the active buffer (used by checkpoint/flush).
     pub fn flush_buffer(&self) -> Result<()> {
+        self.tracked(self.flush_buffer_impl())
+    }
+
+    fn flush_buffer_impl(&self) -> Result<()> {
         let entries = self.mem_buffer.drain();
-        let has_entries = !entries.is_empty();
-        let deletes: Vec<IndexKey> = {
-            let mut pending = self.pending_deletes.lock();
-            std::mem::take(&mut *pending)
-        };
-        let has_deletes = !deletes.is_empty();
+        let deletes: Vec<IndexKey> = std::mem::take(&mut *self.pending_deletes.lock());
+        if entries.is_empty() && deletes.is_empty() {
+            return Ok(());
+        }
+        // Lock order: tombstones, then btree — as every writer does. Held
+        // for the whole apply, so the tombstones consumed here are removed
+        // under the same lock they were read under; ones set meanwhile stay.
+        let mut tombstones = self.tombstones.lock();
+        let mut btree = self.btree.write();
+        Self::apply_drained_under(&mut tombstones, &mut btree, &entries, &deletes)
+    }
 
-        if has_entries || has_deletes {
-            // Collect tombstone keys to clear while holding the lock.
-            // We must NOT call clear() on re-acquire because a concurrent
-            // update()/delete() may have set new tombstones between the drop
-            // and re-acquire (clearing them would resurrect the deleted key).
-            let tombstone_keys_to_clear: Vec<IndexKey> = {
-                let tombstones = self.tombstones.lock();
-                let mut btree = self.btree.write();
-                let mut keys_to_clear = Vec::new();
-                // Insert buffered entries (skip tombstoned).
-                // 🚀 Sorted batch insert (mem_buffer.drain() returns globally
-                // sorted entries): one leaf load + one page write per run
-                // instead of per key.
-                let batch: Vec<(IndexKey, Vec<u8>)> = entries
-                    .iter()
-                    .filter_map(|(key, _)| {
-                        let tk = tombstone_key(key);
-                        if tombstones.contains(&tk) {
-                            keys_to_clear.push(tk);
-                            None
-                        } else {
-                            Some((key.clone(), vec![]))
-                        }
-                    })
-                    .collect();
-                btree.insert_batch_sorted(batch)?;
-                // Process deferred deletes from update path
-                for key in &deletes {
-                    let _ = btree.delete(key);
-                    keys_to_clear.push(tombstone_key(key));
-                }
-                drop(btree);
-                drop(tombstones);
-                keys_to_clear
-            };
-
-            // Remove only the tombstones we actually consumed — don't touch
-            // tombstones set concurrently by other threads.
-            let mut tombstones = self.tombstones.lock();
-            for tk in &tombstone_keys_to_clear {
-                tombstones.remove(tk);
+    /// Move what `mem_buffer.drain()` returned into the B+Tree: the entries
+    /// that are not tombstoned, and the deletes the update path deferred.
+    /// Caller holds `tombstones` and the btree write lock.
+    fn apply_drained_under(
+        tombstones: &mut HashSet<IndexKey>,
+        btree: &mut GenericBTree<IndexKey>,
+        entries: &[(IndexKey, ())],
+        deletes: &[IndexKey],
+    ) -> Result<()> {
+        // 🚀 Sorted batch insert (mem_buffer.drain() returns globally sorted
+        // entries): one leaf load + one page write per run instead of per key.
+        // An entry that was deleted after it was buffered is dropped, and its
+        // tombstone with it: nothing is left for that tombstone to hide.
+        let mut batch: Vec<(IndexKey, Vec<u8>)> = Vec::with_capacity(entries.len());
+        for (key, _) in entries {
+            if !tombstones.remove(&tombstone_key(key)) {
+                batch.push((key.clone(), vec![]));
+            }
+        }
+        btree.insert_batch_sorted(batch)?;
+        // Deferred deletes from the update path. A delete that fails keeps its
+        // tombstone: clearing it would make the stale key visible again.
+        for key in deletes {
+            if btree.delete(key).is_ok() {
+                tombstones.remove(&tombstone_key(key));
             }
         }
         Ok(())
+    }
+
+    /// [`Self::flush`] for a path that must not wait forever on a lock — Drop.
+    ///
+    /// `false` when a lock was not free within `timeout`, the index is
+    /// incomplete, or the write failed. The caller then withholds whatever
+    /// "clean close" it would have stamped, so the next open rebuilds.
+    /// Nothing is lost by giving up: the buffers are drained only once every
+    /// lock is held.
+    pub fn try_flush(&self, timeout: std::time::Duration) -> bool {
+        if !self.is_complete() {
+            return false;
+        }
+        if !self.has_unflushed_changes() {
+            return true;
+        }
+        let deadline = std::time::Instant::now() + timeout;
+        let left = || deadline.saturating_duration_since(std::time::Instant::now());
+        // Same locks, same order as flush_buffer, each with a deadline.
+        let Some(mut pending) = self.pending_deletes.try_lock_for(left()) else {
+            return false;
+        };
+        let Some(mut tombstones) = self.tombstones.try_lock_for(left()) else {
+            return false;
+        };
+        let Some(mut btree) = self.btree.try_write_for(left()) else {
+            return false;
+        };
+        let entries = self.mem_buffer.drain();
+        let deletes = std::mem::take(&mut *pending);
+        drop(pending);
+        // From here on a failure loses drained entries: the index is incomplete.
+        if Self::apply_drained_under(&mut tombstones, &mut btree, &entries, &deletes).is_err() {
+            self.mark_incomplete();
+            return false;
+        }
+        drop(tombstones);
+        if btree.flush().is_err() {
+            self.mark_incomplete();
+            return false;
+        }
+        true
+    }
+
+    /// Whether every change the table has had since this index was opened
+    /// or rebuilt is in it. False once a write failed: such an index must
+    /// not answer queries, and is rebuilt from the table.
+    pub fn is_complete(&self) -> bool {
+        !self.incomplete.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Note that a change the table has did not make it into this index.
+    pub(crate) fn mark_incomplete(&self) {
+        self.incomplete
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// Get index statistics
@@ -1176,12 +1433,11 @@ impl ColumnValueIndex {
     }
 
     /// Decode a value_bytes (from IndexKey) back to a Value using the column type.
+    ///
+    /// The inverse of [`sortable_i64_bits`] for the first 8 bytes.
     fn bytes_to_value(bytes: &[u8; VALUE_DATA_SIZE], col_type: &crate::types::ColumnType) -> Value {
         match col_type {
-            crate::types::ColumnType::Integer => {
-                let i = i64::from_be_bytes(bytes[..8].try_into().unwrap_or([0; 8]));
-                Value::Integer(i)
-            }
+            crate::types::ColumnType::Integer => Value::Integer(i64_from_sortable_bits(bytes)),
             crate::types::ColumnType::Float => {
                 let sortable = u64::from_be_bytes(bytes[..8].try_into().unwrap_or([0; 8]));
                 let bits = if sortable & (1u64 << 63) != 0 {
@@ -1191,10 +1447,12 @@ impl ColumnValueIndex {
                 };
                 Value::Float(f64::from_bits(bits))
             }
-            crate::types::ColumnType::Timestamp => {
-                let ts = i64::from_be_bytes(bytes[..8].try_into().unwrap_or([0; 8]));
-                Value::Timestamp(crate::types::Timestamp::from_micros(ts))
-            }
+            crate::types::ColumnType::Timestamp => Value::Timestamp(
+                crate::types::Timestamp::from_micros(i64_from_sortable_bits(bytes)),
+            ),
+            crate::types::ColumnType::Date => Value::Date(crate::types::Date::from_days(
+                i64_from_sortable_bits(bytes) as i32,
+            )),
             crate::types::ColumnType::Boolean => Value::Bool(bytes[0] != 0),
             crate::types::ColumnType::Text => {
                 // Text is stored raw, find the actual length (trim trailing zeros)
@@ -1209,42 +1467,150 @@ impl ColumnValueIndex {
         }
     }
 
-    // Helper: Convert Value to fixed 12-byte key (zero-padded for short types)
-    fn value_to_bytes(&self, value: &Value) -> Result<[u8; VALUE_DATA_SIZE]> {
-        Self::value_to_bytes_helper(value)
+    /// `value` as the indexed column stores it. Every key — and every cache
+    /// entry — goes through here: two spellings of one stored value
+    /// (`'2026-03-15'` and the DATE it becomes) are one key and share one
+    /// cache entry, so a write through either spelling invalidates both.
+    fn normalize(&self, value: &Value) -> Result<Value> {
+        match self.column_type.get() {
+            Some(col_type) => normalize_for_column(col_type, value),
+            None => Ok(value.clone()),
+        }
     }
 
-    fn value_to_bytes_helper(value: &Value) -> Result<[u8; VALUE_DATA_SIZE]> {
-        let mut buf = [0u8; VALUE_DATA_SIZE];
-        match value {
-            Value::Integer(i) => buf[..8].copy_from_slice(&i.to_be_bytes()),
-            Value::Float(f) => {
-                // Convert to sortable bytes: ensures negative < positive in byte order
-                let canonical = if *f == 0.0 { 0.0f64 } else { *f }; // normalize -0.0
-                let bits = canonical.to_bits();
-                let sortable = if bits & (1u64 << 63) != 0 {
-                    !bits // negative: flip all bits so -inf sorts first
-                } else {
-                    bits ^ (1u64 << 63) // positive: flip sign bit
-                };
-                buf[..8].copy_from_slice(&sortable.to_be_bytes());
-            }
-            Value::Timestamp(ts) => buf[..8].copy_from_slice(&ts.as_micros().to_be_bytes()),
-            Value::Bool(b) => buf[0] = if *b { 1 } else { 0 },
-            Value::Text(s) => {
-                let raw = s.as_bytes();
-                let len = raw.len().min(VALUE_DATA_SIZE);
-                buf[..len].copy_from_slice(&raw[..len]);
-            }
-            _ => {
-                return Err(StorageError::InvalidData(format!(
-                    "Unsupported value type for indexing: {:?}",
-                    value
-                )));
-            }
-        };
-        Ok(buf)
+    /// The key of a value already in the column's own type ([`Self::normalize`]).
+    fn value_to_bytes(&self, value: &Value) -> Result<[u8; VALUE_DATA_SIZE]> {
+        value_key_bytes(value)
     }
+}
+
+/// The key bytes of a value: Integer, Timestamp (micros) and Date (days) as
+/// an order-preserving big-endian i64 ([`sortable_i64_bits`]), Float
+/// order-preserving, Boolean as 0/1, Text as its first 64 bytes; zero-padded
+/// to [`VALUE_DATA_SIZE`]. A value of any other type has no key.
+pub(crate) fn value_key_bytes(value: &Value) -> Result<[u8; VALUE_DATA_SIZE]> {
+    let mut buf = [0u8; VALUE_DATA_SIZE];
+    match value {
+        Value::Integer(i) => buf[..8].copy_from_slice(&sortable_i64_bits(*i).to_be_bytes()),
+        Value::Float(f) => {
+            // Convert to sortable bytes: ensures negative < positive in byte order
+            buf[..8].copy_from_slice(&sortable_f64_bits(*f).to_be_bytes());
+        }
+        Value::Timestamp(ts) => {
+            buf[..8].copy_from_slice(&sortable_i64_bits(ts.as_micros()).to_be_bytes());
+        }
+        Value::Date(d) => {
+            buf[..8].copy_from_slice(&sortable_i64_bits(d.days() as i64).to_be_bytes());
+        }
+        Value::Bool(b) => buf[0] = if *b { 1 } else { 0 },
+        Value::Text(s) => {
+            let raw = s.as_bytes();
+            let len = raw.len().min(VALUE_DATA_SIZE);
+            buf[..len].copy_from_slice(&raw[..len]);
+        }
+        _ => {
+            return Err(StorageError::InvalidData(format!(
+                "Unsupported value type for indexing: {:?}",
+                value
+            )));
+        }
+    };
+    Ok(buf)
+}
+
+/// An `i64` as an unsigned integer with the same order: the sign bit is
+/// flipped, so `-1` comes just before `0` and `i64::MIN` first.
+///
+/// 🔴 0.18.7: 键此前是裸的 `to_be_bytes()`。按字节比较时负数（最高位是 1）排在所有非负数
+/// 之后: 索引里的顺序是 `0, 1, 2, …, -3, -2, -1`。等值查得到, 范围查不到 —— `x BETWEEN -5
+/// AND 5` 只给出 0..5 的行, `x > -5` 只给出 -4..-1 的行。1970 年之前的时间戳和日期同理。
+/// 旧键的索引文件在打开时按表重建（文件版本低于 v5 的条目数不算数, 见 `GenericBTree`）。
+pub(crate) fn sortable_i64_bits(v: i64) -> u64 {
+    (v as u64) ^ (1u64 << 63)
+}
+
+/// An `f64` as a big-endian unsigned integer with the same order: `-0.0`
+/// and `0.0` are one value, NaNs sort beyond the finite numbers.
+pub(crate) fn sortable_f64_bits(f: f64) -> u64 {
+    // normalize -0.0
+    let canonical = if f == 0.0 { 0.0f64 } else { f };
+    let bits = canonical.to_bits();
+    if bits & (1u64 << 63) != 0 {
+        !bits // negative: flip all bits so -inf sorts first
+    } else {
+        bits ^ (1u64 << 63) // positive: flip sign bit
+    }
+}
+
+/// The `i64` that [`sortable_i64_bits`] wrote into the first 8 bytes of a key.
+fn i64_from_sortable_bits(bytes: &[u8; VALUE_DATA_SIZE]) -> i64 {
+    (u64::from_be_bytes(bytes[..8].try_into().unwrap_or([0; 8])) ^ (1u64 << 63)) as i64
+}
+
+/// A value as a column of type `col_type` stores it — what an index key is
+/// derived from. Values of the column's own type pass through; the spellings
+/// the write path coerces coerce the same way here (`5` for a FLOAT,
+/// `1767225605000000` or `'2026-01-01'` for a TIMESTAMP, `'2026-03-15'` for a
+/// DATE), so one key means one stored value however it was spelled. Anything
+/// else the column cannot hold is an error.
+pub(crate) fn normalize_for_column(
+    col_type: &crate::types::ColumnType,
+    value: &Value,
+) -> Result<Value> {
+    use crate::types::{ColumnType, Date, Timestamp};
+    let not_a = |what: &str| {
+        let shown: String = match value {
+            Value::Text(s) => s.chars().take(64).collect(),
+            other => format!("{other:?}").chars().take(64).collect(),
+        };
+        StorageError::InvalidData(format!(
+            "{col_type:?} column cannot hold '{shown}': not a {what}"
+        ))
+    };
+    match (col_type, value) {
+        (_, Value::Null) => Ok(Value::Null),
+        (ColumnType::Integer, Value::Integer(_))
+        | (ColumnType::Float, Value::Float(_))
+        | (ColumnType::Boolean, Value::Bool(_))
+        | (ColumnType::Timestamp, Value::Timestamp(_))
+        | (ColumnType::Date, Value::Date(_))
+        | (ColumnType::Text, Value::Text(_)) => Ok(value.clone()),
+        (ColumnType::Integer, Value::Float(f)) if whole_i64(*f) => Ok(Value::Integer(*f as i64)),
+        (ColumnType::Float, Value::Integer(i)) => Ok(Value::Float(*i as f64)),
+        (ColumnType::Float, Value::Text(s)) => s
+            .trim()
+            .parse::<f64>()
+            .map(Value::Float)
+            .map_err(|_| not_a("number")),
+        (ColumnType::Timestamp, Value::Integer(us)) => {
+            Ok(Value::Timestamp(Timestamp::from_micros(*us)))
+        }
+        (ColumnType::Timestamp, Value::Date(d)) => Ok(Value::Timestamp(Timestamp::from_micros(
+            d.days() as i64 * 86_400_000_000,
+        ))),
+        (ColumnType::Timestamp, Value::Text(s)) => Timestamp::parse_iso(s)
+            .map(Value::Timestamp)
+            .ok_or_else(|| not_a("timestamp")),
+        (ColumnType::Date, Value::Integer(days)) => i32::try_from(*days)
+            .map(|d| Value::Date(Date::from_days(d)))
+            .map_err(|_| not_a("date")),
+        (ColumnType::Date, Value::Text(s)) => {
+            Date::parse(s).map(Value::Date).ok_or_else(|| not_a("date"))
+        }
+        (ColumnType::Date, Value::Timestamp(t)) => Ok(Value::Date(Date::from_days(
+            t.as_micros().div_euclid(86_400_000_000) as i32,
+        ))),
+        _ => Err(not_a(match col_type {
+            ColumnType::Text => "text value",
+            _ => "value of that type",
+        })),
+    }
+}
+
+/// Whether `f` is exactly some `i64` (`i64::MAX as f64` rounds up to 2^63,
+/// so the bound has to be strict on that side).
+fn whole_i64(f: f64) -> bool {
+    f.is_finite() && f.fract() == 0.0 && f < 9223372036854775808.0 && f > -9223372036854775809.0
 }
 
 /// Index statistics

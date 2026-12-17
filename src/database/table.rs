@@ -287,14 +287,6 @@ impl MoteDB {
         self.table_registry.table_exists(table_name)
     }
 
-    /// 表在、列也在。
-    pub(crate) fn table_has_column(&self, table_name: &str, column_name: &str) -> bool {
-        self.table_registry
-            .get_table(table_name)
-            .map(|schema| schema.columns.iter().any(|c| c.name == column_name))
-            .unwrap_or(false)
-    }
-
     /// 索引名按写法对现有的表和列认一遍（[`resolve_index_name_convention`]）, 带上列在
     /// 表里的位置。
     pub(crate) fn resolve_index_target(

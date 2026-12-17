@@ -320,10 +320,10 @@ fn a_column_index_whose_page_table_outgrows_its_reserve_survives_reopen() {
 }
 
 /// 页表里有几项: `SuperBlock` 是定长序列化 —— magic / version / 根页号 / 下一个页号 / 键长共
-/// 36 字节, 然后是 `Vec<u64>`（8 字节长度 + 每页 8 字节）
+/// 28 字节, 然后是 `Vec<u64>`: 先是 8 字节的长度, 每页再 8 字节。长度就写在它自己的那 8 字节
+/// 里, 不用管文件头后面还跟着什么（0.18.7 起: 条目数、溢出页位图）
 fn page_table_len(bytes: &[u8]) -> usize {
-    let sb_len = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
-    (sb_len - 36) / 8
+    u64::from_le_bytes(bytes[32..40].try_into().unwrap()) as usize
 }
 
 fn child(db_path: &PathBuf) {

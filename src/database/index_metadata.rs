@@ -374,6 +374,30 @@ impl IndexRegistry {
         // Best-effort persist (ignore error — will be retried on next save)
         let _ = self.save();
     }
+
+    /// An index is no longer stale: it was rebuilt from the table. Persisted
+    /// like `mark_stale`, so a reopen does not rebuild it a second time.
+    pub fn clear_stale(&self, index_name: &str) -> bool {
+        // The entry guard is released before save() walks every shard.
+        let cleared = match self.indexes.get_mut(index_name) {
+            Some(mut entry) => {
+                entry.stale = false;
+                true
+            }
+            None => false,
+        };
+        if cleared {
+            let _ = self.save();
+        }
+        cleared
+    }
+
+    /// Whether the index is marked stale.
+    pub fn is_stale(&self, index_name: &str) -> bool {
+        self.indexes
+            .get(index_name)
+            .is_some_and(|e| e.value().stale)
+    }
 }
 
 /// 索引名按写法对现有的表和列认一遍, 返回 (表, 列)。两种写法: `"{表}.{列}"`（Rust 的

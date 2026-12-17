@@ -566,16 +566,27 @@ fn a_text_index_whose_name_names_no_table_is_not_registered() {
 }
 
 #[test]
-fn an_index_created_by_the_rust_api_on_a_missing_table_is_not_registered() {
+fn an_index_on_a_missing_table_or_column_is_refused_and_not_registered() {
     let (dir, path) = database("missing_table");
     let db = Database::create(&path).unwrap();
     db.execute("CREATE TABLE t (id INT PRIMARY KEY, c TEXT)")
         .unwrap();
     db.execute("INSERT INTO t VALUES (1, 'one')").unwrap();
 
-    db.create_column_index("no_such_table", "c").unwrap();
-    db.create_column_index("t", "no_such_column").unwrap();
+    // 0.18.7: an error, not a silent Ok that left nothing behind.
+    let err = db.create_column_index("no_such_table", "c").unwrap_err();
+    assert!(err.to_string().contains("no_such_table"), "{err}");
+    let err = db.create_column_index("t", "no_such_column").unwrap_err();
+    assert!(err.to_string().contains("no_such_column"), "{err}");
     assert!(listed_indexes(&db, "t").is_empty());
+    assert!(!path
+        .join("indexes")
+        .join("column_no_such_table.c.idx")
+        .exists());
+    assert!(!path
+        .join("indexes")
+        .join("column_t.no_such_column.idx")
+        .exists());
     // The real column can still be indexed
     db.create_column_index("t", "c").unwrap();
     assert_eq!(db.query_by_column("t", "c", &text("one")).unwrap(), vec![1]);

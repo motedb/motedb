@@ -262,6 +262,34 @@ struct AutoCheckpointThread {
 
     /// Stop signal
     should_stop: Arc<AtomicBool>,
+
+    /// Ends the thread's sleep the moment `should_stop` is set
+    sleep: Arc<StopSignal>,
+}
+
+/// A stop flag a background thread sleeps on. [`StopSignal::sleep_for`] returns
+/// at once once [`StopSignal::stop`] has been called — a thread that sleeps in
+/// fixed chunks notices the flag only when its current chunk ends, and
+/// `close()`, which waits for the threads to exit, inherits that latency.
+#[derive(Default)]
+struct StopSignal {
+    stopped: parking_lot::Mutex<bool>,
+    wake: parking_lot::Condvar,
+}
+
+impl StopSignal {
+    fn stop(&self) {
+        *self.stopped.lock() = true;
+        self.wake.notify_all();
+    }
+
+    /// Sleep for `duration`, less if stopped meanwhile.
+    fn sleep_for(&self, duration: std::time::Duration) {
+        let mut stopped = self.stopped.lock();
+        if !*stopped {
+            let _ = self.wake.wait_for(&mut stopped, duration);
+        }
+    }
 }
 
 /// Index build job sent through the async pipeline
@@ -277,6 +305,11 @@ struct IndexBuilderThread {
 
     /// Stop signal
     should_stop: Arc<AtomicBool>,
+
+    /// The builder's own channel: a batch with no tables on it wakes a thread
+    /// that is waiting for work, so that it sees `should_stop` now rather than
+    /// when its wait runs out.
+    wake_tx: std::sync::mpsc::Sender<IndexBuildBatch>,
 }
 
 /// Auto-flush background thread: single thread handles all auto-flush requests
@@ -784,11 +817,19 @@ impl MoteDB {
     /// Signal all background threads (index builder, auto-flush, auto-checkpoint)
     /// to stop. Used by `close()` so that `checkpoint_full()` can acquire all
     /// index write locks without contention.
+    ///
+    /// Each thread is woken as well as told: one that is sleeping out an
+    /// interval would see the flag only when the interval ends, and `close()`
+    /// waits for it (up to 100 ms per thread before 0.18.7).
     pub(crate) fn signal_background_threads_stop(&self) {
         if let Some(ref thread) = self.index_builder_thread {
             thread
                 .should_stop
                 .store(true, std::sync::atomic::Ordering::Release);
+            // A batch with nothing in it: the loop ends on the flag right after.
+            let _ = thread.wake_tx.send(IndexBuildBatch {
+                tables_data: std::collections::HashMap::new(),
+            });
         }
         if let Some(ref thread) = self.auto_flush_thread {
             thread
@@ -801,6 +842,7 @@ impl MoteDB {
             thread
                 .should_stop
                 .store(true, std::sync::atomic::Ordering::Release);
+            thread.sleep.stop();
         }
     }
 
@@ -857,7 +899,14 @@ impl MoteDB {
                 return false;
             }
 
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            // A thread that was signalled exits right away; one that is still
+            // finishing work takes longer. Poll finely while it can matter.
+            let elapsed = start.elapsed();
+            std::thread::sleep(if elapsed < std::time::Duration::from_millis(100) {
+                std::time::Duration::from_millis(1)
+            } else {
+                std::time::Duration::from_millis(10)
+            });
         }
     }
 
@@ -2097,9 +2146,6 @@ impl MoteDB {
         // incremental updates lived only in the skipped in-memory buffers,
         // and load-time needs_rebuild=false disabled the async safety net.
         {
-            let registry_cols: Vec<String> = db
-                .index_registry
-                .list_by_type(crate::database::index_metadata::IndexType::Column);
             // 🔴 0.18.7: 上一次不是正常关闭（崩溃、kill -9）时, 列索引文件一律不可信。
             // 0.18.6 的 `flush` 是在原文件上重写 —— 写到一半被 kill, 留下"旧页表 + 新文件":
             // 页表读得出来, 页缺了、或者已是新旧的混合（页里不存页号, 后一种打开时认不出来）。
@@ -2109,97 +2155,24 @@ impl MoteDB {
             // 的: 这种时候全部按表重建, 与时间 / 空间索引的"suspect"、全文索引的按行数核对
             // 是同一条规矩。
             if !clean_close {
-                let stale: Vec<String> = registry_cols
+                let mut stale: Vec<String> = db
+                    .index_registry
+                    .list_by_type(crate::database::index_metadata::IndexType::Column)
                     .iter()
                     .filter_map(|n| db.index_registry.resolve_index_name(n))
                     .map(|(t, c)| format!("{t}.{c}"))
                     .collect();
-                for name in registry_cols.iter().chain(stale.iter()) {
-                    db.column_indexes.remove(name);
+                for entry in db.column_indexes.iter() {
+                    stale.push(entry.key().clone());
+                }
+                for name in stale {
+                    db.column_indexes.remove(&name);
                 }
             }
-            // Column indexes: registry-resolvable names only; the
-            // "{table}.{column}" aliases point at the same Arc and would
-            // double-populate it.
-            let col_idx: Vec<(String, Arc<crate::index::column_value::ColumnValueIndex>)> = db
-                .column_indexes
-                .iter()
-                .map(|e| (e.key().clone(), Arc::clone(e.value())))
-                .collect();
-            // Registry column indexes that are not loaded — the on-disk file
-            // was corrupt/missing (the loader skipped it: among others a file
-            // cut short by a crash, which `GenericBTree::with_config` now
-            // recognises), or the last shutdown was not clean — are re-created
-            // empty and repopulated: corruption degrades to a rebuild, not a
-            // permanently missing (or broken) index.
-            let registry_cols: Vec<String> = registry_cols
-                .into_iter()
-                .filter(|n| !db.column_indexes.contains_key(n))
-                .collect();
-            for name in registry_cols {
-                if let Some((table, column)) = db.index_registry.resolve_index_name(&name) {
-                    // Remove the corrupt file first — create() would open
-                    // the same garbage superblock and fail identically.
-                    let _ = std::fs::remove_file(
-                        db.path.join("indexes").join(format!("column_{}.idx", name)),
-                    );
-                    match crate::index::column_value::ColumnValueIndex::create(
-                        db.path.join("indexes").join(format!("column_{}.idx", name)),
-                        table.clone(),
-                        column.clone(),
-                        crate::index::column_value::ColumnValueIndexConfig::default(),
-                    ) {
-                        Ok(idx) => {
-                            let arc = Arc::new(idx);
-                            if let Err(e) = db.populate_column_index(&arc, &table, &column) {
-                                warn_log!(
-                                    "[Recovery] ⚠️ column index '{}' rebuild failed: {:?}",
-                                    name,
-                                    e
-                                );
-                            }
-                            let standard = format!("{}.{}", table, column);
-                            if !db.column_indexes.contains_key(&standard) {
-                                db.column_indexes.insert(standard, arc.clone());
-                            }
-                            db.column_indexes.insert(name, arc);
-                        }
-                        Err(e) => warn_log!(
-                            "[Recovery] ⚠️ column index '{}' recreate failed: {:?}",
-                            name,
-                            e
-                        ),
-                    }
-                }
-            }
-
-            for (name, arc) in col_idx {
-                if let Some((table, column)) = db.index_registry.resolve_index_name(&name) {
-                    // Clean close flushed the index and the loader opened it
-                    // as-is — repopulating would rewrite all N entries.
-                    // 🔑 EXCEPT an index that loaded EMPTY: the BTree degrade
-                    // valve (>2M keys, offsets dropped → open reinits) and any
-                    // future silent-empty path leave total_row_ids == 0 with a
-                    // non-empty table — rebuild from source (empty table →
-                    // populate is a cheap no-op, so this is self-healing).
-                    let loaded_empty = arc.stats().total_row_ids == 0;
-                    // 这次打开才补上登记项的列索引: 没人替它做过"重放之后重建",
-                    // 不论这次重放与否都按表重建一遍（一次性的, 补完登记项就落盘了）
-                    let adopted = adopted_indexes.iter().any(|(n, k)| {
-                        n == &name && *k == crate::database::index_metadata::IndexType::Column
-                    });
-                    if !replayed_tables.contains(&table) && !loaded_empty && !adopted {
-                        continue;
-                    }
-                    if let Err(e) = db.populate_column_index(&arc, &table, &column) {
-                        warn_log!(
-                            "[Recovery] ⚠️ column index '{}' rebuild failed: {:?}",
-                            name,
-                            e
-                        );
-                    }
-                }
-            }
+            // 🔴 0.18.7: 列索引 —— 用文件还是按表重建, 逐个定（见
+            // `reconcile_column_indexes_at_open`）。此前每次打开都把每一个列索引按表重写一
+            // 遍: 判断"加载出来是空的"用的那个数永远是 0, 干净关闭落盘过的文件也从不用。
+            db.reconcile_column_indexes_at_open(clean_close, &replayed_tables, &adopted_indexes);
 
             // Text indexes: backfill from the table's text column — ONLY
             // for tables with replayed rows (others were loaded current).
@@ -3062,10 +3035,11 @@ impl MoteDB {
             })?;
 
         Ok((
-            tx,
+            tx.clone(),
             IndexBuilderThread {
                 handle: Some(handle),
                 should_stop,
+                wake_tx: tx,
             },
         ))
     }
@@ -3221,6 +3195,8 @@ impl MoteDB {
 
         let should_stop = Arc::new(AtomicBool::new(false));
         let should_stop_clone = should_stop.clone();
+        let sleep = Arc::new(StopSignal::default());
+        let sleep_clone = sleep.clone();
 
         // 🚨 Graceful degradation (disk-corruption fuzzing found thread
         // exhaustion panicking the process here): if the OS refuses another
@@ -3246,23 +3222,13 @@ impl MoteDB {
                 );
 
                 while !should_stop_clone.load(std::sync::atomic::Ordering::Acquire) {
-                    // 🚀 **CRITICAL FIX**: Use interruptible sleep (check every 1s)
-                    // This allows fast shutdown when Drop is called
-                    let mut remaining = check_interval;
-                    while remaining > Duration::ZERO {
-                        if should_stop_clone.load(std::sync::atomic::Ordering::Acquire) {
-                            debug_log!("[AutoCheckpoint] 🛑 Shutdown signal received during sleep");
-                            break;
-                        }
-
-                        // Use 100ms chunks so shutdown is responsive (was 1s)
-                        let sleep_chunk = Duration::from_millis(100).min(remaining);
-                        std::thread::sleep(sleep_chunk);
-                        remaining = remaining.saturating_sub(sleep_chunk);
-                    }
+                    // Interruptible sleep: `close()` ends it the moment it
+                    // sets the flag, not at the end of a fixed chunk.
+                    sleep_clone.sleep_for(check_interval);
 
                     // Check if stop signal was set during sleep
                     if should_stop_clone.load(std::sync::atomic::Ordering::Acquire) {
+                        debug_log!("[AutoCheckpoint] 🛑 Shutdown signal received during sleep");
                         break;
                     }
 
@@ -3337,6 +3303,7 @@ impl MoteDB {
         AutoCheckpointThread {
             handle,
             should_stop,
+            sleep,
         }
     }
 
@@ -3674,16 +3641,19 @@ impl Drop for MoteDB {
                 // 这两类索引。close() 经 checkpoint 落盘过它们; 直接 Drop 的句柄没有
                 // （checkpoint_on_drop 只刷列段缓冲），所以先落盘再盖章，拿不到写锁
                 // 就不盖（下一次打开按崩溃处理、重建）。
+                // 🔴 0.18.7: 列索引同理。它从来不在这条路上刷盘, 章却照盖: 直接 Drop 的
+                // 句柄之后重开, 文件停在上一次 checkpoint 时的样子, 增量只在内存里。
                 let derived_flushed = self.read_only
-                    || self.try_flush_vector_indexes_bounded(std::time::Duration::from_secs(2))
+                    || self.try_flush_column_indexes_bounded(std::time::Duration::from_secs(2))
+                        && self.try_flush_vector_indexes_bounded(std::time::Duration::from_secs(2))
                         && self
                             .try_flush_ioctree_indexes_bounded(std::time::Duration::from_secs(2));
                 if derived_flushed {
                     self.stamp_fts_freshness_marker("[MoteDB::Drop]");
                 } else {
                     warn_log!(
-                        "[MoteDB::Drop] ⚠️ vector / spatial index flush not confirmed — \
-                         skipping .clean_close stamp (next open rebuilds them)"
+                        "[MoteDB::Drop] ⚠️ a derived index was not written whole — \
+                         skipping .clean_close stamp (next open rebuilds it)"
                     );
                 }
             }
@@ -3731,5 +3701,36 @@ impl MoteDB {
                 warn_log!("{who} ⚠️ clean-close stamp failed ({e:?}) — next open pays crash-verify")
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod stop_signal_tests {
+    use super::*;
+
+    /// A thread asleep on the signal wakes the moment `stop` is called — not
+    /// when the time it asked for has passed.
+    #[test]
+    fn a_stopped_signal_ends_its_sleep_at_once() {
+        let signal = Arc::new(StopSignal::default());
+        let waker = Arc::clone(&signal);
+        let sleeper = std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            signal.sleep_for(std::time::Duration::from_secs(600));
+            started.elapsed()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        waker.stop();
+        let slept = sleeper.join().unwrap();
+        assert!(
+            slept < std::time::Duration::from_secs(5),
+            "slept {slept:?} after being stopped"
+        );
+        assert!(*waker.stopped.lock());
+
+        // Sleeping on a stopped signal returns at once.
+        let started = std::time::Instant::now();
+        waker.sleep_for(std::time::Duration::from_secs(600));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 }

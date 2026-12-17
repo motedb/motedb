@@ -46,6 +46,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::marker::PhantomData;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::Arc;
 
 /// Max page content size (upper bound for buffer allocation)
@@ -72,8 +73,27 @@ const OVERFLOW_DATA_SIZE: usize = PAGE_SIZE - OVERFLOW_PAGE_HEADER;
 /// Magic number for generic B+Tree files
 const BTREE_MAGIC: u32 = 0x47425452; // "GBTR" (Generic BTree)
 
-/// Format version (v3: compact page storage with page table)
-const BTREE_VERSION: u32 = 3;
+/// Format version (v5: v3's compact page storage with page table, plus the
+/// number of leaf keys and the overflow pages in the superblock — see
+/// `SuperBlock::entry_count` and `SuperBlock::overflow_pages`).
+///
+/// v4 is the same file format; what changed for v5 is the keys a *column*
+/// index keeps in it — order-preserving for numbers below zero since 0.18.7
+/// (`sortable_i64_bits`). v4 was only ever written by development builds of
+/// 0.18.7 with the old keys, so such a file does not vouch for its entry
+/// count (see `with_config`) and the index is rebuilt from its table once.
+const BTREE_VERSION: u32 = 5;
+/// v4 (development builds of 0.18.7 only): read like v5, entry count aside.
+const BTREE_VERSION_V4: u32 = 4;
+/// v3 (releases before 0.18.7): the superblock ends after the page table.
+/// Still read; its pages are told apart by reading their headers, and the
+/// next full write of the file is the current version.
+const BTREE_VERSION_V3: u32 = 3;
+
+/// What `SuperBlock::entry_count` says when nobody knows: the page table was
+/// synced in place after the last full write, so the leaves on disk have
+/// moved on and were not counted.
+const ENTRY_COUNT_UNKNOWN: u64 = u64::MAX;
 
 /// Type alias for page cache
 type PageCache<K> = Arc<RwLock<LruCache<u64, Arc<RwLock<Page<K>>>>>>;
@@ -129,6 +149,18 @@ pub struct GenericBTree<K: BTreeKey> {
 
     /// Set of page IDs that are overflow pages (different format from B+Tree pages)
     overflow_page_ids: Arc<RwLock<HashSet<u64>>>,
+
+    /// The tree in memory has moved on from the image the file describes
+    /// (a page or the page table was written since the last full one). Clear
+    /// after `flush` / `bulk_load` and on open, so a `flush` that would rewrite
+    /// the same bytes costs nothing.
+    dirty: Arc<AtomicBool>,
+
+    /// Leaf keys in the image the file describes, as the file itself says:
+    /// `None` for a v3 file or one whose page table was synced in place.
+    /// Only a full write (`flush` / `bulk_load`) counts; nothing is tracked
+    /// per mutation.
+    stored_entry_count: Arc<RwLock<Option<u64>>>,
 
     _phantom: PhantomData<K>,
 }
@@ -697,131 +729,174 @@ impl<K: BTreeKey> GenericBTree<K> {
             .truncate(!exists)
             .open(&storage_path)?;
 
-        let (root_page_id, next_page_id, page_offsets) = if !exists {
-            // New file: write superblock
-            let superblock = SuperBlock {
-                magic: BTREE_MAGIC,
-                version: BTREE_VERSION,
-                root_page_id: 1,
-                next_page_id: 2,
-                key_size: key_size as u32,
-                page_offsets: vec![0],
-            };
+        let (root_page_id, next_page_id, page_offsets, stored_entry_count, overflow_pages) =
+            if !exists {
+                // New file: write superblock
+                let superblock = SuperBlock {
+                    magic: BTREE_MAGIC,
+                    version: BTREE_VERSION,
+                    root_page_id: 1,
+                    next_page_id: 2,
+                    key_size: key_size as u32,
+                    page_offsets: vec![0],
+                    entry_count: 0,
+                    overflow_pages: SuperBlock::overflow_bitmap(1, &HashSet::new())?,
+                };
 
-            let sb_bytes = bincode::serialize(&superblock)
-                .map_err(|e| StorageError::Serialization(e.to_string()))?;
+                let sb_bytes = bincode::serialize(&superblock)
+                    .map_err(|e| StorageError::Serialization(e.to_string()))?;
 
-            // Write [len: u32 LE][data]
-            let mut header = vec![0u8; 4 + sb_bytes.len()];
-            header[0..4].copy_from_slice(&(sb_bytes.len() as u32).to_le_bytes());
-            header[4..].copy_from_slice(&sb_bytes);
+                // Write [len: u32 LE][data]
+                let mut header = vec![0u8; 4 + sb_bytes.len()];
+                header[0..4].copy_from_slice(&(sb_bytes.len() as u32).to_le_bytes());
+                header[4..].copy_from_slice(&sb_bytes);
 
-            file.write_all(&header)?;
-            file.sync_all()?;
+                file.write_all(&header)?;
+                file.sync_all()?;
 
-            (1u64, 2u64, vec![0u64])
-        } else {
-            // Load superblock — read [len: u32 LE][data]
-            let mut len_buf = [0u8; 4];
-            file.read_exact(&mut len_buf)?;
-            let sb_size = u32::from_le_bytes(len_buf) as usize;
+                (1u64, 2u64, vec![0u64], Some(0u64), Some(Vec::new()))
+            } else {
+                // Load superblock — read [len: u32 LE][data]
+                let mut len_buf = [0u8; 4];
+                file.read_exact(&mut len_buf)?;
+                let sb_size = u32::from_le_bytes(len_buf) as usize;
 
-            // 🔴 The offsets table is 8B/page: past ~16K pages (≈1M entries
-            // on a 74-byte-key column index) a legitimate superblock passes
-            // 128KB. Bound by the FILE length (a garbage length would exceed
-            // it), not a fixed 64KB.
-            let file_len = file.metadata()?.len() as usize;
-            if sb_size > file_len {
-                return Err(StorageError::Corruption(format!(
-                    "SuperBlock size {} implausibly large",
-                    sb_size
-                )));
-            }
+                // 🔴 The offsets table is 8B/page: past ~16K pages (≈1M entries
+                // on a 74-byte-key column index) a legitimate superblock passes
+                // 128KB. Bound by the FILE length (a garbage length would exceed
+                // it), not a fixed 64KB.
+                let file_len = file.metadata()?.len() as usize;
+                if sb_size > file_len {
+                    return Err(StorageError::Corruption(format!(
+                        "SuperBlock size {} implausibly large",
+                        sb_size
+                    )));
+                }
 
-            let mut sb_bytes = vec![0u8; sb_size];
-            file.read_exact(&mut sb_bytes)?;
+                let mut sb_bytes = vec![0u8; sb_size];
+                file.read_exact(&mut sb_bytes)?;
 
-            let superblock: SuperBlock = bincode::deserialize(&sb_bytes)
-                .map_err(|e| StorageError::Serialization(e.to_string()))?;
+                // v3 files end after the page table; v4 and v5 are the same bytes
+                // with the entry count and the overflow pages appended. Read the
+                // shared head first.
+                let head: SuperBlockV3 = bincode::deserialize(&sb_bytes)
+                    .map_err(|e| StorageError::Serialization(e.to_string()))?;
+                let superblock = if head.version == BTREE_VERSION_V3 {
+                    SuperBlock {
+                        magic: head.magic,
+                        version: head.version,
+                        root_page_id: head.root_page_id,
+                        next_page_id: head.next_page_id,
+                        key_size: head.key_size,
+                        page_offsets: head.page_offsets,
+                        entry_count: ENTRY_COUNT_UNKNOWN,
+                        overflow_pages: Vec::new(),
+                    }
+                } else {
+                    bincode::deserialize::<SuperBlock>(&sb_bytes)
+                        .map_err(|e| StorageError::Serialization(e.to_string()))?
+                };
 
-            if superblock.magic != BTREE_MAGIC {
-                return Err(StorageError::InvalidData("Invalid magic number".into()));
-            }
+                if superblock.magic != BTREE_MAGIC {
+                    return Err(StorageError::InvalidData("Invalid magic number".into()));
+                }
 
-            if superblock.version != BTREE_VERSION {
-                return Err(StorageError::InvalidData(format!(
+                if superblock.version != BTREE_VERSION
+                    && superblock.version != BTREE_VERSION_V4
+                    && superblock.version != BTREE_VERSION_V3
+                {
+                    return Err(StorageError::InvalidData(format!(
                     "Unsupported BTree file version {} (expected {}). The index file at {:?} was created by a different version of MoteDB.",
                     superblock.version, BTREE_VERSION, storage_path
                 )));
-            }
+                }
 
-            if superblock.key_size as usize != key_size {
-                return Err(StorageError::InvalidData(format!(
-                    "Key size mismatch: expected {}, got {}",
-                    key_size, superblock.key_size
-                )));
-            }
+                if superblock.key_size as usize != key_size {
+                    return Err(StorageError::InvalidData(format!(
+                        "Key size mismatch: expected {}, got {}",
+                        key_size, superblock.key_size
+                    )));
+                }
 
-            // 🔴 0.18.7: 文件必须装得下页表里的每一页, 根页必须在页表里。`flush` 原来是原地
-            // 重写 —— 先在新位置写下所有的页、把文件截短, 最后才写新的页表; 写到一半被
-            // kill, 留下的是"旧页表 + 新文件", 偏移指向文件末尾之外、或者落在最后一页的中途。
-            // 这样的树打开得出来（页表读得到）: 列索引在下一次刷盘时把读不出的页当坏页跳过,
-            // 之后走它的查询一律报 "Page N not found in page table"; 全文索引不报错,
-            // `MATCH` 静默地少返回行。打开的时候认出来, 报 Corruption —— 索引是从表派生的,
-            // 打开流程按"索引文件损坏"删掉重建。
-            //
-            // 文件被截短时先少的是末尾, 所以只查偏移最大的那一页是否完整: 页按 `content_len`
-            // 算, 溢出页是整页 PAGE_SIZE。一次定位读, 不随页数增长。
-            let root_offset = superblock
-                .page_offsets
-                .get(superblock.root_page_id as usize)
-                .copied()
-                .unwrap_or(0);
-            let cut_short = if root_offset == 0 {
-                Some("the root page is not in the page table".to_string())
-            } else {
-                match superblock
+                // 🔴 0.18.7: 文件必须装得下页表里的每一页, 根页必须在页表里。`flush` 原来是原地
+                // 重写 —— 先在新位置写下所有的页、把文件截短, 最后才写新的页表; 写到一半被
+                // kill, 留下的是"旧页表 + 新文件", 偏移指向文件末尾之外、或者落在最后一页的中途。
+                // 这样的树打开得出来（页表读得到）: 列索引在下一次刷盘时把读不出的页当坏页跳过,
+                // 之后走它的查询一律报 "Page N not found in page table"; 全文索引不报错,
+                // `MATCH` 静默地少返回行。打开的时候认出来, 报 Corruption —— 索引是从表派生的,
+                // 打开流程按"索引文件损坏"删掉重建。
+                //
+                // 文件被截短时先少的是末尾, 所以只查偏移最大的那一页是否完整: 页按 `content_len`
+                // 算, 溢出页是整页 PAGE_SIZE。一次定位读, 不随页数增长。
+                let root_offset = superblock
                     .page_offsets
-                    .iter()
-                    .enumerate()
-                    .filter(|(id, &off)| *id != 0 && off != 0)
-                    .max_by_key(|&(_, off)| off)
-                {
-                    None => None,
-                    Some((id, &off)) => {
-                        use crate::platform_io::PositionalRead as _;
-                        let mut header = [0u8; HEADER_SIZE];
-                        let page_len = if off + HEADER_SIZE as u64 <= file_len as u64
-                            && file.read_exact_at(&mut header, off).is_ok()
-                        {
-                            if Self::header_looks_regular(&header, superblock.next_page_id) {
-                                u16::from_le_bytes([header[13], header[14]]) as u64
+                    .get(superblock.root_page_id as usize)
+                    .copied()
+                    .unwrap_or(0);
+                let cut_short = if root_offset == 0 {
+                    Some("the root page is not in the page table".to_string())
+                } else {
+                    match superblock
+                        .page_offsets
+                        .iter()
+                        .enumerate()
+                        .filter(|(id, &off)| *id != 0 && off != 0)
+                        .max_by_key(|&(_, off)| off)
+                    {
+                        None => None,
+                        Some((id, &off)) => {
+                            use crate::platform_io::PositionalRead as _;
+                            let mut header = [0u8; HEADER_SIZE];
+                            let page_len = if off + HEADER_SIZE as u64 <= file_len as u64
+                                && file.read_exact_at(&mut header, off).is_ok()
+                            {
+                                if Self::header_looks_regular(&header, superblock.next_page_id) {
+                                    u16::from_le_bytes([header[13], header[14]]) as u64
+                                } else {
+                                    PAGE_SIZE as u64
+                                }
                             } else {
-                                PAGE_SIZE as u64
-                            }
-                        } else {
-                            u64::MAX
-                        };
-                        (off.saturating_add(page_len) > file_len as u64)
-                            .then(|| format!("page {id} lies past the end of the file"))
+                                u64::MAX
+                            };
+                            (off.saturating_add(page_len) > file_len as u64)
+                                .then(|| format!("page {id} lies past the end of the file"))
+                        }
                     }
+                };
+                if let Some(what) = cut_short {
+                    return Err(StorageError::Corruption(format!(
+                        "page table and file disagree in {:?} ({} bytes, {} pages): {what}",
+                        storage_path,
+                        file_len,
+                        superblock.page_offsets.len(),
+                    )));
+                }
+
+                if superblock.version == BTREE_VERSION_V3 {
+                    // The file does not say which pages are overflow pages.
+                    (
+                        superblock.root_page_id,
+                        superblock.next_page_id,
+                        superblock.page_offsets,
+                        None,
+                        None,
+                    )
+                } else {
+                    // Only a file with the current keys vouches for its entry
+                    // count: a v4 one was written with the old column index keys
+                    // (see `BTREE_VERSION`), so it is rebuilt whatever it says.
+                    let entry_count = (superblock.version == BTREE_VERSION)
+                        .then_some(superblock.entry_count)
+                        .filter(|c| *c != ENTRY_COUNT_UNKNOWN);
+                    (
+                        superblock.root_page_id,
+                        superblock.next_page_id,
+                        superblock.page_offsets,
+                        entry_count,
+                        Some(superblock.overflow_pages),
+                    )
                 }
             };
-            if let Some(what) = cut_short {
-                return Err(StorageError::Corruption(format!(
-                    "page table and file disagree in {:?} ({} bytes, {} pages): {what}",
-                    storage_path,
-                    file_len,
-                    superblock.page_offsets.len(),
-                )));
-            }
-
-            (
-                superblock.root_page_id,
-                superblock.next_page_id,
-                superblock.page_offsets,
-            )
-        };
 
         let cache_size = NonZeroUsize::new(config.cache_size)
             .ok_or_else(|| StorageError::InvalidData("Cache size must be > 0".into()))?;
@@ -838,6 +913,8 @@ impl<K: BTreeKey> GenericBTree<K> {
             max_keys,
             page_offsets: Arc::new(RwLock::new(page_offsets)),
             overflow_page_ids: Arc::new(RwLock::new(HashSet::new())),
+            dirty: Arc::new(AtomicBool::new(false)),
+            stored_entry_count: Arc::new(RwLock::new(stored_entry_count)),
             _phantom: PhantomData,
         };
 
@@ -847,15 +924,40 @@ impl<K: BTreeKey> GenericBTree<K> {
             tree.write_page(&root_page)?;
             // Persist page_offsets so reopens can find the root page
             tree.sync_superblock()?;
+            // Those two writes are one complete image — an empty tree.
+            tree.dirty.store(false, AtomicOrdering::Relaxed);
+            *tree.stored_entry_count.write() = Some(0);
         } else {
-            // Reconstruct overflow_page_ids by scanning page_offsets.
-            // Overflow pages have format [next_page_id:8][data_len:4][data...] where data_len ≤ 4084.
-            // B+Tree pages have content_len at bytes[13..15] which is in [HEADER_SIZE, PAGE_SIZE].
-            // If bytes[13..15] is out of that range, it's an overflow page.
-            tree.reconstruct_overflow_ids();
+            match overflow_pages {
+                // The file says which pages are overflow pages: nothing has to
+                // be read. Before 0.18.7 every page's header was read here, at
+                // every open — a syscall per 4 KB of index file, a quarter of a
+                // second for two million-row column indexes.
+                Some(bitmap) => {
+                    *tree.overflow_page_ids.write() = SuperBlock::overflow_set(&bitmap);
+                }
+                // A v3 file does not: tell its pages apart by their headers.
+                None => tree.reconstruct_overflow_ids(),
+            }
         }
 
         Ok(tree)
+    }
+
+    /// Leaf keys in the image the file describes, as the file itself says.
+    ///
+    /// `Some` only after a full write (`flush` / `bulk_load`) or for a file of
+    /// the current version opened as it was written; `None` for a v3 or v4
+    /// file and once the page table has been synced in place. A derived index compares it with its table
+    /// to tell a current file from one that has to be rebuilt.
+    pub fn stored_entry_count(&self) -> Option<u64> {
+        *self.stored_entry_count.read()
+    }
+
+    /// Whether the tree in memory has moved on from the image the file
+    /// describes — whether a `flush` would write anything.
+    pub fn is_dirty(&self) -> bool {
+        self.dirty.load(AtomicOrdering::Relaxed)
     }
 
     /// Insert or update key-value pair
@@ -1449,6 +1551,7 @@ impl<K: BTreeKey> GenericBTree<K> {
             // root_page_id change lives in memory until next flush;
             // sync_superblock() is deferred to avoid disk I/O on the hot path
             // and to prevent superblock growth from overlapping page data.
+            self.dirty.store(true, AtomicOrdering::Relaxed);
         }
 
         Ok(result)
@@ -1667,7 +1770,6 @@ impl<K: BTreeKey> GenericBTree<K> {
         out
     }
 
-    /// Sync superblock to disk
     /// 正在重写的索引文件的临时路径: `<文件>.tmp`
     fn temp_path(path: &std::path::Path) -> PathBuf {
         let mut name = path.as_os_str().to_os_string();
@@ -1689,11 +1791,18 @@ impl<K: BTreeKey> GenericBTree<K> {
     /// 页从 `max(页表长度, min_base)` 开始。`write_pages` 把页依次写进文件（从给出的偏移
     /// 开始）, 返回每一页的偏移（下标是页号, 共 `page_count` 项, 0 号留给页表）。页表的长度
     /// 只取决于页数, 所以先按页数留出位置, 页写完再回头填。
+    ///
+    /// `entry_count` 是这一份里叶子上键的个数, 由调用方在写页的时候数出来, 记进文件头
+    /// （`SuperBlock::entry_count`）。`overflow` 是这一份里写成溢出页的那些页, 同样记进文件头
+    /// （`SuperBlock::overflow_pages`）—— 下一次打开就不用再逐页去读。发出去之后内存里那份
+    /// 和文件是同一棵树: 不再 dirty。
     fn publish_image(
         &self,
         page_count: usize,
         root_page_id: u64,
         next_page_id: u64,
+        entry_count: u64,
+        overflow: &HashSet<u64>,
         min_base: u64,
         write_pages: impl FnOnce(&mut File, u64) -> Result<Vec<u64>>,
     ) -> Result<Vec<u64>> {
@@ -1721,6 +1830,8 @@ impl<K: BTreeKey> GenericBTree<K> {
             next_page_id,
             key_size: self.key_size as u32,
             page_offsets: offsets.clone(),
+            entry_count,
+            overflow_pages: SuperBlock::overflow_bitmap(page_count, overflow)?,
         };
         let sb_bytes = bincode::serialize(&superblock)
             .map_err(|e| StorageError::Serialization(e.to_string()))?;
@@ -1746,11 +1857,14 @@ impl<K: BTreeKey> GenericBTree<K> {
             .write(true)
             .open(&self.storage_path)?;
 
+        *self.stored_entry_count.write() = Some(entry_count);
+        self.dirty.store(false, AtomicOrdering::Relaxed);
+
         Ok(offsets)
     }
 
     /// 页表有 `page_count` 项时文件头的长度 `[len: u32 LE][SuperBlock]`。页表是定长整数
-    /// 序列化, 长度只取决于项数。
+    /// 序列化, 长度只取决于项数; 溢出页位图（每页一位）也是。
     fn superblock_len(page_count: usize) -> Result<usize> {
         let dummy = SuperBlock {
             magic: BTREE_MAGIC,
@@ -1759,16 +1873,21 @@ impl<K: BTreeKey> GenericBTree<K> {
             next_page_id: 0,
             key_size: 0,
             page_offsets: vec![0u64; page_count],
+            entry_count: 0,
+            overflow_pages: vec![0u8; SuperBlock::overflow_bitmap_len(page_count)],
         };
         Ok(4 + bincode::serialize(&dummy)
             .map_err(|e| StorageError::Serialization(e.to_string()))?
             .len())
     }
 
+    /// Sync superblock to disk
     fn sync_superblock(&self) -> Result<()> {
         let root_id = *self.root_page_id.read();
         let next_id = *self.next_page_id.read();
         let page_offsets = self.page_offsets.read();
+        let overflow_bitmap =
+            SuperBlock::overflow_bitmap(page_offsets.len(), &self.overflow_page_ids.read())?;
 
         let superblock = SuperBlock {
             magic: BTREE_MAGIC,
@@ -1777,6 +1896,9 @@ impl<K: BTreeKey> GenericBTree<K> {
             next_page_id: next_id,
             key_size: self.key_size as u32,
             page_offsets: page_offsets.clone(),
+            // 原地同步页表之后, 盘上的叶子已经不只是上次整份写出的那些: 条目数没人知道
+            entry_count: ENTRY_COUNT_UNKNOWN,
+            overflow_pages: overflow_bitmap,
         };
 
         let sb_bytes = bincode::serialize(&superblock)
@@ -1804,6 +1926,10 @@ impl<K: BTreeKey> GenericBTree<K> {
         file.seek(SeekFrom::Start(0))?;
         file.write_all(&buf)?;
         file.sync_all()?;
+        drop(file);
+
+        *self.stored_entry_count.write() = None;
+        self.dirty.store(true, AtomicOrdering::Relaxed);
 
         Ok(())
     }
@@ -2025,69 +2151,6 @@ impl<K: BTreeKey> GenericBTree<K> {
         Ok(keys)
     }
 
-    /// Scan leaf chain with early termination
-    fn scan_leaf_chain_with_limit(
-        &self,
-        start_leaf_id: u64,
-        start: &K,
-        end: &K,
-        results: &mut Vec<(K, Vec<u8>)>,
-        limit: usize,
-    ) -> Result<()> {
-        let mut current_leaf_id = start_leaf_id;
-
-        while current_leaf_id != INVALID_PAGE_ID && results.len() < limit {
-            let page_arc = self.read_page_arc(current_leaf_id)?;
-            let page = page_arc.read();
-
-            if !page.is_leaf {
-                return Err(StorageError::Index("Expected leaf node".into()));
-            }
-
-            for i in 0..page.num_keys {
-                if results.len() >= limit {
-                    return Ok(());
-                }
-
-                let key = &page.keys[i];
-
-                if key <= end && key >= start {
-                    let value = &page.values[i];
-
-                    let actual_value =
-                        if value.len() == 20 && value[0..4] == OVERFLOW_MARKER.to_le_bytes() {
-                            let overflow_page_id = u64::from_le_bytes([
-                                value[4], value[5], value[6], value[7], value[8], value[9],
-                                value[10], value[11],
-                            ]);
-
-                            let total_size = u64::from_le_bytes([
-                                value[12], value[13], value[14], value[15], value[16], value[17],
-                                value[18], value[19],
-                            ]);
-
-                            if overflow_page_id == 0 {
-                                return Err(StorageError::InvalidData(format!(
-                                    "Overflow page_id is 0 for key in page {}",
-                                    current_leaf_id
-                                )));
-                            }
-
-                            self.read_overflow_chain(overflow_page_id, total_size)?
-                        } else {
-                            value.clone()
-                        };
-
-                    results.push((key.clone(), actual_value));
-                }
-            }
-
-            current_leaf_id = page.next_leaf;
-        }
-
-        Ok(())
-    }
-
     /// Find leaf node that should contain the given key
     fn find_leaf_for_key(&self, page_id: u64, key: &K) -> Result<u64> {
         let page_arc = self.read_page_arc(page_id)?;
@@ -2128,13 +2191,17 @@ impl<K: BTreeKey> GenericBTree<K> {
         self.find_leaf_for_key(child_id, key)
     }
 
-    /// Scan leaf chain sequentially
+    /// Scan the leaf chain from the page that holds `start`, collecting the
+    /// keys in `[start, end]` — all of them, or at most `limit`.
     ///
-    /// ✅ FIX: Scan all leaf pages without early termination
-    /// Reason: Page splits may cause out-of-order keys across pages
+    /// 🔴 0.18.7: 走到开头已经在 `end` 之后的第一个叶子就停 —— 前提是走过来的页按页有序
+    /// （每一页的第一个键不小于上一页的最后一个键）, 边走边核对; 对不上的话回到原来的样子,
+    /// 读到底。此前两个扫描函数都一律读到底（带 `limit` 的那个也只在凑够 `limit` 个之后才
+    /// 停）, 理由是"页分裂可能让键跨页乱序": 范围查询的代价因此正比于起点到索引末尾的叶子数
+    /// —— 30 万条的索引上 `BETWEEN 5000 AND 5010`（110 行）要把后面八成的叶子读一遍, 45 ms;
+    /// 范围里一行都没有时是整棵树。
     ///
-    /// 🚀 Phase 2 优化：预读下一个叶子节点
-    /// - 预期提升：**2x** (减少 I/O 延迟)
+    /// 🚀 预读下一个叶子节点
     fn scan_leaf_chain(
         &self,
         start_leaf_id: u64,
@@ -2142,10 +2209,36 @@ impl<K: BTreeKey> GenericBTree<K> {
         end: &K,
         results: &mut Vec<(K, Vec<u8>)>,
     ) -> Result<()> {
+        self.scan_leaf_chain_impl(start_leaf_id, start, end, results, None)
+    }
+
+    /// [`Self::scan_leaf_chain`] that stops after `limit` keys
+    fn scan_leaf_chain_with_limit(
+        &self,
+        start_leaf_id: u64,
+        start: &K,
+        end: &K,
+        results: &mut Vec<(K, Vec<u8>)>,
+        limit: usize,
+    ) -> Result<()> {
+        self.scan_leaf_chain_impl(start_leaf_id, start, end, results, Some(limit))
+    }
+
+    fn scan_leaf_chain_impl(
+        &self,
+        start_leaf_id: u64,
+        start: &K,
+        end: &K,
+        results: &mut Vec<(K, Vec<u8>)>,
+        limit: Option<usize>,
+    ) -> Result<()> {
         let mut current_leaf_id = start_leaf_id;
         let mut prefetch_page: Option<Arc<RwLock<Page<K>>>> = None;
+        // The last key of the page before, while the chain has been in order;
+        // `None` once a page contradicted the one before it.
+        let mut chain_in_order: Option<Option<K>> = Some(None);
 
-        while current_leaf_id != INVALID_PAGE_ID {
+        while current_leaf_id != INVALID_PAGE_ID && limit.is_none_or(|l| results.len() < l) {
             // Use prefetched page if available, otherwise load
             let page_arc = if let Some(prefetched) = prefetch_page.take() {
                 prefetched
@@ -2158,7 +2251,31 @@ impl<K: BTreeKey> GenericBTree<K> {
                 return Err(StorageError::Index("Expected leaf node".into()));
             }
 
+            let first = page.keys.first().cloned();
+            if let Some(previous_last) = &chain_in_order {
+                if let (Some(prev), Some(first)) = (previous_last, &first) {
+                    if first < prev {
+                        chain_in_order = None;
+                    }
+                }
+                if chain_in_order.is_some() {
+                    if let Some(first) = &first {
+                        if first > end {
+                            // In order so far, and past `end` already:
+                            // every key after this is larger still.
+                            break;
+                        }
+                    }
+                    if let Some(last) = page.keys.last() {
+                        chain_in_order = Some(Some(last.clone()));
+                    }
+                }
+            }
+
             for i in 0..page.num_keys {
+                if limit.is_some_and(|l| results.len() >= l) {
+                    return Ok(());
+                }
                 let key = &page.keys[i];
 
                 if key <= end && key >= start {
@@ -2476,6 +2593,9 @@ impl<K: BTreeKey> GenericBTree<K> {
             next_pid as usize,
             root_id,
             next_pid,
+            n as u64,
+            // Empty values only: nothing in this image is an overflow page.
+            &HashSet::new(),
             SUPERBLOCK_RESERVE,
             |file, _| {
                 file.seek(SeekFrom::Start(base))?;
@@ -2487,14 +2607,26 @@ impl<K: BTreeKey> GenericBTree<K> {
         *self.root_page_id.write() = root_id;
         *self.next_page_id.write() = next_pid;
         *self.page_offsets.write() = offsets;
+        // Page ids start over at 1: an id the old tree used for an overflow
+        // page may be a leaf of this one.
+        self.overflow_page_ids.write().clear();
         self.page_cache.write().clear();
 
         Ok(())
     }
 
     /// Flush all dirty pages to disk (cache-granularity, requires cache_size >= num_pages)
+    ///
+    /// Rewrites the whole file. Nothing to do — and nothing written — when no
+    /// page or page table has been written since the last full one.
     pub fn flush(&mut self) -> Result<()> {
+        if !self.is_dirty() {
+            return Ok(());
+        }
         let _lock = self.flush_lock.lock();
+        if !self.is_dirty() {
+            return Ok(());
+        }
 
         // Collect all pages from cache and from page_offsets (for evicted pages)
         let page_offsets_snapshot = {
@@ -2654,9 +2786,6 @@ impl<K: BTreeKey> GenericBTree<K> {
                 }
             }
         }
-        // 之后自愈认出的溢出页并进这一份; 不再被引用的页不进新文件
-        *self.overflow_page_ids.write() = live_overflow.clone();
-
         // 🔑 Read every on-disk overflow page into memory BEFORE the
         // rewrite below. The rewrite starts right after the superblock and
         // moves forward through the file — it can overwrite the OLD
@@ -2680,6 +2809,14 @@ impl<K: BTreeKey> GenericBTree<K> {
                 overflow_pages.push((*overflow_id, page_buf));
             }
         }
+        // 这一份里的溢出页: 还被引用的那些, 加上自愈认出来的那些。不再被引用的页不进新文件。
+        // 文件头记下它们（`publish_image`）, 内存里这份与文件相同 —— 下一次 flush 按同一份
+        // 区分, 下一次打开不必再读页。
+        let written_overflow: HashSet<u64> = overflow_pages
+            .iter()
+            .map(|(id, _)| *id)
+            .chain(healed_overflow.iter().map(|(id, _)| *id))
+            .collect();
         // 🔴 0.18.7: 页依次写进旁边的新文件, 页紧挨着页表; 写完、同步之后 rename 覆盖原文件
         // （见 `publish_image`）。此前是在原文件上重写再截短, 被 kill 会留下旧页表配新文件。
         // Note: large values were converted to overflow markers at insert time; pages are
@@ -2693,10 +2830,17 @@ impl<K: BTreeKey> GenericBTree<K> {
             .unwrap_or(0) as usize
             + 1;
         let key_size = self.key_size;
+        let entry_count: u64 = pages
+            .iter()
+            .filter(|(_, page)| page.is_leaf)
+            .map(|(_, page)| page.num_keys as u64)
+            .sum();
         let new_offsets = self.publish_image(
             page_count,
             *self.root_page_id.read(),
             *self.next_page_id.read(),
+            entry_count,
+            &written_overflow,
             0,
             move |file, mut offset| {
                 let mut new_offsets = vec![0u64; page_count]; // index 0 = superblock
@@ -2718,6 +2862,7 @@ impl<K: BTreeKey> GenericBTree<K> {
         )?;
 
         *self.page_offsets.write() = new_offsets;
+        *self.overflow_page_ids.write() = written_overflow;
 
         // Clear cache to free memory
         self.page_cache.write().clear();
@@ -2773,6 +2918,10 @@ impl<K: BTreeKey> GenericBTree<K> {
         let mut cache = self.page_cache.write();
         working_page.dirty = false;
         cache.put(working_page.page_id, Arc::new(RwLock::new(working_page)));
+        drop(cache);
+
+        // The page landed at a new offset: the file no longer describes the tree.
+        self.dirty.store(true, AtomicOrdering::Relaxed);
 
         Ok(())
     }
@@ -2867,6 +3016,63 @@ struct SuperBlock {
     next_page_id: u64,
     key_size: u32,
     /// Page offset table (v3+): page_id → file_offset
+    page_offsets: Vec<u64>,
+    /// Keys in the leaves of this exact image (v4 on). `ENTRY_COUNT_UNKNOWN`
+    /// when the page table was last synced in place rather than written whole.
+    entry_count: u64,
+    /// Which pages of this image are overflow pages (v4 on): one bit per page
+    /// id, bit `id % 8` of byte `id / 8`, `page_count / 8` rounded up.
+    /// A v3 file says nothing about it, so its pages are told apart by
+    /// reading every page header (`reconstruct_overflow_ids`); a file that
+    /// says it itself is opened without reading a page.
+    overflow_pages: Vec<u8>,
+}
+
+impl SuperBlock {
+    /// Bytes of `overflow_pages` for an image of `page_count` pages.
+    fn overflow_bitmap_len(page_count: usize) -> usize {
+        page_count.div_ceil(8)
+    }
+
+    /// The `overflow_pages` field for an image of `page_count` pages in which
+    /// exactly the pages in `overflow` carry overflow data.
+    fn overflow_bitmap(page_count: usize, overflow: &HashSet<u64>) -> Result<Vec<u8>> {
+        let mut bitmap = vec![0u8; Self::overflow_bitmap_len(page_count)];
+        for &id in overflow {
+            match usize::try_from(id) {
+                Ok(idx) if idx < page_count => bitmap[idx / 8] |= 1 << (idx % 8),
+                _ => {
+                    return Err(StorageError::Corruption(format!(
+                        "overflow page {id} is not among the {page_count} pages of the image"
+                    )));
+                }
+            }
+        }
+        Ok(bitmap)
+    }
+
+    /// The overflow pages a file's `overflow_pages` names.
+    fn overflow_set(bitmap: &[u8]) -> HashSet<u64> {
+        bitmap
+            .iter()
+            .enumerate()
+            .flat_map(|(byte, &bits)| {
+                (0..8)
+                    .filter(move |bit| bits & (1 << bit) != 0)
+                    .map(move |bit| (byte * 8 + bit) as u64)
+            })
+            .collect()
+    }
+}
+
+/// The head of a superblock as every version writes it; all a v3 file has.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SuperBlockV3 {
+    magic: u32,
+    version: u32,
+    root_page_id: u64,
+    next_page_id: u64,
+    key_size: u32,
     page_offsets: Vec<u64>,
 }
 
@@ -3311,6 +3517,183 @@ mod tests {
         assert_eq!(tree.get(&7).unwrap(), Some(vec![7u8; 8]));
         assert_eq!(tree.get(&199).unwrap(), Some(vec![199u8; 8]));
         assert_eq!(tree.get(&500).unwrap(), None);
+    }
+
+    /// 文件头记着这一份里有多少个键, 只有整份写出（`flush` / `bulk_load`）才数; 追加过页、
+    /// 原地同步过页表之后就没有人知道了。没改过的树 `flush` 一个字节都不写。
+    #[test]
+    fn the_file_counts_its_keys_and_a_clean_tree_is_not_rewritten() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("count.idx");
+        let mut tree = GenericBTree::<u32>::new(path.clone()).unwrap();
+        assert!(!tree.is_dirty(), "a fresh file is a complete, empty image");
+        assert_eq!(tree.stored_entry_count(), Some(0));
+
+        for i in 0..300u32 {
+            tree.insert(i, vec![i as u8; 8]).unwrap();
+        }
+        // Pages were appended beyond the old image; the image itself — and
+        // the count it was written with — is still what the file describes.
+        assert!(tree.is_dirty());
+        assert_eq!(tree.stored_entry_count(), Some(0));
+        tree.flush().unwrap();
+        assert!(!tree.is_dirty());
+        assert_eq!(tree.stored_entry_count(), Some(300));
+
+        // A clean tree: the file is not touched at all.
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        let file = OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(old).unwrap();
+        drop(file);
+        tree.flush().unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), old);
+        assert_eq!(tree.stored_entry_count(), Some(300));
+
+        // Reopened: the same facts, read from the file.
+        drop(tree);
+        let mut tree = GenericBTree::<u32>::new(path.clone()).unwrap();
+        assert!(!tree.is_dirty());
+        assert_eq!(tree.stored_entry_count(), Some(300));
+        assert_eq!(tree.get(&299).unwrap(), Some(vec![(299 % 256) as u8; 8]));
+
+        tree.delete(&7).unwrap();
+        tree.delete(&7).unwrap(); // already gone
+        assert!(tree.is_dirty());
+        tree.flush().unwrap();
+        assert_eq!(tree.stored_entry_count(), Some(299));
+        // Updating a key in place leaves the count alone.
+        tree.insert(7, vec![1, 2, 3]).unwrap();
+        tree.flush().unwrap();
+        assert_eq!(tree.stored_entry_count(), Some(300));
+        assert_eq!(tree.get(&7).unwrap(), Some(vec![1, 2, 3]));
+    }
+
+    /// v3 的文件（0.18.7 及以前写的）照常打得开, 只是没有人知道它有多少个键;
+    /// 下一次整份写出之后它就是 v4 了。
+    #[test]
+    fn a_v3_file_opens_without_a_count_and_is_v4_after_its_next_full_write() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("v3.idx");
+        {
+            let mut tree = GenericBTree::<u32>::new(path.clone()).unwrap();
+            for i in 0..50u32 {
+                tree.insert(i, vec![]).unwrap();
+            }
+            tree.flush().unwrap();
+        }
+        // Swap the head for a v3 one: the same fields without the trailing
+        // count. It is shorter, so pad up to the old head's length — the
+        // pages stay where the page table says they are.
+        let bytes = std::fs::read(&path).unwrap();
+        let sb_len = |b: &[u8]| u32::from_le_bytes(b[..4].try_into().unwrap()) as usize;
+        let head: SuperBlockV3 = bincode::deserialize(&bytes[4..4 + sb_len(&bytes)]).unwrap();
+        assert_eq!(head.version, BTREE_VERSION);
+        let v3 = bincode::serialize(&SuperBlockV3 {
+            version: BTREE_VERSION_V3,
+            ..head
+        })
+        .unwrap();
+        assert!(v3.len() < sb_len(&bytes), "v3 has no count to carry");
+        let mut out = Vec::new();
+        out.extend_from_slice(&(v3.len() as u32).to_le_bytes());
+        out.extend_from_slice(&v3);
+        out.resize(4 + sb_len(&bytes), 0);
+        out.extend_from_slice(&bytes[4 + sb_len(&bytes)..]);
+        std::fs::write(&path, &out).unwrap();
+
+        let mut tree = GenericBTree::<u32>::new(path.clone()).unwrap();
+        assert!(!tree.is_dirty());
+        assert_eq!(tree.stored_entry_count(), None);
+        assert_eq!(tree.get(&49).unwrap(), Some(vec![]));
+
+        tree.insert(1000, vec![]).unwrap();
+        tree.flush().unwrap();
+        assert_eq!(tree.stored_entry_count(), Some(51));
+        let bytes = std::fs::read(&path).unwrap();
+        let head: SuperBlockV3 = bincode::deserialize(&bytes[4..4 + sb_len(&bytes)]).unwrap();
+        assert_eq!(head.version, BTREE_VERSION);
+    }
+
+    /// 溢出页记在文件头里。打开一个 v4 文件时一页都不读: 内存里的溢出页集合就是文件说的那个,
+    /// 大值在重开、再刷盘、再重开之后都读得回来。v3 的文件没有这一项, 打开时逐页看页头认 ——
+    /// 认出来的与 v4 记下来的一致。
+    #[test]
+    fn the_file_says_which_pages_are_overflow() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("overflow.idx");
+        let big = |seed: u8| vec![seed; OVERFLOW_THRESHOLD * 3];
+        let file_header = |path: &std::path::Path| -> SuperBlock {
+            let bytes = std::fs::read(path).unwrap();
+            let sb_len = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+            bincode::deserialize(&bytes[4..4 + sb_len]).unwrap()
+        };
+        {
+            let mut tree = GenericBTree::<u32>::new(path.clone()).unwrap();
+            for i in 0..40u32 {
+                tree.insert(i, big(i as u8)).unwrap();
+            }
+            tree.flush().unwrap();
+            let first_image = tree.overflow_page_ids.read().clone();
+            assert!(
+                !first_image.is_empty(),
+                "large values live in overflow pages"
+            );
+            assert_eq!(
+                SuperBlock::overflow_set(&file_header(&path).overflow_pages),
+                first_image
+            );
+            // Pages written since are in the next image too — and the stale
+            // versions of rewritten leaves are not.
+            for i in 1000..1010u32 {
+                tree.insert(i, big(i as u8)).unwrap();
+            }
+            tree.flush().unwrap();
+        }
+        let tree = GenericBTree::<u32>::new(path.clone()).unwrap();
+        let said = SuperBlock::overflow_set(&file_header(&path).overflow_pages);
+        assert!(!said.is_empty());
+        assert_eq!(*tree.overflow_page_ids.read(), said);
+        for i in (0..40u32).chain(1000..1010u32) {
+            assert_eq!(tree.get(&i).unwrap(), Some(big(i as u8)), "key {i}");
+        }
+        assert!(tree.verify_integrity().problems.is_empty());
+
+        // Same file, v3 head: nothing says which pages are overflow, so the
+        // headers are read — with the same result.
+        let bytes = std::fs::read(&path).unwrap();
+        let sb_len = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+        let head: SuperBlockV3 = bincode::deserialize(&bytes[4..4 + sb_len]).unwrap();
+        let v3 = bincode::serialize(&SuperBlockV3 {
+            version: BTREE_VERSION_V3,
+            ..head
+        })
+        .unwrap();
+        assert!(
+            v3.len() < sb_len,
+            "v3 carries neither count nor overflow pages"
+        );
+        let mut out = Vec::new();
+        out.extend_from_slice(&(v3.len() as u32).to_le_bytes());
+        out.extend_from_slice(&v3);
+        out.resize(4 + sb_len, 0);
+        out.extend_from_slice(&bytes[4 + sb_len..]);
+        std::fs::write(&path, &out).unwrap();
+
+        let mut tree = GenericBTree::<u32>::new(path.clone()).unwrap();
+        assert_eq!(*tree.overflow_page_ids.read(), said);
+        for i in (0..40u32).chain(1000..1010u32) {
+            assert_eq!(tree.get(&i).unwrap(), Some(big(i as u8)), "v3, key {i}");
+        }
+        // The next full write is v4 and says what the scan found.
+        tree.insert(2000, big(9)).unwrap();
+        tree.flush().unwrap();
+        let header = file_header(&path);
+        assert_eq!(header.version, BTREE_VERSION);
+        let after = SuperBlock::overflow_set(&header.overflow_pages);
+        assert_eq!(after, *tree.overflow_page_ids.read());
+        let tree = GenericBTree::<u32>::new(path).unwrap();
+        assert_eq!(*tree.overflow_page_ids.read(), after);
+        assert_eq!(tree.get(&2000).unwrap(), Some(big(9)));
     }
 
     /// 🔴 Regression: bulk_load sized the page table against the fixed
