@@ -16,7 +16,6 @@ use super::ast::*;
 use crate::database::MoteDB;
 use crate::types::{TableSchema, Value};
 use crate::Result;
-use dashmap::DashMap;
 use std::sync::Arc;
 
 /// Query execution plan
@@ -170,9 +169,6 @@ pub struct QueryOptimizer {
     /// Database reference
     db: Arc<MoteDB>,
 
-    /// Index statistics cache (lock-free DashMap)
-    index_stats: DashMap<String, IndexStats>,
-
     /// Cost model parameters
     cost_params: CostParameters,
 }
@@ -228,7 +224,6 @@ impl QueryOptimizer {
     pub fn new(db: Arc<MoteDB>) -> Self {
         Self {
             db,
-            index_stats: DashMap::new(),
             cost_params: CostParameters::default(),
         }
     }
@@ -252,15 +247,31 @@ impl QueryOptimizer {
     }
 
     /// Resolve an expression to a literal Value if possible.
-    /// Handles Literal directly and Parameter(idx) via bound params.
+    /// Handles Literal directly, a signed number (`-1` is `-` applied to a
+    /// literal) and Parameter(idx) via bound params.
+    ///
+    /// 🔴 0.18.7: 负数此前不算字面量 —— `WHERE n = -1`、`v < 0`、`BETWEEN -5 AND -1`
+    /// 一律没有索引计划, 只能扫表; 与之 AND 在一起的等值条件也配不成两列交集。
     fn resolve_to_value(
         params: &[crate::types::Value],
         expr: &crate::sql::ast::Expr,
     ) -> Option<crate::types::Value> {
         use crate::sql::ast::Expr;
+        use crate::types::Value;
         match expr {
             Expr::Literal(v) => Some(v.clone()),
             Expr::Parameter(idx) if *idx > 0 => params.get(idx - 1).cloned(),
+            Expr::UnaryOp { op, expr } => match (op, Self::resolve_to_value(params, expr)?) {
+                (crate::sql::ast::UnaryOperator::Minus, Value::Integer(i)) => {
+                    i.checked_neg().map(Value::Integer)
+                }
+                (crate::sql::ast::UnaryOperator::Minus, Value::Float(f)) => Some(Value::Float(-f)),
+                (
+                    crate::sql::ast::UnaryOperator::Plus,
+                    v @ (Value::Integer(_) | Value::Float(_)),
+                ) => Some(v),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -411,10 +422,20 @@ impl QueryOptimizer {
 
         // First, try to extract range query pattern (handles AND specially)
         if let Some((col, start, start_incl, end, end_incl)) =
-            self.try_extract_range_query(expr, params)
+            Self::try_extract_range_query(expr, params)
         {
             self.try_range_query_plan(table_name, &col, start, start_incl, end, end_incl, plans)?;
-            return Ok(()); // Range query found, no need to recurse
+            // 与别的条件 AND 在一起的范围不算完: 其余的条件（例如另一列上的等值）也各自
+            // 试一遍 —— 范围太宽、不如扫描时, 它们里也许有更窄的。
+            if !matches!(
+                expr,
+                Expr::BinaryOp {
+                    op: BinaryOperator::And,
+                    ..
+                }
+            ) {
+                return Ok(()); // Range query found, no need to recurse
+            }
         }
 
         match expr {
@@ -656,6 +677,9 @@ impl QueryOptimizer {
         // （叶页数 × 每页上限, 是条目数而不是不同值的个数）, 一张 100 万行、1000 个
         // 不同值的表算出等值查询命中 0 行、代价恒等于一次查找: 只要有索引就选它,
         // 不管命中多少行。
+        if self.db.column_index_is_filling(table_name, column) {
+            return Ok(()); // Being filled from the table: not every row yet
+        }
         let Some(index) = self.db.column_indexes.get(&index_name) else {
             return Ok(()); // No index available
         };
@@ -710,24 +734,17 @@ impl QueryOptimizer {
         end_inclusive: bool,
         plans: &mut Vec<QueryPlan>,
     ) -> Result<()> {
-        let index_name = format!("{}.{}", table_name, column);
-
-        // Check if column index exists
-        if !self.db.column_indexes.contains_key(&index_name) {
-            return Ok(()); // No index available
-        }
-
-        // Get or estimate index statistics
-        let stats = self.get_index_stats(&index_name)?;
-
-        // Estimate range selectivity from value bounds
-        let range_fraction = Self::estimate_range_fraction(&start, &end);
-        let estimated_rows = stats.estimate_range_query(range_fraction);
-
-        let c = self.costs_for(table_name);
-        // Calculate cost: index range scan + row fetch
-        let cost = c.index_lookup_cost * (estimated_rows as f64 * 0.1)
-            + (estimated_rows as f64 * c.lsm_point_read_cost);
+        let Some((estimated_rows, cost)) = self.index_range_is_worth_it(
+            table_name,
+            column,
+            &start,
+            start_inclusive,
+            &end,
+            end_inclusive,
+        )?
+        else {
+            return Ok(()); // No index, or the range is too wide for it
+        };
 
         plans.push(QueryPlan {
             scan_method: ScanMethod::RangeQuery {
@@ -744,6 +761,64 @@ impl QueryOptimizer {
         });
 
         Ok(())
+    }
+
+    /// Whether the column index on `table_name.column` should answer a range,
+    /// and with how many rows and at what cost if so.
+    ///
+    /// 🔴 0.18.7: 范围里到底有多少行, 探一次索引就知道 —— 与等值计划（`try_point_query_plan`）
+    /// 同一条规矩。此前按上下界的数值大小估（`n BETWEEN 5000 AND 5010` 在 0..30,000 上估成
+    /// 5% 的行）, 估得不准也无从校对: 列存的表上执行器拿到范围计划一律改走扫描（见
+    /// `execute_range_query_streaming`）, 有索引的范围查询从头到尾没有用过索引。
+    ///
+    /// 探的时候只取"值得按行号取回的行数"多一个: 取到手就已经知道范围有没有超出 ——
+    /// 超出的范围不再往下读, 交给扫描。
+    fn index_range_is_worth_it(
+        &self,
+        table_name: &str,
+        column: &str,
+        start: &Value,
+        start_inclusive: bool,
+        end: &Value,
+        end_inclusive: bool,
+    ) -> Result<Option<(usize, f64)>> {
+        if self.db.column_index_is_filling(table_name, column) {
+            return Ok(None); // Being filled from the table: not the whole range yet
+        }
+        let index_name = format!("{table_name}.{column}");
+        let Some(index) = self.db.column_indexes.get(&index_name) else {
+            return Ok(None); // No index available
+        };
+        let total_rows = self.estimate_table_size(table_name);
+        let c = self.costs_for(table_name);
+        let budget = Self::rows_worth_fetching(self.cost_full_scan(table_name, total_rows), c);
+        let probed = index.value().query_between_limited(
+            start,
+            start_inclusive,
+            end,
+            end_inclusive,
+            budget + 1,
+        );
+        drop(index);
+        let Ok((probed, more)) = probed else {
+            return Ok(None); // 这个范围查不了这个索引（类型对不上）, 交给扫描
+        };
+        // More rows than the index plan may cost, or (as for point queries)
+        // 5% of the table or more: the scan is the cheaper plan.
+        if more || (total_rows > 0 && probed.len() >= total_rows / 20) {
+            return Ok(None);
+        }
+        let estimated_rows = probed.len();
+        let cost = Self::INDEX_PLAN_SAFETY
+            * (c.index_lookup_cost + (estimated_rows as f64 * c.lsm_point_read_cost));
+        Ok(Some((estimated_rows, cost)))
+    }
+
+    /// How many rows an index plan may fetch by id before it costs as much as
+    /// a scan that costs `scan_cost` — safety factor included.
+    fn rows_worth_fetching(scan_cost: f64, c: CostParameters) -> usize {
+        ((scan_cost / Self::INDEX_PLAN_SAFETY - c.index_lookup_cost) / c.lsm_point_read_cost)
+            .max(0.0) as usize
     }
 
     /// Extract range query pattern from WHERE clause
@@ -830,6 +905,11 @@ impl QueryOptimizer {
         if col1 == col2 {
             return Ok(());
         }
+        if self.db.column_index_is_filling(table_name, col1)
+            || self.db.column_index_is_filling(table_name, col2)
+        {
+            return Ok(()); // One of them is still being filled
+        }
         let idx1 = format!("{}.{}", table_name, col1);
         let idx2 = format!("{}.{}", table_name, col2);
         // 两个值各命中多少行, 各探一次就知道。两次查找一个做完再做下一个: 同时拿着
@@ -889,7 +969,6 @@ impl QueryOptimizer {
     }
 
     fn try_extract_range_query(
-        &self,
         expr: &Expr,
         params: &[crate::types::Value],
     ) -> Option<(String, Value, bool, Value, bool)> {
@@ -985,7 +1064,27 @@ impl QueryOptimizer {
                         }
                     }
                 }
-                None
+                // 🔴 0.18.7: 范围条件与别的条件 AND 在一起时, 它藏在某一侧里面
+                // （`ts >= a AND ts <= b AND kind = 'x'` 的左边是一个 AND）。此前只看 AND 的
+                // 两侧各是不是"这一列 op 字面量", 这种写法就没有范围计划。其余的条件由计划
+                // 带着的 post_filter（整条 WHERE）逐行过滤。
+                Self::try_extract_range_query(left, params)
+                    .or_else(|| Self::try_extract_range_query(right, params))
+            }
+            // 🔴 0.18.7: `col BETWEEN low AND high` 就是 `col >= low AND col <= high`。
+            // 此前只认后一种写法, BETWEEN 没有范围计划。
+            Expr::Between {
+                expr,
+                low,
+                high,
+                negated: false,
+            } => {
+                let Expr::Column(col) = expr.as_ref() else {
+                    return None;
+                };
+                let low = Self::resolve_to_value(params, low)?;
+                let high = Self::resolve_to_value(params, high)?;
+                Some((col.clone(), low, true, high, true))
             }
             _ => None,
         }
@@ -1060,37 +1159,6 @@ impl QueryOptimizer {
         Ok(())
     }
 
-    /// Get index statistics (from cache or compute from real data)
-    fn get_index_stats(&self, index_name: &str) -> Result<IndexStats> {
-        // Check cache
-        if let Some(stats) = self.index_stats.get(index_name) {
-            return Ok(stats.clone());
-        }
-
-        // Extract table name from index name ("{table}.{column}")
-        let table_name = index_name.split('.').next().unwrap_or("unknown");
-        let table_rows = self.estimate_table_size(table_name);
-
-        // 条目数（≈ 行数）, 不是不同值的个数: B 树只按"叶页数 × 每页上限"估条目。
-        // 等值查询不用这个数估行数 —— `try_point_query_plan` 直接探索引。
-        let cardinality = if let Some(idx) = self.db.column_indexes.get(index_name) {
-            idx.value().entry_count().max(1)
-        } else {
-            (table_rows / 10).max(1)
-        };
-
-        let stats = IndexStats {
-            cardinality,
-            total_rows: table_rows,
-            size_bytes: cardinality * 64,
-            is_unique: false,
-        };
-
-        self.index_stats
-            .insert(index_name.to_string(), stats.clone());
-        Ok(stats)
-    }
-
     /// 表里有多少行。先看行数计数器（O(1)）; 没有时才按 LSM 元数据估 —— 列存的表
     /// 不在 LSM 里, 那个估计是 0。
     fn estimate_table_size(&self, table_name: &str) -> usize {
@@ -1150,35 +1218,6 @@ impl QueryOptimizer {
         let c = self.costs_for(table_name);
         Self::INDEX_PLAN_SAFETY * (c.index_lookup_cost + matches as f64 * c.lsm_point_read_cost)
             < self.cost_full_scan(table_name, total_rows) + PARSE_COST_MS
-    }
-
-    /// Estimate what fraction of rows fall in [start, end] based on value types.
-    /// Uses value magnitudes as a heuristic when possible.
-    fn estimate_range_fraction(start: &Value, end: &Value) -> f64 {
-        match (start, end) {
-            (Value::Integer(s), Value::Integer(e)) => {
-                // Avoid overflow for extreme values (i64::MIN..i64::MAX)
-                let range = if *e >= *s {
-                    (*e as i128 - *s as i128) as f64
-                } else {
-                    (*s as i128 - *e as i128) as f64
-                };
-                // Heuristic: assume integer domain ~[-1B, +1B], clamp fraction
-                ((range / 2_000_000_000.0) * 2.0).clamp(0.001, 0.5)
-            }
-            (Value::Float(s), Value::Float(e)) => {
-                let range = (e - s).abs();
-                // Heuristic: assume float domain ~[-1e6, +1e6]
-                ((range / 2_000_000.0) * 2.0).clamp(0.001, 0.5)
-            }
-            (Value::Timestamp(s), Value::Timestamp(e)) => {
-                let range = (e.as_micros() as f64 - s.as_micros() as f64).abs();
-                // Heuristic: assume full range is ~1 year in microseconds
-                let one_year_us = 365.0 * 24.0 * 3600.0 * 1_000_000.0;
-                (range / one_year_us).clamp(0.001, 0.5)
-            }
-            _ => 0.1, // default for unknown types
-        }
     }
 }
 
@@ -1421,14 +1460,18 @@ impl QueryOptimizer {
         if let Some(where_clause) = &stmt.where_clause {
             // Try two-sided range query optimization
             if let Some((col, start, start_incl, end, end_incl)) =
-                self.try_extract_range_query(where_clause, params)
+                Self::try_extract_range_query(where_clause, params)
             {
-                let index_name = format!("{}.{}", table_name, col);
-                let index_exists = self.db.column_indexes.contains_key(&index_name);
-
-                if index_exists {
-                    let range_fraction = Self::estimate_range_fraction(&start, &end);
-                    let range_rows = (total_rows as f64 * range_fraction) as usize;
+                // 🔴 0.18.7: 与 SELECT 同一条取舍 —— 范围里的行数实探, 多到不如扫描时不走索引。
+                // 此前只要有索引就走, 行数按上下界的数值大小估。
+                if let Some((range_rows, cost)) = self.index_range_is_worth_it(
+                    &table_name,
+                    &col,
+                    &start,
+                    start_incl,
+                    &end,
+                    end_incl,
+                )? {
                     return Ok(Some(QueryPlan {
                         scan_method: ScanMethod::RangeQuery {
                             table: table_name.clone(),
@@ -1438,9 +1481,8 @@ impl QueryOptimizer {
                             end,
                             end_inclusive: end_incl,
                         },
-                        estimated_cost: self.cost_params.index_lookup_cost * (range_rows as f64)
-                            + range_rows as f64 * self.cost_params.lsm_point_read_cost,
-                        estimated_rows: 1,
+                        estimated_cost: cost,
+                        estimated_rows: range_rows,
                         post_filters: vec![where_clause.clone()],
                     }));
                 }

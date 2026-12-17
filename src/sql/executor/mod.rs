@@ -8083,6 +8083,7 @@ impl QueryExecutor {
                     return self.execute_full_scan_streaming(stmt, table);
                 }
             }
+            let mut index_says_absent = false;
             if let Some(index) = self.db.column_indexes.get(&index_name) {
                 let __t0 = std::time::Instant::now();
                 let row_ids = index
@@ -8090,6 +8091,7 @@ impl QueryExecutor {
                     .get_arc(value)
                     .unwrap_or_else(|_| std::sync::Arc::new(Vec::new()));
                 let __t1 = std::time::Instant::now();
+                index_says_absent = row_ids.is_empty();
                 if !row_ids.is_empty() {
                     // 🔑 The optimizer attaches the full WHERE clause as
                     // post_filter to EVERY index plan ("redundant but
@@ -8210,8 +8212,15 @@ impl QueryExecutor {
                     // Index found row_ids but rows not loadable (ColSegmentStore
                     // async delay) → fall through to scan.
                 }
-                // Key not in index → might be stale (async builder hasn't caught
-                // up yet). Fall through to scan rather than returning empty.
+            }
+            // 🔴 0.18.7: 建满的索引说"没有这个值"就是没有 —— 返回空结果。此前一律当作
+            // "索引还没跟上"去扫表: 查一个不存在的值比查一个存在的值慢两个数量级。只有
+            // 正在回填的索引（`CREATE INDEX` 还没返回）说了不算。
+            if index_says_absent && !self.db.column_index_is_filling(table, column) {
+                return Ok(StreamingQueryResult::SelectReady {
+                    columns,
+                    rows: vec![],
+                });
             }
             // Index not available yet (async builder) → fall back to scan.
             return self.execute_full_scan_streaming(stmt, table);
@@ -8477,9 +8486,10 @@ impl QueryExecutor {
         let row_ids = self.db.query_by_column(table, column, value)?;
 
         if row_ids.is_empty() {
-            // If the async pipeline is active, column indexes may not be built yet.
-            // Fall back to full scan to avoid returning wrong empty results.
-            if self.db.is_async_index_pipeline_active() {
+            // 🔴 0.18.7: "没有这个值"只有建满的索引说了才算 —— 正在回填的那个（`CREATE INDEX`
+            // 还没返回）不算, 它的空结果回落到扫描。此前只要后台建索引的流水线开着就回落,
+            // 而它开库期间一直开着: 查一个不存在的值每次都扫整张表。
+            if self.db.column_index_is_filling(table, column) {
                 return self.execute_full_scan_streaming(stmt, table);
             }
             return Ok(StreamingQueryResult::SelectStreaming {
@@ -8601,11 +8611,36 @@ impl QueryExecutor {
         end_inclusive: bool,
         post_filters: &[Expr],
     ) -> Result<StreamingQueryResult> {
-        // S9: ColSegmentStore tables — fall back to full scan (data not in LSM).
-        if self.db.has_col_segment_store(table) {
+        // 🔴 0.18.7: 列存的表此前在这里一律改走扫描（"数据不在 LSM 里"）, 而插入都进列存 ——
+        // 范围计划从来没有真正用过索引: `WHERE n BETWEEN 5000 AND 5010`（110 行）在 30 万行上
+        // 也是整表扫描。按行号取行走的是列存的批量取（与等值路径同一个函数）, 索引里有多少行
+        // 由规划器先探过（见 `QueryOptimizer::index_range_is_worth_it`）: 多到不如扫描的范围
+        // 根本不会到这里。
+        //
+        // 主键上的范围除外: 列存的表按主键顺序存放, 一段主键范围就是顺序扫描的一段。
+        let schema = self.db.get_table_schema(table)?;
+        let pk_col = schema.primary_key().unwrap_or("id");
+        if column == pk_col && self.db.has_col_segment_store(table) {
             return self.execute_full_scan_streaming(stmt, table);
         }
-        let schema = self.db.get_table_schema(table)?;
+        // 🔒 与等值路径同一条规矩: 列索引里只有已提交的数据。事务里对这张表有未提交的写入时,
+        // 走合并扫描（叠加未提交的新值、跳过未提交的删除）。
+        if self.is_in_transaction() {
+            let pend = self.txn_pending_rows(table);
+            let dels = self.txn_pending_delete_ids(table);
+            if !pend.is_empty() || !dels.is_empty() {
+                return self.execute_full_scan_streaming(stmt, table);
+            }
+        }
+        // 正在回填的索引（`CREATE INDEX` 还没返回）缺着表里已有的行: 扫描。
+        if !self
+            .db
+            .column_indexes
+            .contains_key(&format!("{table}.{column}"))
+            || self.db.column_index_is_filling(table, column)
+        {
+            return self.execute_full_scan_streaming(stmt, table);
+        }
 
         // If SELECT expressions need the full evaluator, fall back to materialized path
         if Self::select_needs_materialized(stmt) {
@@ -8617,19 +8652,21 @@ impl QueryExecutor {
             && matches!(stmt.columns[0], SelectColumn::Star)
             && stmt.order_by.is_none()
             && !stmt.distinct;
-        if is_star {
-            let pk_col = schema.primary_key().unwrap_or("id");
-            if column != pk_col {
+        if is_star && column != pk_col {
+            {
                 let index_name = format!("{}.{}", table, column);
                 if let Some(index_ref) = self.db.column_indexes.get(&index_name) {
-                    let row_ids = index_ref.value().query_between(
+                    let mut row_ids = index_ref.value().query_between(
                         start,
                         start_inclusive,
                         end,
                         end_inclusive,
                     )?;
                     drop(index_ref);
-                    if !row_ids.is_empty() || !self.db.is_async_index_pipeline_active() {
+                    // 行号升序: 与扫描同一个输出顺序（docs/16: 结果按内部行键升序）。
+                    // 索引给出的顺序是"值、行号", 取回之前先排一次。
+                    row_ids.sort_unstable();
+                    {
                         let column_names: Vec<String> =
                             schema.columns.iter().map(|c| c.name.clone()).collect();
                         let arc_rows = self.db.get_table_rows_batch_arc(table, &row_ids)?;
@@ -8661,7 +8698,6 @@ impl QueryExecutor {
         let columns = self.build_select_columns(&stmt.columns, &schema)?;
 
         // 🚀 优化路径1：主键范围查询使用 LSM range scan（顺序扫描）
-        let pk_col = schema.primary_key().unwrap_or("id");
         if column == pk_col {
             return self.execute_primary_key_range_streaming(
                 stmt,
@@ -8676,12 +8712,12 @@ impl QueryExecutor {
         // 🔧 路径2：非主键列使用列索引 + batch_get (with row cache)
         // 🔑 无列索引时回落全扫 — 非索引列不保证有索引，裸调用会硬报
         // "Column index not found" (differential fuzz: WHERE id = 100 的
-        // 聚合查询在非 AUTO_INCREMENT PK 上报错)。
+        // 聚合查询在非 AUTO_INCREMENT PK 上报错)。（函数开头已经查过一遍; 留着给别的调用方。）
         let index_name = format!("{}.{}", table, column);
         if !self.db.column_indexes.contains_key(&index_name) {
             return self.execute_full_scan_streaming(stmt, table);
         }
-        let row_ids = self.db.query_by_column_between(
+        let mut row_ids = self.db.query_by_column_between(
             table,
             column,
             start,
@@ -8689,6 +8725,8 @@ impl QueryExecutor {
             end,
             end_inclusive,
         )?;
+        // 行号升序: 与扫描同一个输出顺序（docs/16: 结果按内部行键升序）
+        row_ids.sort_unstable();
 
         // 🚀 批量读取行数据（通过 row_cache 减少锁竞争和 LSM 开销）
         let db = self.db.clone();
@@ -8915,9 +8953,11 @@ impl QueryExecutor {
             .collect();
 
         if intersected.is_empty() {
-            // 索引可能还在后台建, 这时查到的交集是空的 —— 回落到扫描, 免得返回错误的
-            // 空结果（与单列索引路径同一个判断）。
-            if self.db.is_async_index_pipeline_active() {
+            // 两个索引里有一个还在回填时, 空的交集说了不算 —— 回落到扫描（与单列索引路径
+            // 同一个判断）。建满的索引给出的空交集就是空的。
+            if self.db.column_index_is_filling(table, column1)
+                || self.db.column_index_is_filling(table, column2)
+            {
                 return self.execute_full_scan_streaming(stmt, table);
             }
             return Ok(StreamingQueryResult::SelectReady {
@@ -12508,11 +12548,18 @@ impl QueryExecutor {
         drop(index_ref);
 
         if row_id_set.is_empty() {
-            // 🚨 Empty is NOT authoritative — the index may be stale (async
-            // rebuild window / crash between data and index writes). Fall
-            // through to the full-scan path; a genuinely-matching-free IN
-            // list still returns empty there. (index_ref already dropped.)
-            return None;
+            // 🚨 Empty is NOT authoritative while the index is still being
+            // filled — fall through to the full-scan path, where an IN list
+            // that matches nothing still returns empty.
+            // 🔴 0.18.7: 建满的索引给出的空集就是空集。此前无条件回落: `WHERE id IN (…)`
+            // 里没有一个值在表里时, 3–50 个值的列表白白扫一遍整张表。
+            if self.db.column_index_is_filling(table, col_name) {
+                return None;
+            }
+            return Some(Ok(StreamingQueryResult::SelectReady {
+                columns: columns.to_vec(),
+                rows: vec![],
+            }));
         }
 
         // Sort row IDs for sequential LSM access (better cache locality)
@@ -15343,7 +15390,9 @@ impl QueryExecutor {
                             {
                                 Ok(row_ids)
                                     if !row_ids.is_empty()
-                                        || !self.db.is_async_index_pipeline_active() =>
+                                        || !self
+                                            .db
+                                            .column_index_is_filling(table_name, &col_name) =>
                                 {
                                     // 🔑 Verify before counting: index entries
                                     // can be stale inside a transaction (undo
@@ -15588,7 +15637,8 @@ impl QueryExecutor {
                         let index_name = format!("{}.{}", table_name, col_name);
                         if let Some(index_ref) = self.db.column_indexes.get(&index_name) {
                             if let Ok(row_ids) = index_ref.value().get_arc(&target_value) {
-                                if !row_ids.is_empty() || !self.db.is_async_index_pipeline_active()
+                                if !row_ids.is_empty()
+                                    || !self.db.column_index_is_filling(table_name, &col_name)
                                 {
                                     drop(index_ref);
                                     return self.fast_star_indexed_result(
@@ -15616,7 +15666,8 @@ impl QueryExecutor {
                                 &upper_value,
                                 upper_inclusive,
                             ) {
-                                if !row_ids.is_empty() || !self.db.is_async_index_pipeline_active()
+                                if !row_ids.is_empty()
+                                    || !self.db.column_index_is_filling(table_name, &col_name)
                                 {
                                     drop(index_ref);
                                     return self.fast_star_indexed_result(
@@ -15650,7 +15701,8 @@ impl QueryExecutor {
                                 )),
                             };
                             if let Ok(row_ids) = row_ids_result {
-                                if !row_ids.is_empty() || !self.db.is_async_index_pipeline_active()
+                                if !row_ids.is_empty()
+                                    || !self.db.column_index_is_filling(table_name, &col_name)
                                 {
                                     drop(index_ref);
                                     return self.fast_star_indexed_result(
@@ -15727,8 +15779,11 @@ impl QueryExecutor {
                             upper_inclusive,
                         )?;
 
-                        // If column index is empty (async pipeline not yet built), fall back to full scan
-                        if row_ids.is_empty() && self.db.is_async_index_pipeline_active() {
+                        // An index still being filled cannot vouch for an
+                        // empty range: fall back to the scan. A filled one can.
+                        if row_ids.is_empty()
+                            && self.db.column_index_is_filling(table_name, &col_name)
+                        {
                             let row_iter = self.db.scan_table_rows_streaming(table_name)?;
                             let schema = self.db.get_table_schema(table_name)?;
                             let mut sql_rows = Vec::new();
@@ -15884,7 +15939,7 @@ impl QueryExecutor {
                         {
                             Ok(row_ids)
                                 if !row_ids.is_empty()
-                                    || !self.db.is_async_index_pipeline_active() =>
+                                    || !self.db.column_index_is_filling(table_name, &col_name) =>
                             {
                                 // 🚀 Use batch get
                                 rows_from_index = true;
@@ -15959,7 +16014,7 @@ impl QueryExecutor {
                         match row_ids_result {
                             Ok(row_ids)
                                 if !row_ids.is_empty()
-                                    || !self.db.is_async_index_pipeline_active() =>
+                                    || !self.db.column_index_is_filling(table_name, &col_name) =>
                             {
                                 // 🚀 Use batch get
                                 rows_from_index = true;
@@ -25603,137 +25658,105 @@ impl QueryExecutor {
     /// Returns Some((column_name, start_value, end_value))
     /// 🚀 Try to extract dual-bound range query: WHERE col > X AND col < Y
     /// Returns (column_name, lower_bound, lower_op, upper_bound, upper_op)
+    ///
+    /// The bounds are literals, signed ones included (`WHERE n BETWEEN -5 AND -1`
+    /// arrives here as `n >= -5 AND n <= -1`).
     fn try_extract_range_query(
         &self,
         expr: &Expr,
     ) -> Option<(String, Value, BinaryOperator, Value, BinaryOperator)> {
         use crate::sql::ast::{BinaryOperator, Expr};
 
-        match expr {
-            Expr::BinaryOp { left, op, right } => {
-                // Check for AND expressions
-                if *op == BinaryOperator::And {
-                    // Try to extract range from both sides
-                    if let (
-                        Expr::BinaryOp {
-                            left: l1,
-                            op: op1,
-                            right: r1,
-                        },
-                        Expr::BinaryOp {
-                            left: l2,
-                            op: op2,
-                            right: r2,
-                        },
-                    ) = (left.as_ref(), right.as_ref())
-                    {
-                        // Check if both sides reference the same column
-                        let col1 = match (l1.as_ref(), r1.as_ref()) {
-                            (Expr::Column(c), Expr::Literal(_)) => Some(c),
-                            (Expr::Literal(_), Expr::Column(c)) => Some(c),
-                            _ => None,
-                        };
-
-                        let col2 = match (l2.as_ref(), r2.as_ref()) {
-                            (Expr::Column(c), Expr::Literal(_)) => Some(c),
-                            (Expr::Literal(_), Expr::Column(c)) => Some(c),
-                            _ => None,
-                        };
-
-                        if let (Some(c1), Some(c2)) = (&col1, &col2) {
-                            // Compare on the bare column name so that a
-                            // qualified reference like "t.v" on both sides
-                            // still matches, and an unqualified "v" also
-                            // matches "t.v".
-                            let bare1 = Self::strip_qualifier(c1);
-                            let bare2 = Self::strip_qualifier(c2);
-                            if bare1 == bare2 {
-                                let col_name = bare1.to_string();
-
-                                // Extract bounds with operators
-                                let (val1, is_lower1, op1_normalized) =
-                                    match (l1.as_ref(), op1, r1.as_ref()) {
-                                        (Expr::Column(_), BinaryOperator::Ge, Expr::Literal(v)) => {
-                                            Some((v.clone(), true, BinaryOperator::Ge))
-                                        }
-                                        (Expr::Column(_), BinaryOperator::Gt, Expr::Literal(v)) => {
-                                            Some((v.clone(), true, BinaryOperator::Gt))
-                                        }
-                                        (Expr::Literal(v), BinaryOperator::Le, Expr::Column(_)) => {
-                                            Some((v.clone(), true, BinaryOperator::Ge))
-                                        }
-                                        (Expr::Literal(v), BinaryOperator::Lt, Expr::Column(_)) => {
-                                            Some((v.clone(), true, BinaryOperator::Gt))
-                                        }
-                                        (Expr::Column(_), BinaryOperator::Le, Expr::Literal(v)) => {
-                                            Some((v.clone(), false, BinaryOperator::Le))
-                                        }
-                                        (Expr::Column(_), BinaryOperator::Lt, Expr::Literal(v)) => {
-                                            Some((v.clone(), false, BinaryOperator::Lt))
-                                        }
-                                        (Expr::Literal(v), BinaryOperator::Ge, Expr::Column(_)) => {
-                                            Some((v.clone(), false, BinaryOperator::Le))
-                                        }
-                                        (Expr::Literal(v), BinaryOperator::Gt, Expr::Column(_)) => {
-                                            Some((v.clone(), false, BinaryOperator::Lt))
-                                        }
-                                        _ => None,
-                                    }?;
-
-                                let (val2, is_lower2, op2_normalized) =
-                                    match (l2.as_ref(), op2, r2.as_ref()) {
-                                        (Expr::Column(_), BinaryOperator::Ge, Expr::Literal(v)) => {
-                                            Some((v.clone(), true, BinaryOperator::Ge))
-                                        }
-                                        (Expr::Column(_), BinaryOperator::Gt, Expr::Literal(v)) => {
-                                            Some((v.clone(), true, BinaryOperator::Gt))
-                                        }
-                                        (Expr::Literal(v), BinaryOperator::Le, Expr::Column(_)) => {
-                                            Some((v.clone(), true, BinaryOperator::Ge))
-                                        }
-                                        (Expr::Literal(v), BinaryOperator::Lt, Expr::Column(_)) => {
-                                            Some((v.clone(), true, BinaryOperator::Gt))
-                                        }
-                                        (Expr::Column(_), BinaryOperator::Le, Expr::Literal(v)) => {
-                                            Some((v.clone(), false, BinaryOperator::Le))
-                                        }
-                                        (Expr::Column(_), BinaryOperator::Lt, Expr::Literal(v)) => {
-                                            Some((v.clone(), false, BinaryOperator::Lt))
-                                        }
-                                        (Expr::Literal(v), BinaryOperator::Ge, Expr::Column(_)) => {
-                                            Some((v.clone(), false, BinaryOperator::Le))
-                                        }
-                                        (Expr::Literal(v), BinaryOperator::Gt, Expr::Column(_)) => {
-                                            Some((v.clone(), false, BinaryOperator::Lt))
-                                        }
-                                        _ => None,
-                                    }?;
-
-                                // One should be lower bound, one should be upper bound
-                                if is_lower1 && !is_lower2 {
-                                    return Some((
-                                        col_name,
-                                        val1,
-                                        op1_normalized,
-                                        val2,
-                                        op2_normalized,
-                                    ));
-                                } else if !is_lower1 && is_lower2 {
-                                    return Some((
-                                        col_name,
-                                        val2,
-                                        op2_normalized,
-                                        val1,
-                                        op1_normalized,
-                                    ));
-                                }
-                            }
-                        }
-                    }
+        // (value, is it the lower bound, operator normalized to `col op value`)
+        let bound = |l: &Expr, op: &BinaryOperator, r: &Expr| {
+            let lit = |e: &Expr| Self::where_literal(e);
+            match (l, op, r) {
+                (Expr::Column(_), BinaryOperator::Ge, _) => {
+                    Some((lit(r)?, true, BinaryOperator::Ge))
                 }
-                None
+                (Expr::Column(_), BinaryOperator::Gt, _) => {
+                    Some((lit(r)?, true, BinaryOperator::Gt))
+                }
+                (_, BinaryOperator::Le, Expr::Column(_)) => {
+                    Some((lit(l)?, true, BinaryOperator::Ge))
+                }
+                (_, BinaryOperator::Lt, Expr::Column(_)) => {
+                    Some((lit(l)?, true, BinaryOperator::Gt))
+                }
+                (Expr::Column(_), BinaryOperator::Le, _) => {
+                    Some((lit(r)?, false, BinaryOperator::Le))
+                }
+                (Expr::Column(_), BinaryOperator::Lt, _) => {
+                    Some((lit(r)?, false, BinaryOperator::Lt))
+                }
+                (_, BinaryOperator::Ge, Expr::Column(_)) => {
+                    Some((lit(l)?, false, BinaryOperator::Le))
+                }
+                (_, BinaryOperator::Gt, Expr::Column(_)) => {
+                    Some((lit(l)?, false, BinaryOperator::Lt))
+                }
+                _ => None,
             }
-            _ => None,
+        };
+
+        let Expr::BinaryOp {
+            left,
+            op: BinaryOperator::And,
+            right,
+        } = expr
+        else {
+            return None;
+        };
+        let Expr::BinaryOp {
+            left: l1,
+            op: op1,
+            right: r1,
+        } = left.as_ref()
+        else {
+            return None;
+        };
+        let Expr::BinaryOp {
+            left: l2,
+            op: op2,
+            right: r2,
+        } = right.as_ref()
+        else {
+            return None;
+        };
+
+        // The column each side compares — a literal on the other side of it.
+        fn column_of<'a>(l: &'a Expr, r: &'a Expr) -> Option<&'a str> {
+            match (l, r) {
+                (Expr::Column(c), other) if QueryExecutor::where_literal(other).is_some() => {
+                    Some(c.as_str())
+                }
+                (other, Expr::Column(c)) if QueryExecutor::where_literal(other).is_some() => {
+                    Some(c.as_str())
+                }
+                _ => None,
+            }
+        }
+        let col1 = column_of(l1, r1)?;
+        let col2 = column_of(l2, r2)?;
+        // Compare on the bare column name so that a qualified reference like
+        // "t.v" on both sides still matches, and an unqualified "v" also
+        // matches "t.v".
+        let bare1 = Self::strip_qualifier(col1);
+        let bare2 = Self::strip_qualifier(col2);
+        if bare1 != bare2 {
+            return None;
+        }
+        let (val1, is_lower1, op1_normalized) = bound(l1, op1, r1)?;
+        let (val2, is_lower2, op2_normalized) = bound(l2, op2, r2)?;
+
+        // One should be lower bound, one should be upper bound
+        let col_name = bare1.to_string();
+        if is_lower1 && !is_lower2 {
+            Some((col_name, val1, op1_normalized, val2, op2_normalized))
+        } else if !is_lower1 && is_lower2 {
+            Some((col_name, val2, op2_normalized, val1, op1_normalized))
+        } else {
+            None
         }
     }
 
@@ -25743,6 +25766,23 @@ impl QueryExecutor {
     /// passed through verbatim would produce a wrong key like `"t.t.v"`.
     fn strip_qualifier(col: &str) -> &str {
         col.rsplit('.').next().unwrap_or(col)
+    }
+
+    /// The value a WHERE operand stands for when it is a literal — a number
+    /// with a sign counts (`n = -1` parses as `-` applied to a literal).
+    /// 🔴 0.18.7: 负数此前不被这些提取函数认作字面量, 带负数的条件一律没有索引路径。
+    fn where_literal(expr: &Expr) -> Option<Value> {
+        use crate::sql::ast::{Expr, UnaryOperator};
+        match expr {
+            Expr::Literal(v) => Some(v.clone()),
+            Expr::UnaryOp { op, expr } => match (op, Self::where_literal(expr)?) {
+                (UnaryOperator::Minus, Value::Integer(i)) => i.checked_neg().map(Value::Integer),
+                (UnaryOperator::Minus, Value::Float(f)) => Some(Value::Float(-f)),
+                (UnaryOperator::Plus, v @ (Value::Integer(_) | Value::Float(_))) => Some(v),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     /// 🎯 Try to extract a simple point query pattern: WHERE column = value
@@ -25757,20 +25797,22 @@ impl QueryExecutor {
                 // Only optimize simple equality: col = value
                 if *op == BinaryOperator::Eq {
                     // Pattern 1: Column = Literal
-                    if let (Expr::Column(col), Expr::Literal(val)) = (left.as_ref(), right.as_ref())
-                    {
+                    if let (Expr::Column(col), value) = (left.as_ref(), right.as_ref()) {
                         // 🔑 Return the FULL (possibly qualified) name — the
                         // old strip_qualifier here made `WHERE i.id = 1` over
                         // a join bind to a RANDOM one of i.id/o.id (the
                         // fallback below iterates a HashMap). Consumers do
                         // exact-lookup first and only fall back to a UNIQUE
                         // bare-suffix match.
-                        return Some((col.clone(), val.clone()));
+                        if let Some(val) = Self::where_literal(value) {
+                            return Some((col.clone(), val));
+                        }
                     }
                     // Pattern 2: Literal = Column (reversed)
-                    if let (Expr::Literal(val), Expr::Column(col)) = (left.as_ref(), right.as_ref())
-                    {
-                        return Some((col.clone(), val.clone()));
+                    if let (value, Expr::Column(col)) = (left.as_ref(), right.as_ref()) {
+                        if let Some(val) = Self::where_literal(value) {
+                            return Some((col.clone(), val));
+                        }
                     }
                 }
                 None
@@ -25794,16 +25836,14 @@ impl QueryExecutor {
                     | BinaryOperator::Gt
                     | BinaryOperator::Ge => {
                         // Pattern 1: Column op Literal
-                        if let (Expr::Column(col), Expr::Literal(val)) =
-                            (left.as_ref(), right.as_ref())
-                        {
+                        if let (Expr::Column(col), value) = (left.as_ref(), right.as_ref()) {
                             let bare = Self::strip_qualifier(col).to_string();
-                            return Some((bare, op.clone(), val.clone()));
+                            if let Some(val) = Self::where_literal(value) {
+                                return Some((bare, op.clone(), val));
+                            }
                         }
                         // Pattern 2: Literal op Column (reversed, need to flip operator)
-                        if let (Expr::Literal(val), Expr::Column(col)) =
-                            (left.as_ref(), right.as_ref())
-                        {
+                        if let (value, Expr::Column(col)) = (left.as_ref(), right.as_ref()) {
                             let flipped_op = match op {
                                 BinaryOperator::Lt => BinaryOperator::Gt,
                                 BinaryOperator::Le => BinaryOperator::Ge,
@@ -25812,7 +25852,9 @@ impl QueryExecutor {
                                 _ => return None,
                             };
                             let bare = Self::strip_qualifier(col).to_string();
-                            return Some((bare, flipped_op, val.clone()));
+                            if let Some(val) = Self::where_literal(value) {
+                                return Some((bare, flipped_op, val));
+                            }
                         }
                     }
                     _ => {}

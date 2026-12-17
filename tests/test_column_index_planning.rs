@@ -362,3 +362,129 @@ fn the_parserless_equality_path_scans_when_many_rows_match() {
         "扫表 {scan:?}, 有索引 {indexed:?} —— 有索引时不该更慢"
     );
 }
+
+/// 索引说"没有这个值"就是没有: 命中 0 行的等值、范围查询不再回落到扫表。
+///
+/// 0.18.6 及更早: 后台建索引的流水线开着的时候（开库期间一直开着）, 列索引给出空结果就当作
+/// "索引还没建完", 去扫整张表 —— 查一个不存在的值比查一个存在的值慢两个数量级。
+/// 现在只有正在回填的索引（`CREATE INDEX` 还没返回）说了不算。
+#[test]
+fn a_miss_on_an_index_costs_no_more_than_a_hit() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create(dir.path().join("c.mote")).unwrap();
+    build(&db);
+    exec(&db, "CREATE INDEX ix_cat ON big(cat)");
+    exec(&db, "CREATE INDEX ix_n ON big(n)");
+    // 没有索引可用的一列: 只能扫表, 作为参照
+    let (scan, _) = best_of(&db, "SELECT id FROM big WHERE f = -1");
+    let (hit, _) = best_of(&db, "SELECT id FROM big WHERE cat = 'c500'");
+    eprintln!("30 万行: 扫表 {scan:?}, 走索引命中 300 行 {hit:?}");
+    for sql in [
+        "SELECT id FROM big WHERE cat = 'nobody'",
+        "SELECT id FROM big WHERE n = -1",
+        "SELECT * FROM big WHERE cat = 'nobody'",
+        "SELECT * FROM big WHERE n BETWEEN -5 AND -1",
+        "SELECT * FROM big WHERE n < -1",
+        "SELECT id FROM big WHERE cat = 'c500' AND n = -1",
+    ] {
+        let (miss, got) = best_of(&db, sql);
+        eprintln!("{sql}: {miss:?}");
+        assert_eq!(got, Vec::<i64>::new(), "{sql}");
+        assert!(
+            miss * 5 < scan,
+            "{sql}: {miss:?}, 扫表 {scan:?} —— 没有的值不该扫表"
+        );
+    }
+    // Right, too: an aggregate over no rows.
+    assert_eq!(
+        best_of(&db, "SELECT COUNT(*) FROM big WHERE cat = 'nobody'").1,
+        vec![0]
+    );
+}
+
+fn n_of(i: usize) -> i64 {
+    (i % NS) as i64
+}
+
+fn f_of(i: usize) -> f64 {
+    (i % 977) as f64 / 3.0
+}
+
+/// 有索引的范围查询走索引, 结果与没有索引时相同。
+///
+/// 0.18.6 及更早: 列存的表上范围计划一律改走扫描, 有索引的范围查询从头到尾没有用过索引 ——
+/// 30 万行上 `n BETWEEN 5000 AND 5010`（110 行）也是整表扫描; `BETWEEN` 和负数边界
+/// （`n < 0`）根本没有范围计划。宽范围仍然走扫描: 按行号取回的行多到一定程度就不如扫描。
+#[test]
+fn a_range_on_an_indexed_column_is_answered_from_the_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("c.mote");
+    let db = Database::create(&root).unwrap();
+    build(&db);
+    exec(&db, "CREATE INDEX ix_cat ON big(cat)");
+    exec(&db, "CREATE INDEX ix_n ON big(n)");
+
+    let expected = |pred: &dyn Fn(usize) -> bool| -> Vec<i64> {
+        (0..ROWS)
+            .filter(|&i| pred(i))
+            .map(|i| i as i64 + 1)
+            .collect()
+    };
+    let in_range = |i: usize| (5000..=5010).contains(&n_of(i));
+    let mut cases: Vec<(&str, Vec<i64>)> = Vec::new();
+    for sql in [
+        "SELECT id FROM big WHERE n BETWEEN 5000 AND 5010",
+        "SELECT id FROM big WHERE n >= 5000 AND n <= 5010",
+        "SELECT * FROM big WHERE n BETWEEN 5000 AND 5010",
+    ] {
+        cases.push((sql, expected(&in_range)));
+    }
+    for sql in [
+        "SELECT id FROM big WHERE n BETWEEN 5000 AND 5010 AND f > 300",
+        "SELECT id FROM big WHERE f > 300 AND n BETWEEN 5000 AND 5010",
+    ] {
+        cases.push((sql, expected(&|i| in_range(i) && f_of(i) > 300.0)));
+    }
+    cases.push((
+        "SELECT id FROM big WHERE cat = 'c500' AND n BETWEEN 5000 AND 5010",
+        expected(&|i| i % CATS == 500 && in_range(i)),
+    ));
+    cases.push((
+        "SELECT id FROM big WHERE n > 29990",
+        expected(&|i| n_of(i) > 29990),
+    ));
+    cases.push(("SELECT id FROM big WHERE n < 5", expected(&|i| n_of(i) < 5)));
+    cases.push(("SELECT id FROM big WHERE n < 0", vec![]));
+    cases.push(("SELECT id FROM big WHERE n BETWEEN -5 AND -1", vec![]));
+
+    let check = |db: &Database, when: &str| {
+        // What a scan of this table costs: a predicate no index can answer.
+        let scan = best_of(db, "SELECT id FROM big WHERE f = -1").0;
+        for (sql, want) in &cases {
+            let (took, got) = best_of(db, sql);
+            assert_eq!(got, *want, "{when}: {sql}");
+            eprintln!("{when}: {sql} -> {} rows in {took:?}", got.len());
+            assert!(
+                took * 5 < scan,
+                "{when}: {sql} took {took:?}; a scan of the table takes {scan:?}"
+            );
+        }
+    };
+    check(&db, "before checkpoint");
+    db.checkpoint().unwrap();
+    check(&db, "after checkpoint");
+    db.close().unwrap();
+    let db = Database::open(&root).unwrap();
+    check(&db, "after reopen");
+
+    // A range that holds half the table is a scan, and costs about half of one.
+    let all = best_of(&db, "SELECT id FROM big").0;
+    let (wide, got) = best_of(&db, "SELECT id FROM big WHERE n < 15000");
+    assert_eq!(got.len(), 150_000);
+    eprintln!("wide range (150,000 rows): {wide:?}; all rows (300,000): {all:?}");
+    assert!(
+        wide < all * 2,
+        "a wide range took {wide:?}; reading every row takes {all:?}"
+    );
+    let _ = db.close();
+}
