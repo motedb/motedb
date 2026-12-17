@@ -409,7 +409,17 @@ fn encode_column_raw(
 
     let ct = &col_types[ci];
     let mut buf = Vec::new();
-    let null = match seg.read_column_at_idx(idx, ci, ct) {
+    // 🔴 0.18.7: 读不出来的值以前按 NULL 写进新段。合并走的便是这条路 —— 旧段在合并
+    // 之后被回收, 于是一次 checkpoint / VACUUM / 自动压缩就把一列的损坏变成了永久
+    // 的数据丢失, 而且不报错。现在第一个读不出来的值就中止合并（`finish()` 之前,
+    // 什么都没写到盘上）, 旧段原样保留。
+    let value = seg.try_read_column_at_idx(idx, ci, ct).map_err(|e| {
+        crate::StorageError::Corruption(format!(
+            "segment {}, row {}, column {ci}: {e}",
+            seg.id, idx
+        ))
+    })?;
+    let null = match value {
         Value::Integer(v) => {
             buf.extend_from_slice(&v.to_le_bytes());
             false
@@ -1064,7 +1074,8 @@ impl ColSegmentStore {
         // 2. Atomically extend col_types.
         //    `load()` returns a Guard deref-ing to Arc<Vec<ColumnType>>;
         //    double-deref + clone to materialize the owned Vec.
-        let mut new_types = (**self.col_types.load()).clone();
+        let old_types: Arc<Vec<ColumnType>> = self.col_types.load_full();
+        let mut new_types = old_types.as_ref().clone();
         // Defensive: ALTER enforces no-duplicate at the registry level, but
         // guard against a double-call anyway (idempotent).
         new_types.push(new_col);
@@ -1089,7 +1100,19 @@ impl ColSegmentStore {
             // (calling merge_segments would deadlock: parking_lot::Mutex is
             // not reentrant). Pass the new column's default_value so the merge
             // backfills pre-existing rows with it instead of NULL.
-            self.merge_segments_locked_with_default(old_segs, default_value, false)?;
+            if let Err(e) = self.merge_segments_locked_with_default(old_segs, default_value, false)
+            {
+                // 🔴 0.18.7: 合并被中止（有值读不出来）时盘上什么都没变 —— 这里的宽度也
+                // 放回去, 让 ALTER 作为一条语句失败（登记项在这一步成功之后才改）。此前
+                // 这里只有磁盘错误会走到, 登记项已经加了列、段还是旧的宽度。
+                if self.merge_was_stopped(&e) {
+                    let old_buf =
+                        ColumnarSSTableBuilder::new(&buf_path, old_types.as_ref().clone());
+                    *self.write_buf.lock() = old_buf;
+                    self.col_types.store(old_types);
+                }
+                return Err(e);
+            }
         }
         // 5. Invalidate schema-dependent caches.
         self.groupby_cache.write().clear();
@@ -1245,9 +1268,19 @@ impl ColSegmentStore {
             // exists (bounds the per-query stall); the full merge only runs
             // once the tail itself has grown to a significant fraction of
             // the base — then its cost is amortized over that growth.
-            let tiered = self.compact_small_tail()?;
+            // A merge that was stopped (a value could not be read) must not
+            // fail the query: reads still work. The segments stay as they are.
+            let tiered = match self.compact_small_tail() {
+                Ok(tiered) => tiered,
+                Err(e) => {
+                    warn_log!("[Compaction] table '{}': {}", self.table_name, e);
+                    false
+                }
+            };
             if !tiered {
-                let _ = self.force_compact_all();
+                if let Err(e) = self.force_compact_all() {
+                    warn_log!("[Compaction] table '{}': {}", self.table_name, e);
+                }
             }
             crate::purge_memory_to_os();
         } else if segs.len() == 1 {
@@ -5894,6 +5927,26 @@ impl ColSegmentStore {
         Ok(true)
     }
 
+    /// The error of a merge that was stopped because a value could not be
+    /// read. The old segments are untouched when it is returned.
+    fn merge_stopped_error(&self, reason: &str) -> crate::StorageError {
+        crate::StorageError::Corruption(format!("{}{reason}", self.merge_stopped_prefix()))
+    }
+
+    fn merge_stopped_prefix(&self) -> String {
+        format!(
+            "table '{}': the merge was stopped and the old segments were kept — ",
+            self.table_name
+        )
+    }
+
+    /// Whether `e` is the error of a merge that was stopped before it wrote
+    /// anything (as opposed to one that failed after the new segment was in
+    /// place).
+    fn merge_was_stopped(&self, e: &crate::StorageError) -> bool {
+        matches!(e, crate::StorageError::Corruption(msg) if msg.starts_with(&self.merge_stopped_prefix()))
+    }
+
     /// Merge segments, backfilling the new (last) column with `new_col_default`
     /// instead of NULL for rows from pre-ALTER segments. Used by
     /// `ALTER TABLE ADD COLUMN ... DEFAULT x`.
@@ -5905,6 +5958,12 @@ impl ColSegmentStore {
     ) -> Result<()> {
         if old_segs.is_empty() {
             return Ok(());
+        }
+        // A segment whose values already stopped a merge is not walked again.
+        for seg in &old_segs {
+            if let Some(reason) = seg.merge_stop_reason() {
+                return Err(self.merge_stopped_error(reason));
+            }
         }
         // 🚀 顺序读提示：merge 会顺序扫描所有 old segment 的列数据。
         // MADV_SEQUENTIAL 让内核预读 page，减少 merge 时的 page-fault 停顿。
@@ -6015,7 +6074,12 @@ impl ColSegmentStore {
                             new_col_default,
                             &mut row_bytes,
                             &mut row_nulls,
-                        )?;
+                        )
+                        .map_err(|e| {
+                            let reason = e.to_string();
+                            seg.note_merge_stop(reason.clone());
+                            self.merge_stopped_error(&reason)
+                        })?;
                     }
                 }
                 let slices: Vec<&[u8]> = row_bytes.iter().map(|b| b.as_slice()).collect();

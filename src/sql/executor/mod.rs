@@ -25187,17 +25187,16 @@ impl QueryExecutor {
                     super::ast::DataType::Geometry => ColumnType::Spatial,
                     super::ast::DataType::Blob => ColumnType::Blob,
                 };
-                // Verify table exists.
-                let _schema = self.db.get_table_schema(&stmt.table)?;
-                // Mutate schema in registry. col_type is moved here, so clone
-                // for the store update below (ColumnType is Clone, not Copy).
-                self.db.table_registry.add_column(
-                    &stmt.table,
-                    &name,
-                    col_type.clone(),
-                    default_value.as_ref(),
-                    nullable,
-                )?;
+                // Verify table exists, and that no column of that name is
+                // there (dropped ones included) — the registry's own check,
+                // made before anything is touched.
+                let schema = self.db.get_table_schema(&stmt.table)?;
+                if schema.columns.iter().any(|c| c.name == name) {
+                    return Err(crate::StorageError::InvalidData(format!(
+                        "Column '{}' already exists in table '{}'",
+                        name, stmt.table
+                    )));
+                }
                 // 🔑 Extend the store's col_types so post-ALTER INSERTs preserve
                 // the new column's value. Without this, the in-memory write_buf
                 // still has N-1 column_buffers and `add_values` silently drops
@@ -25206,8 +25205,20 @@ impl QueryExecutor {
                 if let Some(store) = self.db.col_segment_stores.get(&stmt.table) {
                     // 🔑 Pass the DEFAULT value so existing rows get backfilled
                     // with it (not NULL) during the segment rewrite.
-                    store.add_column_type_with_default(col_type, default_value.as_ref())?;
+                    // 🔴 0.18.7: 这一步先于登记项。合并因为读不出来值而中止时它什么都
+                    // 没改、原样报错, 登记项不动 —— ALTER 作为一条语句失败。此前登记项
+                    // 先加列, 之后合并失败的话, 语句报了错而列已经在了。
+                    store.add_column_type_with_default(col_type.clone(), default_value.as_ref())?;
                 }
+                // Mutate schema in registry. col_type is moved here, so clone
+                // for the store update above (ColumnType is Clone, not Copy).
+                self.db.table_registry.add_column(
+                    &stmt.table,
+                    &name,
+                    col_type,
+                    default_value.as_ref(),
+                    nullable,
+                )?;
                 // 🚨 Invalidate the legacy `columnar_sstables` read cache for this
                 // table. That map holds an Arc<ColumnarSSTable> snapshot of the
                 // LATEST segment (N-1 columns). Legacy aggregate / GROUP BY paths
@@ -27739,13 +27750,15 @@ impl QueryExecutor {
             // new segment between the segment snapshot and the buffer read.
             let _flush_guard = store.flush_lock();
             let segs = store.segments_snapshot();
-            // 每个段的文本列在第一次读到它的行时解码一次; 读不出来的段整段跳过
+            // 每个段的文本列在第一次读到它的行时解码一次。🔴 0.18.7: 读不出来的段不再是
+            // 整段跳过 —— 跳过的段里命中的行就这么少了, MATCH 不报错地少返回行。
             enum TextCol {
                 NotLoaded,
                 Failed,
                 Loaded(crate::storage::lsm::columnar::TextSegment),
             }
             let mut texts: Vec<TextCol> = (0..segs.len()).map(|_| TextCol::NotLoaded).collect();
+            let mut unreadable: Option<crate::StorageError> = None;
             // 🔴 每个活行只看一次、只看最新版本（见 `for_each_live_row_of_column`）。此前
             // 逐段扫每一个版本: 改过的行旧文本照样命中、删掉的行也在命中集合里。
             let mut buffered: Vec<(u64, String)> = Vec::new();
@@ -27753,13 +27766,16 @@ impl QueryExecutor {
                 &segs,
                 col_pos,
                 &mut |s, i| {
-                    if col_pos >= segs[s].sst.column_tags.len() {
+                    if unreadable.is_some() || col_pos >= segs[s].sst.column_tags.len() {
                         return;
                     }
                     if matches!(texts[s], TextCol::NotLoaded) {
                         texts[s] = match segs[s].sst.read_text(col_pos) {
                             Ok(t) => TextCol::Loaded(t),
-                            Err(_) => TextCol::Failed,
+                            Err(e) => {
+                                unreadable = Some(e);
+                                TextCol::Failed
+                            }
                         };
                     }
                     let TextCol::Loaded(tseg) = &texts[s] else {
@@ -27777,6 +27793,11 @@ impl QueryExecutor {
                     }
                 },
             );
+            if let Some(e) = unreadable {
+                return Err(crate::StorageError::Corruption(format!(
+                    "the text column '{column}' of table '{table}' cannot be read: {e}"
+                )));
+            }
             for (id, text) in buffered {
                 matches(id, &text);
             }
@@ -27837,6 +27858,8 @@ impl QueryExecutor {
                 Loaded(std::collections::HashMap<u64, crate::types::Geometry>),
             }
             let mut geoms: Vec<Geoms> = (0..segs.len()).map(|_| Geoms::NotLoaded).collect();
+            // 🔴 0.18.7: 读不出来的段不再整段跳过（那样近邻里就少了这个段里的点, 且不报错）
+            let mut unreadable: Option<crate::StorageError> = None;
             // 🔴 每个活行只看一次、只看最新版本（见 `for_each_live_row_of_column`）。此前
             // 逐段扫每一个版本: 改过点的行按旧的位置算距离, 删掉的行也在候选里。
             let mut buffered: Vec<(u64, crate::types::Geometry)> = Vec::new();
@@ -27844,13 +27867,16 @@ impl QueryExecutor {
                 &segs,
                 col_pos,
                 &mut |s, i| {
-                    if col_pos >= segs[s].sst.column_tags.len() {
+                    if unreadable.is_some() || col_pos >= segs[s].sst.column_tags.len() {
                         return;
                     }
                     if matches!(geoms[s], Geoms::NotLoaded) {
-                        geoms[s] = match segs[s].sst.read_spatial(col_pos) {
+                        geoms[s] = match segs[s].sst.try_read_spatial(col_pos) {
                             Ok(list) => Geoms::Loaded(list.into_iter().collect()),
-                            Err(_) => Geoms::Failed,
+                            Err(e) => {
+                                unreadable = Some(e);
+                                Geoms::Failed
+                            }
                         };
                     }
                     let Geoms::Loaded(map) = &geoms[s] else {
@@ -27870,6 +27896,11 @@ impl QueryExecutor {
                     }
                 },
             );
+            if let Some(e) = unreadable {
+                return Err(crate::StorageError::Corruption(format!(
+                    "the spatial column '{column}' of table '{table}' cannot be read: {e}"
+                )));
+            }
             for (id, g) in buffered {
                 offer(&mut dists, id, &g);
             }

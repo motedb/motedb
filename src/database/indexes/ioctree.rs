@@ -192,7 +192,7 @@ impl MoteDB {
             Some(sst) => sst.clone(),
             None => return Ok(0),
         };
-        let geoms = col_sst.read_spatial(col_position)?;
+        let geoms = col_sst.try_read_spatial(col_position)?;
         if geoms.is_empty() {
             return Ok(0);
         }

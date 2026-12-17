@@ -184,9 +184,23 @@ pub struct Segment {
     /// entries + string data (~10KB total) instead of full column decode (~31MB).
     /// This keeps point-query peak RSS low while maintaining 6µs latency.
     text_page_cache: Mutex<TextPageCache>,
+    /// Set once a merge was stopped because a value of this segment could not
+    /// be read. Later merges skip this segment at once instead of walking the
+    /// whole table again to fail at the same value. A reopen lifts it.
+    merge_stop: std::sync::OnceLock<String>,
 }
 
 impl Segment {
+    /// Remember why a merge that copied this segment was stopped.
+    pub fn note_merge_stop(&self, reason: String) {
+        let _ = self.merge_stop.set(reason);
+    }
+
+    /// Why a merge that copied this segment was stopped, if one was.
+    pub fn merge_stop_reason(&self) -> Option<&str> {
+        self.merge_stop.get().map(String::as_str)
+    }
+
     /// Clear the column decode cache to free memory (call after bulk operations).
     pub fn clear_cache(&self) {
         self.col_cache.lock().clear();
@@ -435,22 +449,32 @@ impl Segment {
         Some(seg)
     }
 
-    /// Read a spatial column through the cross-query col_cache.
+    /// Read a spatial column through the cross-query col_cache. A column
+    /// that cannot be read is `None`.
     pub fn read_spatial_cached(
         &self,
         col_idx: usize,
     ) -> Option<Arc<Vec<(crate::types::RowId, crate::types::Geometry)>>> {
+        self.try_read_spatial_cached(col_idx).ok()
+    }
+
+    /// [`Self::read_spatial_cached`] for a caller that must not mistake an
+    /// unreadable column for an empty one.
+    pub fn try_read_spatial_cached(
+        &self,
+        col_idx: usize,
+    ) -> crate::Result<Arc<Vec<(crate::types::RowId, crate::types::Geometry)>>> {
         {
             let mut cache = self.col_cache.lock();
             if let Some(CachedCol::Spatial(gs)) = cache.get(col_idx) {
-                return Some(Arc::clone(gs));
+                return Ok(Arc::clone(gs));
             }
         }
-        let gs = Arc::new(self.sst.read_spatial(col_idx).ok()?);
+        let gs = Arc::new(self.sst.try_read_spatial(col_idx)?);
         self.col_cache
             .lock()
             .insert(col_idx, CachedCol::Spatial(Arc::clone(&gs)));
-        Some(gs)
+        Ok(gs)
     }
 
     /// The decoded vector column if it is already in the col_cache (no I/O,
@@ -503,6 +527,7 @@ impl Segment {
             created_at: Instant::now(),
             col_cache: Mutex::new(BoundedColCache::new()),
             text_page_cache: Mutex::new(TextPageCache::new()),
+            merge_stop: std::sync::OnceLock::new(),
         })
     }
 
@@ -531,7 +556,7 @@ impl Segment {
     /// column `ci` — fixed tags via the O(1) direct byte read (falling back to
     /// the cached full-column decode for Snappy segments, exactly like
     /// decode_row_at), text via the paged window read, vector/spatial via the
-    /// bounded per-row read.
+    /// bounded per-row read. A value that cannot be read is NULL.
     ///
     /// 🔑 decode_row_at enumerates the PASSED type slice (`ci` = slice index),
     /// so slicing one type reads column 0 — projected point reads of any
@@ -542,7 +567,23 @@ impl Segment {
         ci: usize,
         ct: &crate::types::ColumnType,
     ) -> crate::types::Value {
+        self.try_read_column_at_idx(idx, ci, ct)
+            .unwrap_or(crate::types::Value::Null)
+    }
+
+    /// [`Self::read_column_at_idx`] for a caller that copies the value onward
+    /// (a segment merge): a value whose bytes cannot be read is an error, so
+    /// that the merge stops instead of writing NULL over real data.
+    pub fn try_read_column_at_idx(
+        &self,
+        idx: usize,
+        ci: usize,
+        ct: &crate::types::ColumnType,
+    ) -> crate::Result<crate::types::Value> {
         use crate::types::Value;
+        let unreadable = |what: &str| {
+            crate::StorageError::InvalidData(format!("column {ci} cannot be read: {what}"))
+        };
         let tag = self.sst.column_tags.get(ci).copied();
 
         if matches!(tag, Some(t) if t.is_fixed()) {
@@ -550,44 +591,44 @@ impl Segment {
                 Ok(Some(v)) => {
                     let mut out = Vec::with_capacity(1);
                     push_fixed_value(&mut out, v, ct);
-                    return out.pop().unwrap_or(Value::Null);
+                    return Ok(out.pop().unwrap_or(Value::Null));
                 }
-                Ok(None) => return Value::Null,
+                Ok(None) => return Ok(Value::Null),
                 Err(_) => {} // compressed segment — cached full-column decode
             }
             {
                 let mut cache = self.col_cache.lock();
                 if let Some(cached) = cache.get(ci) {
-                    return decode_cached_value(cached, idx, ct);
+                    return Ok(decode_cached_value(cached, idx, ct));
                 }
             }
-            if let Ok(seg) = self.sst.read_fixed_i64(ci) {
-                let cached = CachedCol::Fixed(std::sync::Arc::new(seg));
-                let v = decode_cached_value(&cached, idx, ct);
-                self.col_cache.lock().insert(ci, cached);
-                return v;
-            }
-            return Value::Null;
+            let seg = self
+                .sst
+                .read_fixed_i64(ci)
+                .map_err(|e| unreadable(&e.to_string()))?;
+            let cached = CachedCol::Fixed(std::sync::Arc::new(seg));
+            let v = decode_cached_value(&cached, idx, ct);
+            self.col_cache.lock().insert(ci, cached);
+            return Ok(v);
         }
 
         if matches!(tag, Some(ColumnTypeTag::Text)) {
-            return match self.read_text_paged(ci, idx) {
-                Some(s) => Value::Text(s.into()),
-                None => Value::Null,
-            };
+            let s = self.read_text_paged(ci, idx)?;
+            return Ok(s.map(|s| Value::Text(s.into())).unwrap_or(Value::Null));
         }
 
         // 🔒 BLOB: full-column decode + verbatim byte slice (no page-level
         // path, no col_cache — payloads can be large and caching them would
         // break the query memory budget; blob point reads are rare).
         if matches!(tag, Some(ColumnTypeTag::Blob)) {
-            return match self.sst.read_binary(ci) {
-                Ok(t) => match t.get_bytes(idx) {
-                    Some(b) => Value::Blob(crate::types::ArcBytes::new(b.to_vec())),
-                    None => Value::Null,
-                },
-                Err(_) => Value::Null,
-            };
+            let t = self
+                .sst
+                .read_binary(ci)
+                .map_err(|e| unreadable(&e.to_string()))?;
+            return Ok(t
+                .get_bytes(idx)
+                .map(|b| Value::Blob(crate::types::ArcBytes::new(b.to_vec())))
+                .unwrap_or(Value::Null));
         }
 
         if matches!(
@@ -597,10 +638,10 @@ impl Segment {
             ct,
             crate::types::ColumnType::Tensor(_) | crate::types::ColumnType::Spatial
         ) {
-            return self.read_var_value_at(ci, idx);
+            return self.try_read_var_value_at(ci, idx);
         }
 
-        Value::Null
+        Ok(Value::Null)
     }
 
     pub fn get_row_at_idx(
@@ -703,7 +744,7 @@ impl Segment {
                     // read, instead of caching the entire text column (~31MB).
                     // This keeps peak RSS low (<5MB per text column) while
                     // serving sequential point queries at 6µs latency.
-                    let val = self.read_text_paged(ci, idx);
+                    let val = self.read_text_paged(ci, idx).unwrap_or(None);
                     match val {
                         Some(s) => row.push(Value::Text(s.into())),
                         None => row.push(Value::Null),
@@ -770,23 +811,39 @@ impl Segment {
     /// Point-read one Vector or Spatial cell — the variable-width column
     /// kinds that have no per-column decoded cache (a whole vector column is
     /// far larger than the handful of rows a point path needs). Any other
-    /// column kind, a NULL cell, or a read failure yields `Value::Null`.
+    /// column kind or a NULL cell yields `Value::Null`, so does a read
+    /// failure.
     pub fn read_var_value_at(&self, ci: usize, row_idx: usize) -> crate::types::Value {
+        self.try_read_var_value_at(ci, row_idx)
+            .unwrap_or(crate::types::Value::Null)
+    }
+
+    /// [`Self::read_var_value_at`] for a caller that copies the value onward
+    /// (a segment merge): a cell whose column cannot be read is an error.
+    pub fn try_read_var_value_at(
+        &self,
+        ci: usize,
+        row_idx: usize,
+    ) -> crate::Result<crate::types::Value> {
         use crate::types::Value;
         match self.sst.column_tags.get(ci).copied() {
             Some(ColumnTypeTag::Vector) => match self.sst.read_vector_at(ci, row_idx) {
-                Ok(Some(v)) => Value::Vector(crate::types::ArcVec::new(v)),
-                Ok(None) => Value::Null,
+                Ok(Some(v)) => Ok(Value::Vector(crate::types::ArcVec::new(v))),
+                Ok(None) => Ok(Value::Null),
                 // Compressed segment: decode the column once into the
                 // budgeted col_cache rather than per row (10 point reads of
                 // a Snappy'd 8MB column cost 20ms otherwise).
-                Err(_) => self
-                    .read_vectors_cached(ci)
-                    .and_then(|vs| {
-                        vs.row(row_idx)
-                            .map(|r| Value::Vector(crate::types::ArcVec::new(r.to_vec())))
-                    })
-                    .unwrap_or(Value::Null),
+                Err(_) => {
+                    let vs = self.read_vectors_cached(ci).ok_or_else(|| {
+                        crate::StorageError::InvalidData(format!(
+                            "the vector column {ci} cannot be read"
+                        ))
+                    })?;
+                    Ok(vs
+                        .row(row_idx)
+                        .map(|r| Value::Vector(crate::types::ArcVec::new(r.to_vec())))
+                        .unwrap_or(Value::Null))
+                }
             },
             Some(ColumnTypeTag::Spatial) => {
                 // 🔴 row_map.key() falls back to the fence estimate until the
@@ -805,15 +862,14 @@ impl Segment {
                 // 翻近四倍。50 万个点、10 个段的表上 checkpoint 4.0 s → 0.2 s（release）。
                 // 流式扫描、空间索引回填改成逐行读段之后也落在这里（同一张表 48 s /
                 // 65 s → 78 ms / 954 ms, release）。回归: test_spatial_column_read_semantics。
-                self.read_spatial_cached(ci)
-                    .and_then(|gs| {
-                        gs.binary_search_by_key(&row_id, |(rid, _)| *rid)
-                            .ok()
-                            .map(|pos| Value::Spatial(Box::new(gs[pos].1.clone())))
-                    })
-                    .unwrap_or(Value::Null)
+                let gs = self.try_read_spatial_cached(ci)?;
+                Ok(gs
+                    .binary_search_by_key(&row_id, |(rid, _)| *rid)
+                    .ok()
+                    .map(|pos| Value::Spatial(Box::new(gs[pos].1.clone())))
+                    .unwrap_or(Value::Null))
             }
-            _ => Value::Null,
+            _ => Ok(Value::Null),
         }
     }
 
@@ -821,8 +877,21 @@ impl Segment {
     /// offset entries (covering TEXT_PAGE_ROWS rows around `row_idx`) and the
     /// corresponding string data, caching both for subsequent point queries.
     /// Memory per text column: ~10KB (vs ~31MB for full-column cache).
-    fn read_text_paged(&self, col_idx: usize, row_idx: usize) -> Option<String> {
-        let entry = &self.sst.column_index.get(col_idx)?;
+    ///
+    /// `Ok(None)` is a NULL cell. A cell whose bytes cannot be read is an
+    /// `Err`: a caller that copies the value onward (a segment merge) must not
+    /// take it for NULL.
+    fn read_text_paged(&self, col_idx: usize, row_idx: usize) -> crate::Result<Option<String>> {
+        let unreadable = |what: &str| {
+            crate::StorageError::InvalidData(format!(
+                "the text column {col_idx} cannot be read: {what}"
+            ))
+        };
+        let entry = self
+            .sst
+            .column_index
+            .get(col_idx)
+            .ok_or_else(|| unreadable("it is not in the segment"))?;
         let num_rows = self.sst.num_rows;
         let null_bytes = num_rows.div_ceil(8);
 
@@ -838,7 +907,7 @@ impl Segment {
         } else {
             let mut buf = [0u8; 1];
             if self.sst.read_raw(entry.offset as usize, &mut buf).is_err() {
-                return None;
+                return Err(unreadable("its first byte is outside the file"));
             }
             buf[0]
         };
@@ -853,17 +922,18 @@ impl Segment {
                 let mut cache = self.col_cache.lock();
                 if let Some(cached) = cache.get(col_idx) {
                     return match cached {
-                        CachedCol::Text(t) => t.get_str(row_idx).map(|s| s.to_string()),
-                        _ => None,
+                        CachedCol::Text(t) => Ok(t.get_str(row_idx).map(|s| s.to_string())),
+                        _ => Err(unreadable("the column cache holds another kind of column")),
                     };
                 }
             }
-            if let Ok(t) = self.sst.read_text(col_idx) {
-                let result = t.get_str(row_idx).map(|s| s.to_string());
-                self.col_cache.lock().insert(col_idx, CachedCol::Text(t));
-                return result;
-            }
-            return None;
+            let t = self
+                .sst
+                .read_text(col_idx)
+                .map_err(|e| unreadable(&e.to_string()))?;
+            let result = t.get_str(row_idx).map(|s| s.to_string());
+            self.col_cache.lock().insert(col_idx, CachedCol::Text(t));
+            return Ok(result);
         }
 
         // Uncompressed text — use page-level cache (file layout below).
@@ -875,23 +945,26 @@ impl Segment {
         // Null check: read 1 byte for this row's null bit.
         let null_off = data_base + row_idx / 8;
         let null_byte = if !self.sst.file_data.is_empty() {
-            self.sst.file_data.get(null_off).copied().unwrap_or(0)
+            let Some(&b) = self.sst.file_data.get(null_off) else {
+                return Err(unreadable("its null bitmap is outside the file"));
+            };
+            b
         } else {
             let mut buf = [0u8; 1];
             if self.sst.read_raw(null_off, &mut buf).is_err() {
-                return None;
+                return Err(unreadable("its null bitmap cannot be read"));
             }
             buf[0]
         };
         if (null_byte >> (row_idx % 8)) & 1 != 0 {
-            return None; // NULL
+            return Ok(None); // NULL
         }
 
         // Read the offset pair for this row (start, end) — 8 bytes.
         let off_pos = offsets_region + row_idx * 4;
         let (start, end) = if !self.sst.file_data.is_empty() {
             if off_pos + 8 > self.sst.file_data.len() {
-                return None;
+                return Err(unreadable("its offsets are outside the file"));
             }
             let s = u32::from_le_bytes(self.sst.file_data[off_pos..off_pos + 4].try_into().unwrap())
                 as usize;
@@ -915,14 +988,14 @@ impl Segment {
                         if let Some((sdata, sbase)) = cache.get_strings(col_idx) {
                             if start >= sbase as usize && end <= sbase as usize + sdata.len() {
                                 let bytes = &sdata[start - sbase as usize..end - sbase as usize];
-                                return Some(String::from_utf8_lossy(bytes).into_owned());
+                                return Ok(Some(String::from_utf8_lossy(bytes).into_owned()));
                             }
                         }
                         // Read string from file directly.
                         let str_pos = strings_region + start;
                         let len = end.saturating_sub(start);
                         if len == 0 {
-                            return Some(String::new());
+                            return Ok(Some(String::new()));
                         }
                         // Sanity check against CORRUPTION, not length: a value
                         // can never be longer than its whole column region.
@@ -930,13 +1003,13 @@ impl Segment {
                         // legitimate >64KB TEXT on the point-query path — the
                         // value silently became NULL after a flush.)
                         if len > entry.size as usize {
-                            return None;
+                            return Err(unreadable("a value is longer than the column"));
                         }
                         let mut str_buf = vec![0u8; len];
                         if self.sst.read_raw(str_pos, &mut str_buf).is_ok() {
-                            return Some(String::from_utf8_lossy(&str_buf).into_owned());
+                            return Ok(Some(String::from_utf8_lossy(&str_buf).into_owned()));
                         }
-                        return None;
+                        return Err(unreadable("a value cannot be read"));
                     }
                 }
             }
@@ -950,7 +1023,7 @@ impl Segment {
                 // Fallback: read just this row's offset pair.
                 let mut buf8 = [0u8; 8];
                 if self.sst.read_raw(off_pos, &mut buf8).is_err() {
-                    return None;
+                    return Err(unreadable("its offsets cannot be read"));
                 }
                 let s = u32::from_le_bytes([buf8[0], buf8[1], buf8[2], buf8[3]]) as usize;
                 let e = u32::from_le_bytes([buf8[4], buf8[5], buf8[6], buf8[7]]) as usize;
@@ -974,28 +1047,25 @@ impl Segment {
         // Read string bytes.
         let len = end.saturating_sub(start);
         if len == 0 {
-            return Some(String::new());
+            return Ok(Some(String::new()));
         }
         // Sanity check against CORRUPTION, not length (see the matched guard
         // above): cap at the column region size, not an arbitrary 64KB.
         if len > entry.size as usize {
-            return None;
+            return Err(unreadable("a value is longer than the column"));
         }
         let str_pos = strings_region + start;
         if !self.sst.file_data.is_empty() {
-            if str_pos + len <= self.sst.file_data.len() {
-                return Some(
-                    String::from_utf8_lossy(&self.sst.file_data[str_pos..str_pos + len])
-                        .into_owned(),
-                );
+            if let Some(bytes) = self.sst.file_data.get(str_pos..str_pos + len) {
+                return Ok(Some(String::from_utf8_lossy(bytes).into_owned()));
             }
-        } else {
-            let mut str_buf = vec![0u8; len];
-            if self.sst.read_raw(str_pos, &mut str_buf).is_ok() {
-                return Some(String::from_utf8_lossy(&str_buf).into_owned());
-            }
+            return Err(unreadable("a value is outside the file"));
         }
-        None
+        let mut str_buf = vec![0u8; len];
+        if self.sst.read_raw(str_pos, &mut str_buf).is_ok() {
+            return Ok(Some(String::from_utf8_lossy(&str_buf).into_owned()));
+        }
+        Err(unreadable("a value cannot be read"))
     }
 }
 

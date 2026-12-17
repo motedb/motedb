@@ -4833,7 +4833,7 @@ fn build_column_segment(
             Ok(ColumnarSegment::Vector(col_sst.scatter_by_row_id(&decoded)))
         }
         Some(ColumnTypeTag::Spatial) => {
-            let decoded = col_sst.read_spatial(col_idx)?;
+            let decoded = col_sst.try_read_spatial(col_idx)?;
             Ok(ColumnarSegment::Spatial(
                 col_sst.scatter_by_row_id(&decoded),
             ))

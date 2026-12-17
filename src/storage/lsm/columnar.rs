@@ -1772,10 +1772,14 @@ impl ColumnarSSTable {
             b
         };
         let ci_data: &[u8] = &ci_buf;
+        // 🔴 0.18.7: 列索引是文件头里唯一没有校验和覆盖、而每个读取器都直接信的
+        // 部分。指向文件之外的条目（撕裂写、位翻转）此前在小文件上直接 panic
+        // （`file_data[start..end]`）、在大文件上读失败。现在这样的条目换成空条目:
+        // 那一列读出来是错误, 其余列照常可读。
         let column_index: Vec<ColumnIndexEntry> = (0..num_columns)
             .map(|i| {
                 let off = i * COLUMN_INDEX_ENTRY_SIZE;
-                ColumnIndexEntry {
+                let entry = ColumnIndexEntry {
                     offset: u64::from_le_bytes([
                         ci_data[off],
                         ci_data[off + 1],
@@ -1796,6 +1800,15 @@ impl ColumnarSSTable {
                         ci_data[off + 14],
                         ci_data[off + 15],
                     ]),
+                };
+                let inside = entry
+                    .offset
+                    .checked_add(entry.size)
+                    .is_some_and(|end| end <= file_len);
+                if inside {
+                    entry
+                } else {
+                    ColumnIndexEntry { offset: 0, size: 0 }
                 }
             })
             .collect();
@@ -2130,7 +2143,11 @@ impl ColumnarSSTable {
             4 => {
                 // 🚀 Timestamp delta-of-delta: [flag=4][null_bitmap][encoded]
                 let null_bytes = self.num_rows.div_ceil(8);
-                let encoded = &data[1 + null_bytes..];
+                // A payload shorter than its own null bitmap is a torn column:
+                // hand back what there is (the decoders read NULLs), do not panic.
+                let Some(encoded) = data.get(1 + null_bytes..) else {
+                    return std::borrow::Cow::Borrowed(&data[1..]);
+                };
                 let vals =
                     crate::storage::columnar::gorilla::decode_timestamps(encoded, self.num_rows);
                 let mut out = Vec::with_capacity(null_bytes + vals.len() * 8);
@@ -2141,7 +2158,11 @@ impl ColumnarSSTable {
             5 => {
                 // 🚀 Float XOR: [flag=5][null_bitmap][encoded]
                 let null_bytes = self.num_rows.div_ceil(8);
-                let encoded = &data[1 + null_bytes..];
+                // A payload shorter than its own null bitmap is a torn column:
+                // hand back what there is (the decoders read NULLs), do not panic.
+                let Some(encoded) = data.get(1 + null_bytes..) else {
+                    return std::borrow::Cow::Borrowed(&data[1..]);
+                };
                 let vals = crate::storage::columnar::gorilla::decode_floats(encoded, self.num_rows);
                 let mut out = Vec::with_capacity(null_bytes + vals.len() * 8);
                 out.extend_from_slice(&data[1..1 + null_bytes]);
@@ -2151,7 +2172,11 @@ impl ColumnarSSTable {
             6 => {
                 // 🚀 Integer delta+varint: [flag=6][null_bitmap][encoded]
                 let null_bytes = self.num_rows.div_ceil(8);
-                let encoded = &data[1 + null_bytes..];
+                // A payload shorter than its own null bitmap is a torn column:
+                // hand back what there is (the decoders read NULLs), do not panic.
+                let Some(encoded) = data.get(1 + null_bytes..) else {
+                    return std::borrow::Cow::Borrowed(&data[1..]);
+                };
                 let vals =
                     crate::storage::columnar::gorilla::decode_integers(encoded, self.num_rows);
                 let mut out = Vec::with_capacity(null_bytes + vals.len() * 8);
@@ -2475,13 +2500,27 @@ impl ColumnarSSTable {
     /// Handles Snappy decompression. The returned Vec is the raw segment payload
     /// WITHOUT the flag byte — ready for from_owned.
     fn read_segment_payload_owned(&self, start: usize, end: usize) -> Result<Vec<u8>> {
+        // The range comes from the file's column index, which no checksum
+        // covers: a torn entry must read as an error, not panic.
+        if start > end {
+            return Err(StorageError::InvalidData(format!(
+                "column bytes {start}..{end} are not a range"
+            )));
+        }
         let len = end - start;
         if len == 0 {
             return Err(StorageError::InvalidData("Empty segment".into()));
         }
         // Read the raw bytes (with flag byte).
         let raw = if !self.file_data.is_empty() {
-            self.file_data[start..end].to_vec()
+            self.file_data
+                .get(start..end)
+                .ok_or_else(|| {
+                    StorageError::InvalidData(format!(
+                        "column bytes {start}..{end} lie outside the segment file"
+                    ))
+                })?
+                .to_vec()
         } else if let Some(ref mmap) = self.mmap {
             if end <= mmap.len() {
                 mmap[start..end].to_vec()
@@ -2713,8 +2752,22 @@ impl ColumnarSSTable {
         }
     }
 
+    /// Spatial column as `(row id, geometry)`. A column whose bytes cannot be
+    /// read gives an empty list — the callers that must not mistake that for
+    /// "no geometries" use [`Self::try_read_spatial`].
     pub fn read_spatial(&self, col_idx: usize) -> Result<Vec<(RowId, crate::types::Geometry)>> {
-        let entry = &self.column_index[col_idx];
+        Ok(self.try_read_spatial(col_idx).unwrap_or_default())
+    }
+
+    /// Spatial column as `(row id, geometry)`, or an error when the column's
+    /// bytes cannot be read, are shorter than the row count requires, or hold
+    /// a geometry that does not decode. Every row has a length prefix on disk
+    /// (NULL rows too, since the format's first version), so a non-empty
+    /// column is never legitimately too short.
+    pub fn try_read_spatial(&self, col_idx: usize) -> Result<Vec<(RowId, crate::types::Geometry)>> {
+        let entry = self.column_index.get(col_idx).ok_or_else(|| {
+            StorageError::InvalidData(format!("column {col_idx} is not in this segment"))
+        })?;
         let seg_start = entry.offset as usize;
         let seg_end = seg_start + entry.size as usize;
         // Decompress the segment (Snappy-flagged) before parsing — the on-disk
@@ -2722,15 +2775,24 @@ impl ColumnarSSTable {
         let seg_bytes = self.read_segment_bytes(seg_start, seg_end, col_idx);
         let data = seg_bytes.as_ref();
         let null_bytes = self.num_rows.div_ceil(8);
-        if null_bytes + 2 > data.len() {
+        if self.num_rows == 0 {
             return Ok(Vec::new());
+        }
+        if data.len() < null_bytes + 2 * self.num_rows {
+            return Err(StorageError::InvalidData(format!(
+                "it holds {} bytes, fewer than its {} rows need",
+                data.len(),
+                self.num_rows
+            )));
         }
         let mut result = Vec::new();
         let mut pos = null_bytes;
         let _ = self.load_full_keys();
         for i in 0..self.num_rows {
             let Some((len, width)) = Self::spatial_prefix_read(data, pos) else {
-                break;
+                return Err(StorageError::InvalidData(format!(
+                    "it ends inside the length prefix of row {i}"
+                )));
             };
             // 🔴 每一行都要走过自己的字节 —— 包括墓碑行。此前墓碑行直接
             // `continue`、不前进 pos，段里第一个被删行之后的每个几何体都
@@ -2738,13 +2800,20 @@ impl ColumnarSSTable {
             // 还有合并重写（错值被永久写回）与空间索引的构建。
             pos += width;
             let is_null = (data[i / 8] >> (i % 8)) & 1 != 0;
-            if !is_null && len > 0 && pos + len <= data.len() && !self.row_map.is_deleted(i) {
-                if let Ok(geom) =
-                    bincode::deserialize::<crate::types::Geometry>(&data[pos..pos + len])
-                {
-                    let row_id = (self.row_map.key(i) & 0xFFFFFFFF) as RowId;
-                    result.push((row_id, geom));
-                }
+            if pos + len > data.len() {
+                return Err(StorageError::InvalidData(format!(
+                    "it ends inside the value of row {i}"
+                )));
+            }
+            if !is_null && len > 0 && !self.row_map.is_deleted(i) {
+                let geom = bincode::deserialize::<crate::types::Geometry>(&data[pos..pos + len])
+                    .map_err(|e| {
+                        StorageError::Corruption(format!(
+                            "the geometry of row {i} cannot be decoded: {e}"
+                        ))
+                    })?;
+                let row_id = (self.row_map.key(i) & 0xFFFFFFFF) as RowId;
+                result.push((row_id, geom));
             }
             pos += len;
         }

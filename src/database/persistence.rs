@@ -519,6 +519,10 @@ impl MoteDB {
             .lock()
             .map_err(|_| StorageError::Lock("Checkpoint mutex poisoned".into()))?;
 
+        // The first segment merge that was stopped (a value could not be
+        // read); reported once everything else has run.
+        let mut unmerged: Option<StorageError> = None;
+
         // Pause background compaction during vacuum.
         self.lsm_engine.pause_background_compaction();
 
@@ -590,7 +594,16 @@ impl MoteDB {
                 // 🔴 VACUUM 是显式的回收点: 整张表并成一段, 清掉墓碑和旧版本。
                 // sync_col_segment_to_sstables 自 0.18.7 起不再替调用方合并（查询
                 // 路径上重写整张表）, 所以合并在这里明做。
-                let _ = store.force_compact_all();
+                if let Err(e) = store.force_compact_all() {
+                    warn_log!(
+                        "[VACUUM] Segments of '{}' were not merged: {}",
+                        table_name,
+                        e
+                    );
+                    if unmerged.is_none() {
+                        unmerged = Some(e);
+                    }
+                }
                 drop(store);
                 self.sync_col_segment_to_sstables(&table_name);
                 // VACUUM is an explicit reclamation point: fsync the manifest
@@ -662,6 +675,11 @@ impl MoteDB {
         // 6. Return freed memory to the OS (cross-platform)
         trim_allocator();
 
+        // 🔴 0.18.7: 合并被中止的表在这里报出来。此前合并的错误被丢掉, VACUUM 对一张
+        // 读不出来值的表返回成功, 用户无从知道空间并没有回收。
+        if let Some(e) = unmerged {
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -868,7 +886,7 @@ impl MoteDB {
         for (table_name, store) in stores {
             // 🔴 小尾巴只合并尾巴, 不为它重写整张表（见 `compact_for_checkpoint`）
             if let Err(e) = store.compact_for_checkpoint() {
-                debug_log!(
+                warn_log!(
                     "[Flush] ColSegmentStore compaction failed for {}: {:?}",
                     table_name,
                     e
