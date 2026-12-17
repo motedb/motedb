@@ -710,8 +710,15 @@ impl TableSchema {
                 (ColumnType::Date, crate::types::Value::Timestamp(_)) => true,
                 // Legacy types
                 (ColumnType::Timestamp, crate::types::Value::Timestamp(_)) => true,
-                (ColumnType::Timestamp, crate::types::Value::Text(_)) => true, // ISO date string parsed at insert time
+                // 🔖 Same rule as DATE: the text has to be a timestamp. The
+                // flat Text arm accepted anything, and the encoders — which
+                // have no way to store a string — wrote `'…Z'`, `'…+08:00'`
+                // and `'not a timestamp'` alike as micros 0.
+                (ColumnType::Timestamp, crate::types::Value::Text(t)) => {
+                    crate::types::Timestamp::parse_iso(t.as_str()).is_some()
+                }
                 (ColumnType::Timestamp, crate::types::Value::Integer(_)) => true, // micros since epoch
+                (ColumnType::Timestamp, crate::types::Value::Date(_)) => true, // midnight UTC of that day
                 (ColumnType::Tensor(dim), crate::types::Value::Tensor(t)) => t.dimension() == *dim,
                 (ColumnType::Tensor(dim), crate::types::Value::Vector(v)) => v.len() == *dim,
 

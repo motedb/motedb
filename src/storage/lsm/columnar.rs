@@ -3208,6 +3208,67 @@ impl ColumnarSSTableBuilder {
         total
     }
 
+    /// Reject a row that a column buffer could not hold — before any buffer
+    /// is touched. An error from [`Self::add_values`] / [`Self::add_row`]
+    /// has to leave the builder exactly as it was: one builder serves a
+    /// whole flush batch, and a row that failed halfway (keys pushed, some
+    /// columns not) misaligned every row after it.
+    fn check_encodable(&self, row: &[Value]) -> Result<()> {
+        let unparseable = |column: &str, s: &str, what: &str| {
+            let shown: String = s.chars().take(64).collect();
+            StorageError::InvalidData(format!(
+                "{column} column cannot store the text '{shown}{dot}': not a {what}",
+                dot = if s.chars().count() > 64 { "…" } else { "" }
+            ))
+        };
+        for (tag, value) in self.column_tags.iter().zip(row.iter()) {
+            match (tag, value) {
+                (ColumnTypeTag::Text, Value::Text(t)) if t.as_str().len() > u32::MAX as usize => {
+                    return Err(StorageError::InvalidData(format!(
+                        "Text value of {} bytes exceeds the u32 length prefix",
+                        t.as_str().len()
+                    )));
+                }
+                (ColumnTypeTag::Blob, Value::Blob(b)) if b.len() > u32::MAX as usize => {
+                    return Err(StorageError::InvalidData(format!(
+                        "Blob value of {} bytes exceeds the u32 length prefix",
+                        b.len()
+                    )));
+                }
+                (ColumnTypeTag::Vector, Value::Vector(v)) if v.0.len() > u16::MAX as usize => {
+                    return Err(StorageError::InvalidData(format!(
+                        "vector dimension {} exceeds the 65535 storage limit",
+                        v.0.len()
+                    )));
+                }
+                (ColumnTypeTag::Vector, Value::Tensor(t))
+                    if t.as_f32().len() > u16::MAX as usize =>
+                {
+                    return Err(StorageError::InvalidData(format!(
+                        "tensor dimension {} exceeds the 65535 storage limit",
+                        t.as_f32().len()
+                    )));
+                }
+                // 🔴 The timestamp / date encoders have nowhere to put a
+                // string. The old defence parsed what it could and wrote 0
+                // for the rest, so a `'…Z'` literal that nobody had coerced
+                // turned into 1970-01-01 on disk. Rows are validated against
+                // the schema before they get here; whatever still arrives
+                // unparseable is refused.
+                (ColumnTypeTag::Timestamp, Value::Text(s))
+                    if crate::types::Timestamp::parse_iso(s).is_none() =>
+                {
+                    return Err(unparseable("TIMESTAMP", s, "timestamp"));
+                }
+                (ColumnTypeTag::Date, Value::Text(s)) if crate::types::Date::parse(s).is_none() => {
+                    return Err(unparseable("DATE", s, "date"));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     /// Add a row to the builder.
     ///
     /// `row_data` is the RawRow-encoded bytes. We parse it to extract per-column data.
@@ -3221,6 +3282,7 @@ impl ColumnarSSTableBuilder {
         deleted: bool,
         row: &[Value],
     ) -> Result<()> {
+        self.check_encodable(row)?;
         self.keys.push(key);
         self.index_key(key);
         self.timestamps.push(timestamp);
@@ -3282,17 +3344,19 @@ impl ColumnarSSTableBuilder {
                     buf.push(b);
                 }
                 ColumnTypeTag::Timestamp => {
-                    // 🔴 兜底强转（防御层）: 上游个别路径（如 INSERT OR
-                    // REPLACE 的 values_to_row_by_columns）漏掉 ISO 文本
-                    // 强转时，旧 `_ => 0` 把日期静默存成 1970-01-01。
-                    // 此处按列语义尽力解析; 解析不出才落 0。
+                    // 🔴 兜底强转（防御层）: Timestamp、整数微秒、DATE（当天
+                    // 零点）、ISO 文本。文本解析得出来才进得到这里
+                    // （check_encodable）；旧 `_ => 0` 把整数微秒和解析不出
+                    // 的文本一样存成 1970-01-01。
                     let ts = match value {
                         Value::Timestamp(t) => t.as_micros(),
                         Value::Null => i64::MIN,
                         Value::Text(s) => crate::types::Timestamp::parse_iso(s)
                             .map(|t| t.as_micros())
-                            .unwrap_or(0),
-                        _ => 0,
+                            .unwrap_or(i64::MIN),
+                        Value::Integer(us) => *us,
+                        Value::Date(d) => d.days() as i64 * 86_400_000_000,
+                        _ => i64::MIN,
                     };
                     buf.extend_from_slice(&ts.to_le_bytes());
                 }
@@ -3304,10 +3368,10 @@ impl ColumnarSSTableBuilder {
                         Value::Null => i64::MIN,
                         Value::Text(s) => crate::types::Date::parse(s)
                             .map(|d| d.days() as i64)
-                            .unwrap_or(0),
+                            .unwrap_or(i64::MIN),
                         Value::Timestamp(t) => t.as_micros().div_euclid(86_400_000_000),
                         Value::Integer(days) => *days,
-                        _ => 0,
+                        _ => i64::MIN,
                     };
                     buf.extend_from_slice(&d.to_le_bytes());
                 }
@@ -3367,7 +3431,7 @@ impl ColumnarSSTableBuilder {
                             }
                         }
                         Value::Tensor(t) => {
-                            let floats = t.to_f32();
+                            let floats = t.as_f32();
                             if floats.len() > u16::MAX as usize {
                                 return Err(StorageError::InvalidData(format!(
                                     "tensor dimension {} exceeds the 65535 storage limit",
@@ -3375,7 +3439,7 @@ impl ColumnarSSTableBuilder {
                                 )));
                             }
                             buf.extend_from_slice(&(floats.len() as u16).to_le_bytes());
-                            for f in &floats {
+                            for f in floats {
                                 buf.extend_from_slice(&f.to_le_bytes());
                             }
                         }
@@ -3492,6 +3556,7 @@ impl ColumnarSSTableBuilder {
 
         // Decode the row to extract each column's value
         let row: Vec<Value> = row_format::decode(row_data, col_types)?;
+        self.check_encodable(&row)?;
 
         self.keys.push(key);
         self.index_key(key);
@@ -3542,17 +3607,16 @@ impl ColumnarSSTableBuilder {
                     buf.push(b);
                 }
                 ColumnTypeTag::Timestamp => {
-                    // 🔴 兜底强转（防御层）: 上游个别路径（如 INSERT OR
-                    // REPLACE 的 values_to_row_by_columns）漏掉 ISO 文本
-                    // 强转时，旧 `_ => 0` 把日期静默存成 1970-01-01。
-                    // 此处按列语义尽力解析; 解析不出才落 0。
+                    // 见 add_values 的同名臂: check_encodable 保证了文本解析得出来。
                     let ts = match value {
                         Value::Timestamp(t) => t.as_micros(),
                         Value::Null => i64::MIN,
                         Value::Text(s) => crate::types::Timestamp::parse_iso(s)
                             .map(|t| t.as_micros())
-                            .unwrap_or(0),
-                        _ => 0,
+                            .unwrap_or(i64::MIN),
+                        Value::Integer(us) => *us,
+                        Value::Date(d) => d.days() as i64 * 86_400_000_000,
+                        _ => i64::MIN,
                     };
                     buf.extend_from_slice(&ts.to_le_bytes());
                 }
@@ -3564,10 +3628,10 @@ impl ColumnarSSTableBuilder {
                         Value::Null => i64::MIN,
                         Value::Text(s) => crate::types::Date::parse(s)
                             .map(|d| d.days() as i64)
-                            .unwrap_or(0),
+                            .unwrap_or(i64::MIN),
                         Value::Timestamp(t) => t.as_micros().div_euclid(86_400_000_000),
                         Value::Integer(days) => *days,
-                        _ => 0,
+                        _ => i64::MIN,
                     };
                     buf.extend_from_slice(&d.to_le_bytes());
                 }

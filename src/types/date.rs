@@ -27,24 +27,7 @@ impl Date {
     pub fn parse(s: &str) -> Option<Self> {
         let s = s.trim();
         let date_part = s.split(['T', ' ']).next()?;
-        let mut it = date_part.split('-');
-        let y: i32 = it.next()?.parse().ok()?;
-        let m: i32 = it.next()?.parse().ok()?;
-        let d: i32 = it.next()?.parse().ok()?;
-        if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
-            return None;
-        }
-        // 🔒 Per-month day validation via calendar round-trip: `2024-02-30`
-        // and `2024-04-31` used to pass the flat 1..=31 gate (then silently
-        // normalized to Mar 1 / May 1 by days_from_civil). A real calendar
-        // date survives civil_from_days(days_from_civil(y, m, d)) unchanged.
-        let (ry, rm, rd) = civil_from_days(days_from_civil(y, m, d));
-        if (ry, rm, rd) != (y, m, d) {
-            return None;
-        }
-        Some(Self {
-            days: days_from_civil(y, m, d),
-        })
+        parse_date_part(date_part)
     }
 
     /// Render as `YYYY-MM-DD` (proleptic Gregorian).
@@ -78,6 +61,43 @@ impl std::fmt::Display for Date {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.to_iso())
     }
+}
+
+/// `YYYY-MM-DD` — the inverse of [`Date::to_iso`], shared with the
+/// TIMESTAMP parser. Month and day may be written with one or two digits,
+/// the year with up to six (`to_iso` does not pad beyond four), nothing
+/// else is allowed: `2026-03-15-07`, `+2026-03-15` and `2026-03-15x` are
+/// not dates.
+pub(crate) fn parse_date_part(s: &str) -> Option<Date> {
+    let mut it = s.split('-');
+    let year = it.next()?;
+    let month = it.next()?;
+    let day = it.next()?;
+    if it.next().is_some() || !is_digits(year, 6) || !is_digits(month, 2) || !is_digits(day, 2) {
+        return None;
+    }
+    let y: i32 = year.parse().ok()?;
+    let m: i32 = month.parse().ok()?;
+    let d: i32 = day.parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    // 🔒 Per-month day validation via calendar round-trip: `2024-02-30`
+    // and `2024-04-31` used to pass the flat 1..=31 gate (then silently
+    // normalized to Mar 1 / May 1 by days_from_civil). A real calendar
+    // date survives civil_from_days(days_from_civil(y, m, d)) unchanged.
+    let (ry, rm, rd) = civil_from_days(days_from_civil(y, m, d));
+    if (ry, rm, rd) != (y, m, d) {
+        return None;
+    }
+    Some(Date {
+        days: days_from_civil(y, m, d),
+    })
+}
+
+/// 1 to `max` ASCII digits — no sign, no padding beyond the width.
+pub(crate) fn is_digits(s: &str, max: usize) -> bool {
+    !s.is_empty() && s.len() <= max && s.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Howard Hinnant's `days_from_civil` — O(1), no leap-year loops.
