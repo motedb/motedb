@@ -1601,6 +1601,41 @@ pub struct ColumnarSSTable {
     /// ~16KB block of keys. Caching the last 4 blocks covers 8K rows — enough
     /// for sequential PK scans. Total memory: 4 × 16KB = 64KB (FIXED).
     key_block_cache: parking_lot::Mutex<KeyBlockCache>,
+    /// 🚀 The flag byte and null bitmap of each column of a lazily loaded file
+    /// (over 8 MiB), read by the first point read of that column and kept. A
+    /// point read of a fixed column was three reads of the file — the flag,
+    /// the null bit, the value — and the first two are the same bytes for
+    /// every row. Kept per column actually read by a point query: a null
+    /// bitmap is one bit per row, 1/64 of the column's values.
+    column_heads: parking_lot::Mutex<Vec<Option<Arc<Vec<u8>>>>>,
+}
+
+/// The flag byte and null bitmap of one column, as a point reader needs them:
+/// inside the loaded file, or read once from a lazily loaded one. Starts with
+/// the flag; for a vector column the dimension follows the bitmap.
+pub(crate) enum ColumnHead<'a> {
+    Loaded(&'a [u8]),
+    Kept(Arc<Vec<u8>>),
+}
+
+impl ColumnHead<'_> {
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Loaded(bytes) => bytes,
+            Self::Kept(bytes) => bytes,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn flag(&self) -> u8 {
+        self.as_bytes()[0]
+    }
+
+    #[inline]
+    pub(crate) fn is_null(&self, row_idx: usize) -> bool {
+        (self.as_bytes()[1 + row_idx / 8] >> (row_idx % 8)) & 1 != 0
+    }
 }
 
 /// Tiny LRU for key blocks (4 entries, 64KB total).
@@ -1957,6 +1992,7 @@ impl ColumnarSSTable {
             column_tags,
             num_rows,
             key_block_cache: parking_lot::Mutex::new(KeyBlockCache::new()),
+            column_heads: parking_lot::Mutex::new(vec![None; num_columns]),
         })
     }
 
@@ -2265,6 +2301,72 @@ impl ColumnarSSTable {
         Ok(result)
     }
 
+    /// The flag byte and null bitmap of column `col_idx` (and, for a vector
+    /// column, its dimension), inside the column's own entry. From the loaded
+    /// file, or read once and kept — see `column_heads`.
+    pub(crate) fn column_head(&self, col_idx: usize) -> Result<ColumnHead<'_>> {
+        let entry = self
+            .column_index
+            .get(col_idx)
+            .ok_or_else(|| StorageError::InvalidData("column out of range".into()))?;
+        let seg_start = entry.offset as usize;
+        let seg_end = seg_start + entry.size as usize;
+        let null_bytes = self.num_rows.div_ceil(8);
+        let is_vector = matches!(self.column_tags.get(col_idx), Some(ColumnTypeTag::Vector));
+        let len = 1 + null_bytes + if is_vector { 2 } else { 0 };
+        if seg_start + len > seg_end {
+            return Err(self.column_too_short(col_idx));
+        }
+        if !self.file_data.is_empty() {
+            return Ok(ColumnHead::Loaded(
+                &self.file_data[seg_start..seg_start + len],
+            ));
+        }
+        if let Some(kept) = self
+            .column_heads
+            .lock()
+            .get(col_idx)
+            .and_then(|h| h.clone())
+        {
+            return Ok(ColumnHead::Kept(kept));
+        }
+        // Read without the lock: a concurrent reader of the same column does
+        // the same read once; whoever is second keeps the first one's bytes.
+        let mut buf = vec![0u8; len];
+        self.read_raw(seg_start, &mut buf)
+            .map_err(|_| self.column_too_short(col_idx))?;
+        if buf[0] != 0 {
+            // Compressed: the point readers do not read this column by offset,
+            // so there is nothing to keep.
+            return Ok(ColumnHead::Kept(Arc::new(buf)));
+        }
+        let mut heads = self.column_heads.lock();
+        let kept = match heads.get_mut(col_idx) {
+            Some(slot) => slot.get_or_insert(Arc::new(buf)).clone(),
+            None => Arc::new(buf),
+        };
+        Ok(ColumnHead::Kept(kept))
+    }
+
+    /// Bytes held by the kept column heads (see `column_heads`). Counted with
+    /// the segment's decoded columns against the cache budget.
+    pub(crate) fn column_head_bytes(&self) -> usize {
+        self.column_heads
+            .lock()
+            .iter()
+            .flatten()
+            .map(|head| head.len())
+            .sum()
+    }
+
+    /// Drop the kept column heads; the next point read of a column reads its
+    /// head again (one read).
+    pub(crate) fn clear_column_heads(&self) {
+        for head in self.column_heads.lock().iter_mut() {
+            *head = None;
+        }
+    }
+
     /// Read a single fixed-width column value at a specific row index WITHOUT
     /// decoding the entire column segment. This is the O(1) point-read path —
     /// it seeks directly to the row's byte offset and reads 8 bytes. Avoids the
@@ -2290,14 +2392,10 @@ impl ColumnarSSTable {
         let seg_start = entry.offset as usize;
         let seg_end = seg_start + entry.size as usize;
 
-        // Read the flag byte first.
-        let flag = if !self.file_data.is_empty() {
-            self.file_data[seg_start]
-        } else {
-            let mut buf = [0u8; 1];
-            self.read_raw(seg_start, &mut buf)?;
-            buf[0]
-        };
+        // The flag byte and the null bitmap come together (kept for a lazily
+        // loaded file): one read per column, not two per value.
+        let head = self.column_head(col_idx)?;
+        let flag = head.flag();
 
         // 🔑 BUG FIX: 任何压缩格式（flag ≥ 1）的 segment 不能做 O(1) 字节读。
         // 旧代码把 file_data 检查放在 flag 检查之前，导致 compact 模式（flag=3）
@@ -2323,16 +2421,7 @@ impl ColumnarSSTable {
             return Err(self.column_too_short(col_idx));
         }
 
-        // Read null bitmap byte.
-        let null_byte = if !self.file_data.is_empty() {
-            self.file_data[null_offset]
-        } else {
-            let mut buf = [0u8; 1];
-            self.read_raw(null_offset, &mut buf)?;
-            buf[0]
-        };
-
-        if (null_byte >> (row_idx % 8)) & 1 != 0 {
+        if head.is_null(row_idx) {
             return Ok(None); // NULL
         }
 
@@ -2429,23 +2518,20 @@ impl ColumnarSSTable {
         let null_bytes = self.num_rows.div_ceil(8);
         let seg_start = entry.offset as usize;
         let seg_end = seg_start + entry.size as usize;
-        let flag = self.read_bytes_at(seg_start, 1)?[0];
-        if flag != 0 {
+        // Flag, null bitmap and dimension — inside this column's entry; then
+        // just this row's floats.
+        let data_start = seg_start + 1;
+        let head = self.column_head(col_idx)?;
+        if head.flag() != 0 {
             return Err(StorageError::InvalidData(
                 "compressed segment — use full-column decode".into(),
             ));
         }
-        // Header (null bitmap + dim), then just this row's floats — inside
-        // this column's entry, never the next column's bytes.
-        let data_start = seg_start + 1;
-        if data_start + null_bytes + 2 > seg_end {
-            return Err(self.column_too_short(col_idx));
-        }
-        let head = self.read_bytes_at(data_start, null_bytes + 2)?;
-        if (head[row_idx / 8] >> (row_idx % 8)) & 1 != 0 {
+        if head.is_null(row_idx) {
             return Ok(None);
         }
-        let dim = u16::from_le_bytes([head[null_bytes], head[null_bytes + 1]]) as usize;
+        let bytes = head.as_bytes();
+        let dim = u16::from_le_bytes([bytes[1 + null_bytes], bytes[2 + null_bytes]]) as usize;
         if dim == 0 {
             return Ok(None);
         }
@@ -2470,21 +2556,20 @@ impl ColumnarSSTable {
     /// （[`crate::storage::col_segment::ColSegmentStore::vector_live_bounds`]）按"新写入
     /// 的条目最多遮蔽同样多的旧条目"去扣。
     pub fn count_non_null_live(&self, col_idx: usize) -> Option<usize> {
-        let entry = self.column_index.get(col_idx)?;
+        self.column_index.get(col_idx)?;
         if self.num_rows == 0 {
             return Some(0);
         }
-        let null_bytes = self.num_rows.div_ceil(8);
-        if 1 + null_bytes > entry.size as usize {
+        if matches!(self.column_tags.get(col_idx), Some(ColumnTypeTag::Vector)) {
+            // a vector column's head carries its dimension: a layout that
+            // does not hold is a column that cannot be read
+            self.check_vector_column_layout(col_idx).ok()?;
+        }
+        let head = self.column_head(col_idx).ok()?;
+        if head.flag() != 0 {
             return None;
         }
-        let head = self
-            .read_bytes_at(entry.offset as usize, 1 + null_bytes)
-            .ok()?;
-        if head[0] != 0 {
-            return None;
-        }
-        let nulls = &head[1..];
+        let nulls = &head.as_bytes()[1..];
         let deleted = self.row_map.deleted_bitmap.as_deref();
         let full_bytes = self.num_rows / 8;
         let mut count = 0usize;
@@ -2589,13 +2674,8 @@ impl ColumnarSSTable {
         // bug as read_fixed_i64_at: compressed segments (flag ≥ 1) can't be
         // read by raw byte offsets. Fall back to full-column decode.
         let seg_start = entry.offset as usize;
-        let flag = if !self.file_data.is_empty() {
-            self.file_data.get(seg_start).copied().unwrap_or(0)
-        } else {
-            let mut buf = [0u8; 1];
-            self.read_raw(seg_start, &mut buf)?;
-            buf[0]
-        };
+        let head = self.column_head(col_idx)?;
+        let flag = head.flag();
         if flag >= 1 {
             return Err(StorageError::InvalidData(
                 "compressed segment — use full-column decode".into(),
@@ -2622,14 +2702,7 @@ impl ColumnarSSTable {
         if null_off >= seg_end {
             return Err(self.column_too_short(col_idx));
         }
-        let null_byte = if !self.file_data.is_empty() {
-            self.file_data[null_off]
-        } else {
-            let mut buf = [0u8; 1];
-            self.read_raw(null_off, &mut buf)?;
-            buf[0]
-        };
-        if (null_byte >> (row_idx % 8)) & 1 != 0 {
+        if head.is_null(row_idx) {
             return Ok(None); // NULL
         }
 

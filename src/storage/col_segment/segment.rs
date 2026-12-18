@@ -204,6 +204,7 @@ impl Segment {
     /// Clear the column decode cache to free memory (call after bulk operations).
     pub fn clear_cache(&self) {
         self.col_cache.lock().clear();
+        self.sst.clear_column_heads();
         // 🚀 Keep text_page_cache: it's tiny (~40KB/segment) and provides
         // critical cross-query locality for point queries. Clearing it on
         // every 4096th query (POINT_QUERY_EVICT_INTERVAL) caused text column
@@ -214,12 +215,13 @@ impl Segment {
     pub fn clear_all_caches(&self) {
         self.col_cache.lock().clear();
         self.text_page_cache.lock().clear();
+        self.sst.clear_column_heads();
     }
 
     /// Decoded bytes currently held in this segment's col_cache (excluding the
     /// tiny text_page_cache). Used by the store to enforce a total budget.
     pub fn cached_col_bytes(&self) -> usize {
-        self.col_cache.lock().bytes()
+        self.col_cache.lock().bytes() + self.sst.column_head_bytes()
     }
 
     /// (vector_bytes, other_bytes) split of the col_cache. The store enforces
@@ -895,22 +897,13 @@ impl Segment {
         let num_rows = self.sst.num_rows;
         let null_bytes = num_rows.div_ceil(8);
 
-        // 🔑 Check if the text column is Snappy-compressed (flag=1).
-        // If so, the page-level cache can't read raw offsets from the file —
-        // the data is compressed. Fall back to full-column decode via col_cache.
-        let flag = if !self.sst.file_data.is_empty() {
-            self.sst
-                .file_data
-                .get(entry.offset as usize)
-                .copied()
-                .unwrap_or(0)
-        } else {
-            let mut buf = [0u8; 1];
-            if self.sst.read_raw(entry.offset as usize, &mut buf).is_err() {
-                return Err(unreadable("its first byte is outside the file"));
-            }
-            buf[0]
-        };
+        // The flag byte (with the null bitmap, kept for a lazily loaded file)
+        // says whether the page-level reader may read raw offsets here.
+        let head = self
+            .sst
+            .column_head(col_idx)
+            .map_err(|e| unreadable(&e.to_string()))?;
+        let flag = head.flag();
         // 🔑 ANY compressed format (flag ≥ 1: Snappy=1, zstd=2, page-zstd=3)
         // can't serve raw-offset page reads — the bytes at these offsets are
         // compressed. The old code only checked flag == 1, so compact mode
@@ -948,21 +941,7 @@ impl Segment {
             return Err(unreadable("it holds fewer bytes than its rows need"));
         }
 
-        // Null check: read 1 byte for this row's null bit.
-        let null_off = data_base + row_idx / 8;
-        let null_byte = if !self.sst.file_data.is_empty() {
-            let Some(&b) = self.sst.file_data.get(null_off) else {
-                return Err(unreadable("its null bitmap is outside the file"));
-            };
-            b
-        } else {
-            let mut buf = [0u8; 1];
-            if self.sst.read_raw(null_off, &mut buf).is_err() {
-                return Err(unreadable("its null bitmap cannot be read"));
-            }
-            buf[0]
-        };
-        if (null_byte >> (row_idx % 8)) & 1 != 0 {
+        if head.is_null(row_idx) {
             return Ok(None); // NULL
         }
 
