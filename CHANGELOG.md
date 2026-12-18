@@ -2,6 +2,161 @@
 
 ## [0.18.7] — 开发中
 
+### 🔴 打不开的段文件: 行无声地消失, 表照常读写
+
+段文件打不开的时候（头部 / 页脚不是写入器写的样子、字节解不开、读文件出错）, 恢复时
+`recover_from_disk` 一句 `let Ok(seg) = Segment::open(..) else { continue }` 把它跳过:
+没有日志, 没有报告, 清单里它还活着, 文件原样留着。表里少了那一段的行, 其它一切照常。
+
+已发布的 0.18.6 上（探针, 默认配置; 把页脚里的行号表偏移改成文件长度的 4 倍）: 300 行的
+表重开之后 `SELECT COUNT(*) FROM t` 是 0, `doctor()` 的 `table.t.layout` 是 PASS
+（`storage_records=0 … segments=0`）。之后:
+
+- `INSERT INTO t VALUES (7, 77)`（7 在打不开的那一段里）被接受。把文件改回去再重开:
+  `SELECT * FROM t WHERE id = 7` 是 `(7, 77)`, `COUNT(*)` 是 300 —— 原来那一行被新行
+  顶掉了, 没有任何报错
+- `ALTER TABLE t ADD COLUMN d INT DEFAULT 7` 成功。文件改回去再重开:
+  `SELECT id, a, d FROM t WHERE id = 3` 是 `(3, 10003, NULL)`, `SELECT COUNT(*) FROM t`
+  是 0, 按键查、按索引查都有行
+- `CREATE INDEX` 在一张看着是空的表上建成功, `VACUUM` 成功
+- `DROP TABLE t` 之后 `columnar_ms/t/0000000001.sst` 还在目录里
+- 共享只读打开（`open_shared_readonly`）对文件不在的库报 "segment files disagree with
+  manifest … open read-write once to repair" —— 以写模式打开修不回来
+
+修复（`src/storage/col_segment/store.rs`、`src/database/doctor.rs`）:
+
+- 打不开的段记在表上: 段号、读取器给的原因, 两种情况 —— 文件在但打不开; 清单里有但
+  文件不在。打开时每个写一条警告
+- `doctor()` 新增 `table.<表>.segments`（FAIL）: 文件、原因、后果、怎么办。健康的库里
+  没有这一项
+- **文件在但打不开**: 表不收新行 —— `INSERT` / `UPDATE` / `DELETE` 报
+  `table 't': segment 0000000001.sst cannot be opened (…) — its rows are not loaded, and
+  a write would leave them out until the file is restored, or removed to give them up`。
+  四种 `CREATE INDEX`（列、向量、全文、空间）与 `ALTER TABLE … ADD COLUMN` 同样报错:
+  这时建出来的索引、加上的列都不认识那一段的行。被拒绝的建索引什么都不留下 —— 内存里、
+  登记项里、盘上的空索引都带走, 文件放回去之后同名再建就行。`CREATE TEXT INDEX` 的
+  回填失败本来就不收尾（`new_text_index` 之后一句 `?`, 空的、没登记的索引留在内存和盘
+  上）; 拒绝让这条路走通之后测试里暴露出来 —— 文件放回去、同名再建, 报 "already
+  exists"。现在回填失败的索引整体带走。忘记行的合并（`VACUUM`、会重写整张表的那种
+  checkpoint 与查询合并、ADD COLUMN 的回填）一进来就报错, 什么都不写; 只并尾巴的合并
+  照常 —— 它留着墓碑, 不忘记任何东西。查询入口不再对这样的表每条查询试一次合并、记一条
+  警告
+- WAL 重放不受这个限制: 损坏之前提交、还在 WAL 里的行照常落表
+- 文件和清单都不动: 关库、把文件从备份放回去、重开, 行都在, 表照常收新行
+- **文件不在**: 只报告（FAIL, 之后每次打开都报）, 表照常读写。共享只读打开照旧拒绝,
+  报错改成说出是哪张表的哪个段文件不在了
+- `DROP TABLE` 把目录里所有 `.sst` 带走, 不只是加载成功的那些
+
+行为变化: 有一段打不开的表从"照常读写"变成只读, `doctor()` 报 FAIL。0.18.6 上已经处于
+这种状态的库, 升级后第一次写这张表就会看到这个错误 —— 那些行此前一直是看不见的。
+
+回归: `tests/test_segment_file_damage.rs`（0.18.6 上各停在）:
+
+- `a_table_with_a_segment_that_cannot_be_opened_takes_no_new_rows_and_forgets_nothing`
+  （"doctor does not report `table.t.segments`"）
+- `an_insert_of_a_key_that_lives_in_a_damaged_segment_does_not_replace_the_row`
+  （"INSERT of a key that is in the damaged segment succeeded on a table with a segment
+  that cannot be opened"）
+- `a_merge_does_not_forget_a_delete_a_row_in_a_damaged_segment_still_needs`
+  （"VACUUM succeeded = true"）。0.18.6 的这次合并没有让删掉的 5 行回来（墓碑留在了
+  新段里）; 拒绝它的理由是合并没有读到那一段的版本 —— 这一条守的是"报错、不写、
+  文件放回去之后删掉的还是删掉的"
+- `a_segment_whose_file_is_removed_is_reported_and_the_table_writes_again`、
+  `committed_wal_rows_are_replayed_into_a_table_with_a_damaged_segment`
+  （都是 "doctor does not report …"）
+- `drop_table_removes_a_segment_file_it_cannot_open`
+  （"DROP TABLE left …/columnar_ms/t/0000000001.sst behind"）
+- `a_shared_read_only_open_names_the_table_and_the_segment`（0.18.6 上是下面那个 panic）
+- `no_index_is_built_over_a_table_with_a_damaged_segment`
+  （"CREATE TEXT INDEX succeeded on a table with a segment that cannot be opened"）
+
+### 🔴 段文件的头部、页脚和类型标签没有人看: 打开数据库时 panic, 或整个进程中止
+
+`ColumnarSSTable::open` 此前只看魔数和版本号。头部里的列数、列的类型标签, 页脚里的行号表
+偏移, 拿来就用。
+
+已发布的 0.18.6 上:
+
+- 头部说这张表有 5000 列（列数在头部的第 12–13 字节）: `Database::open` 在
+  `src/storage/lsm/columnar.rs:1734` panic —— `range end index 80144 out of range for
+  slice of length 14822`（列索引按 5000 × 16 字节切片）。共享只读打开是同一个 panic
+- 第 3 列的类型标签改成 200: `std::mem::transmute` 把它变成一个不存在的 `ColumnTypeTag`。
+  debug 构建里是 `trying to construct an enum from an invalid value 0xc8` —— 进程直接
+  中止（不 unwind, 测试进程里排在它后面的用例都不再运行）; release 构建里是未定义行为
+- 页脚说行号表在文件外面: 不 panic, 那一段被静默跳过（上一节）
+
+修复（`src/storage/lsm/columnar.rs`）: 打开段时核对 —— 列数不超过头部放得下的 128 个;
+用到的每个类型标签都是写入器会写的（`ColumnTypeTag::from_byte`, 取代 `transmute`）;
+列索引（头部之后）和行号表（列索引之后; 键、时间戳、删除位图都在页脚之前）都在文件里。
+对不上的段打不开, 走上一节那条路: `doctor()` 报告、表只读、文件留着。
+
+回归: `a_header_that_describes_more_columns_than_it_holds_is_an_error_not_a_crash`（上面
+那个 panic）、`an_unknown_column_type_tag_is_not_turned_into_a_column`（上面那个中止）、
+`a_row_map_outside_the_file_is_an_error_not_a_crash`（0.18.6 上 "doctor does not report
+`table.t.segments`"）。
+
+### 读段文件时的四处: 解压失败当成功、点读越过本列的条目、向量列的维数、没有索引的向量近邻返回 0 行
+
+- **解压失败当成功**。`decompress_segment` 对 Snappy / zstd 解不开的字节、比页表短的分页
+  块、比自己的空值位图短的编码列、不认识的压缩标志, 一律把剩下的字节原样交给解码器。
+  现在 `decompress_payload` 每一种都报错, 错误里说是哪种编码（`its bytes are flagged 2
+  (zstd) but do not decode: …`、`it is a paged block of N bytes, fewer than its page table
+  needs`）。0.18.6 上空间列的 Snappy 流被截断之后
+  `SELECT id FROM p WHERE ST_KNN_3D(loc, 0, 0, 0, 5)` 返回 `[]`, 照常成功; 压缩模式的
+  文本列 zstd 帧头坏了之后 `VACUUM` 成功（把这一列写成 NULL —— 上一批已经让它中止, 但
+  报的原因是误导人的 "Text segment too short"）
+- **点读越过本列的条目**。`read_fixed_i64_at`、`read_text_at`、`read_vector_at` 和
+  `read_text_paged` 只按整个文件划界: 列索引项短了一截的列, 之后的读落进邻列的字节里。
+  0.18.6 上把 `b` 列的条目挪到 `c` 列数据的前 10 个字节: `SELECT a, b, c FROM t WHERE
+  id = 0` 的 `b` 是 `Integer(0)`（`c` 的空值位图）。现在这几种读只在本列自己的条目里取:
+  越界是错误（`column 2 holds 10 bytes, fewer than its 300 rows need`）, `SELECT` 里是
+  NULL, 其它列照常
+- **向量列的维数**。`read_vector_segment` 读出维数就 `vec![0f32; 行数 × 维数]` —— 维数
+  存在数据里, 没有校验和, 一个改坏的维数能换来一次巨大的分配。现在先按维数核对条目的
+  长度, 再分配
+- **没有索引的向量近邻**。`ORDER BY emb <-> …` 的逐段扫描遇到维数和查询不一样的段只是
+  跳过它。0.18.6 上把维数改成 65535:
+  `SELECT id FROM v ORDER BY emb <-> [0.0, 0.0, 0.0, 1.0] LIMIT 3` 返回 `[]`, 照常成功。
+  现在每一段先过一遍上面的核对（O(1), 只读列头）, 报
+  `the vector column 'emb' of table 'v' cannot be read: …`
+
+公开 API: 新增 `ColumnarSSTable::check_vector_column_layout`。回归（0.18.6 上各停在）:
+`a_compressed_text_column_that_does_not_decompress_is_not_read_as_strings`（"VACUUM
+succeeded on a column it cannot decode"）、`a_short_integer_column_is_not_read_from_the_next_column`
+（"column b read the bytes of its neighbour: Integer(0)"）、
+`a_short_text_column_is_not_read_beyond_its_entry`（"column s read the bytes of its
+neighbour: Text(ArcString("first-0"))" —— 条目之外的字节, 这里碰巧还是原值）、
+`a_vector_column_with_a_corrupt_dimension_is_not_read_as_zero_vectors`（"KNN answered []
+from a column whose dimension nobody wrote"）、
+`a_spatial_column_whose_compressed_bytes_are_cut_is_not_read_as_geometries`（"ST_KNN_3D
+answered [] from bytes that are not geometries"; 上一批的修复已经让它报错, 这一条是守卫）。
+
+### 按行号取行快了: 大段上每一列的标志和空值位图只读一次
+
+没有整个读进内存的段（大于 8 MiB）上, 点读每取一个值读三次文件: 列的压缩标志 1 个
+字节、这一行的空值位 1 个字节、值本身。前两次对同一列的每一行读的都是同样的字节。
+`read_fixed_i64_at`、`read_text_at`、`read_vector_at`、`read_text_paged` 四处都是。
+
+修复（`src/storage/lsm/columnar.rs`）: `ColumnarSSTable::column_head` —— 标志加空值位图
+（向量列再加 2 个字节的维数）, 第一次点读这一列时读一次、留在段上; 整个读进内存的小
+文件照旧直接切片; 压缩列不留（点读不走它）。一个列头是每行 1 位, 是这一列的值的
+1/64; 计入段的缓存字节数（`cached_col_bytes`）, 跟着缓存一起清。
+
+实测（release, Apple M4; 机器上还有别的程序在跑; 两个构建背靠背交替各跑 3 遍）:
+
+- 100 万行 4 列（2 个 INT、1 个 FLOAT、1 个 TEXT）并成的一个大段上, `store.get()` 按
+  2,000 个随机键取行: 每遍 17 轮取最好, 12.5–12.8 ms → 8.2–8.4 ms —— 一行 6.2–6.4 µs →
+  4.1–4.2 µs, 1.55 倍。整表在内存里的 21 个小段上两种构建相同（一行 0.7 µs）
+- SQL 层, docs/07 的两张表重测（两个构建交替各 2 遍取最好）: 30 万行上
+  `WHERE n BETWEEN 5000 AND 5010`（110 行）0.41 → 0.19 ms, `n < 5`（50 行）0.20 →
+  0.09 ms, `n > 29990`（90 行）0.34 → 0.16 ms; 100 万行上 `WHERE n = 3`（200 行）
+  1.02 → 0.62 ms, `n BETWEEN 3 AND 5`（600 行）2.6 → 1.3 ms。走扫描的语句两种构建
+  相差不到 7%（噪声）
+
+规划器的常数没有动（按一行 5 µs 估、再乘 1.5 的余量）: 走索引的查询更快了, 扫描接管
+的那条线没有变。性能改动, 没有新的回归用例; 读路径由 `test_segment_file_damage`、
+`test_unreadable_column`、`test_col_segment_fastpaths` 等守着。
+
 ### 🔴 合并 / 压缩把读不出来的值写成 NULL: 一次 checkpoint 就是一列的永久丢失
 
 合并（checkpoint、`VACUUM`、自动压缩、`ALTER TABLE ADD COLUMN` 的回填都走它）是把旧段的
@@ -107,18 +262,20 @@ panic）。
 - B-tree 范围扫描验证着提前停: 叶页按序链接时, 第一个键已经大于上界的页之后不再读;
   链接乱了就照旧读到末尾
 
-实测（release, Apple M4; 机器上还有别的程序在跑, 每条 15 次取最好; docs/07 有完整的表）:
+实测（release, Apple M4; 机器上还有别的程序在跑, 每条 15 次取最好; docs/07 有完整的表。
+"现在"一列里走索引的几行按"按行号取行快了"一节之后的源码重测过, 那一处之前是
+0.41–0.44 / 0.34 / 0.19 / 2.4 ms）:
 
 | 表 | 查询 | 行数 | 没有索引 | 有索引, 0.18.6 | 有索引, 现在 |
 |---|---|---|---|---|---|
-| 30 万行; `n` 3 万个值 | `WHERE n BETWEEN 5000 AND 5010` | 110 | 2.0 ms | 1.9 ms | 0.41 ms |
-| 同上 | `WHERE n >= 5000 AND n <= 5010` | 110 | 1.9 ms | 1.9 ms | 0.44 ms |
-| 同上 | `SELECT * … WHERE n BETWEEN 5000 AND 5010` | 110 | 2.0 ms | 1.8 ms | 0.40 ms |
-| 同上 | `WHERE n BETWEEN 5000 AND 5010 AND f > 300` | 11 | 1.9 ms | 1.8 ms | 0.41 ms |
-| 同上 | `WHERE n > 29990` | 90 | 1.2 ms | 1.2 ms | 0.34 ms |
-| 同上 | `WHERE n < 5` | 50 | 1.2 ms | 1.3 ms | 0.19 ms |
+| 30 万行; `n` 3 万个值 | `WHERE n BETWEEN 5000 AND 5010` | 110 | 2.0 ms | 1.9 ms | 0.19 ms |
+| 同上 | `WHERE n >= 5000 AND n <= 5010` | 110 | 1.9 ms | 1.9 ms | 0.21 ms |
+| 同上 | `SELECT * … WHERE n BETWEEN 5000 AND 5010` | 110 | 2.0 ms | 1.8 ms | 0.18 ms |
+| 同上 | `WHERE n BETWEEN 5000 AND 5010 AND f > 300` | 11 | 1.9 ms | 1.8 ms | 0.20 ms |
+| 同上 | `WHERE n > 29990` | 90 | 1.2 ms | 1.2 ms | 0.16 ms |
+| 同上 | `WHERE n < 5` | 50 | 1.2 ms | 1.3 ms | 0.09 ms |
 | 同上 | `WHERE cat >= 'c500' AND cat < 'c501'` | 300 | 2.3 ms | 2.1 ms | 2.3 ms —— 超过取舍线, 走扫描 |
-| 100 万行; `n` 5,000 个值 | `WHERE n BETWEEN 3 AND 5` | 600 | 6.7 ms | 6.3 ms | 2.4 ms |
+| 100 万行; `n` 5,000 个值 | `WHERE n BETWEEN 3 AND 5` | 600 | 6.7 ms | 6.3 ms | 1.3 ms |
 | 同上 | `WHERE n BETWEEN 500 AND 510` | 2,200 | 7.0 ms | 6.3 ms | 6.3 ms —— 超过取舍线, 走扫描 |
 
 `COUNT(*) … WHERE n BETWEEN …` 仍走聚合路径扫表（没有变）。回归:
@@ -1392,7 +1549,7 @@ ThreadSanitizer（nightly，`-Zsanitizer=thread`）下 8 个线程同时做第�
 本轮的每个修复都先在未修改的 0.18.6（`240a91d`，即已发布的 v0.18.6）上复现、后修复;
 例外有两类: "自己引入、又修掉的那几处"是这一轮的改动引出来的，见对应的小节; 上面
 key / 时间戳数组那一处的证据是 ThreadSanitizer 在单元测试这一层的报告（引擎一层没有观测
-到），不是一条失败的用例。30 个新回归
+到），不是一条失败的用例。31 个新回归
 套件在 0.18.6 上都有失败的用例，修复后两种模式下全部通过。括号里是 0.18.6 上的通过数 /
 用例数（两种模式相同）:
 
@@ -1488,6 +1645,15 @@ key / 时间戳数组那一处的证据是 ThreadSanitizer 在单元测试这一
   文件按表重建" —— 0.18.6 每次打开都重建）
 - `test_timestamp_literal_semantics` — TIMESTAMP 列的文本: 十种写法是同一个时刻; 不是
   时间戳的文本被拒绝、行不存; DATE 列不变（0 / 3）
+- `test_segment_file_damage` — 段文件损坏: 头部说有 5000 列、类型标签不认识、行号表在
+  文件外面 —— 打开数据库不 panic、不中止, `doctor` 报告, 表不收新行、不建索引、不加列,
+  `VACUUM` 报错, 文件一个字节不动; 修好放回去一切照旧; 那一段里有的主键不能再插; 忘记
+  行的合并不做; 四种索引都不建、被拒绝的什么都不留下; 文件删掉之后如实报告、表照常写;
+  `DROP TABLE` 带走那个文件; 还在 WAL 里
+  的行照常重放; 共享只读打开的报错说出表和段; 压缩列解不开是读不出来（不是值）; 点读
+  不越过本列的条目; 向量列维数对不上报错; 四种索引都不在打不开的段上建（1 / 17; 通过的
+  那一条是子进程入口, 正常运行时直接返回; 其余 16 条里
+  `an_unknown_column_type_tag_is_not_turned_into_a_column` 在 0.18.6 上让测试进程中止）
 
 `index_metadata` 里新增两条（`index_names_are_resolved_against_existing_tables_longest_table_name_first`、
 `index_files_without_a_registry_entry_are_adopted_when_table_and_column_exist`）守的是这一轮新写的
@@ -1559,8 +1725,8 @@ key / 时间戳数组那一处的证据是 ThreadSanitizer 在单元测试这一
   候选状态覆盖）。改后 30 轮在两种模式下各 4 / 4 通过
 
 回归（本轮提交的源码; 每个二进制内 `--test-threads=1`，与 CI 同一份跳过清单）:
-`cargo test --workspace --all-features` 的全量矩阵，375 个测试二进制 + 文档测试，
-向量化执行器关 / 开各一遍 —— 各 4,665 条通过、0 失败（219 条是既有的 ignored; 文档测试
+`cargo test --workspace --all-features` 的全量矩阵，376 个测试二进制 + 文档测试，
+向量化执行器关 / 开各一遍 —— 各 4,682 条通过、0 失败（219 条是既有的 ignored; 文档测试
 各 1 条通过）。这一遍是最终源码，两种模式都没有失败。上一批的全量矩阵里有过的两处偶发或
 待查的失败（`test_m5_mines` 一次、关闭模式里 `test_stability_round5` 一次; 原因见对应的
 小节）这一遍都没有出现。中途自己引入或漏掉的问题 —— 去掉查询时的合并之后 `MATCH` /
@@ -1569,7 +1735,7 @@ key / 时间戳数组那一处的证据是 ThreadSanitizer 在单元测试这一
 可失败之前走不到、`ALTER TABLE ADD COLUMN` 在合并中止时登记项先加了列 —— 都被全量
 矩阵、既有测试和针对它们的回归测试拦下来修掉了，见上面对应的小节。
 
-CI 的"向量化执行器关闭"回归矩阵加入这 30 个套件。
+CI 的"向量化执行器关闭"回归矩阵加入这 31 个套件。
 
 ### 文档
 
@@ -1680,7 +1846,24 @@ CI 的"向量化执行器关闭"回归矩阵加入这 30 个套件。
   with 'the merge was stopped …'"; "怎么确认索引被用到"按 `EXPLAIN` 的实际含义改写;
   数据类型一节加 TIMESTAMP 与 DATE 两行
 
+这一批（段文件损坏、按行号取行）:
+
+- docs/05: 新增 "A segment file that cannot be opened"（`doctor` 的报告、表为什么只读、
+  修好的两种做法和各自的后果、WAL 里的行）, 其后列出同一套件守着的段内几种读
+- docs/07: "What the Index Changes — Measured" 里按行号取行的那些行按"按行号取行快了"
+  一节重测（两个构建背靠背）, 表后写明哪些行重测过、重测前后各是多少; "取一行约 4 µs"
+- docs/14: 新增 `doctor` —— 返回类型、每一项检查的名字、级别和含义
+- docs/16: 新增 "`doctor` reports `table.<name>.segments` as `FAIL`" 与 "How can I check a
+  database for damage?"
+- README: 自查那一行写上段文件打不开是 FAIL
+
 已知的、这一轮没有动的:
+
+- 清单里有、文件不在的段: 每次打开都报 FAIL, 共享只读打开一直拒绝 —— 清单不忘记它
+  （放回去的文件不会被当成退役残留删掉）。要让这一项消失只能重建这张表
+- 有打不开的段的表不收新行、不建索引、不重写整张表: 修好文件或者删掉它之前一直如此。
+  忘记行的合并拒绝它是出于"合并没有读到那一段的版本"; 0.18.6 的探针里这种合并并没有让
+  删掉的行回来
 
 - 读路径把读不出来的值当 NULL: `SELECT` 里是 NULL, `WHERE` 里当不匹配。现在合并遇到它
   会中止（见上面"合并 / 压缩把读不出来的值写成 NULL"一节）, 没有 MATCH 索引的 `MATCH`
@@ -1694,10 +1877,11 @@ CI 的"向量化执行器关闭"回归矩阵加入这 30 个套件。
   0.002 ms
 - 索引上的范围查询没有 `LIMIT` 下推: 规划时取到取舍线为止（100 万行上 790 行）,
   `… LIMIT 10` 也是先取回这些行再分页
-- 按行号取一行约 5 µs（键不在缓冲区里就一个段一个段地找; 机器忙时 10 µs 以上）, 所以
-  命中上千行的等值查询、取到取舍线的范围查询走扫描（100 万行上 `cat = 'c500'`,
-  1,000 行: 走索引空载 4.7 ms、忙时 10.5 ms, 扫描 5.2 / 8.4 ms）。让"一批行号"按段去取
-  能把这条线往上推
+- 按行号取一行: 大段上约 4 µs（"按行号取行快了"一节之前 6–7 µs）, 段整个在内存里时
+  0.7 µs; 机器忙时 10 µs 以上。所以命中上千行的等值查询、取到取舍线的范围查询走扫描
+  （100 万行上 `cat = 'c500'`, 1,000 行: 走索引空载 4.7 ms、忙时 10.5 ms, 扫描 5.2 /
+  8.4 ms）。剩下的是每个值一次读（文本两次）加上找键; 再快要"一批行号按段去取" ——
+  一批行在一段里按列整块读, 而那已经接近扫描的代价。规划器的常数没有动
 - `EXPLAIN` 回放的是逐行物化的那条执行路径, 不是 `execute()` 实际走的流式路径: 它报
   "col_segment full scan" 的查询, `execute()` 可能是从索引回答的（docs/07）
 - `GroupCommit` 几乎不合并并发提交: 8 个线程逐行 `INSERT` 每秒 304 行, `Synchronous`

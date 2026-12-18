@@ -179,7 +179,7 @@ See [`examples/logging.rs`](examples/logging.rs) for a runnable demo.
 
 ## Features
 
-- 🔍 **Operational self-check** — `db.doctor()` / `motedb-cli doctor <path>`: per-item PASS/WARN report covering table layout, memory budgets, index coverage, and disk usage.
+- 🔍 **Operational self-check** — `db.doctor()` / `motedb-cli doctor <path>`: per-item PASS/WARN/FAIL report covering segment files that cannot be opened, table layout, memory budgets, index coverage and integrity, and disk usage.
 
 ### Hybrid search (new in v0.13.1)
 

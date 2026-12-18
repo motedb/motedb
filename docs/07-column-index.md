@@ -159,10 +159,10 @@ First a table of one million rows (`cat TEXT` with 1,000 distinct values,
 | Query | Rows | Without index | With index |
 |---|---|---|---|
 | `SELECT COUNT(*) … WHERE cat = 'c500'` | 1 | 0.96 ms | 1.04 ms — answered from the index |
-| `SELECT id … WHERE n = 3` | 200 | 4.5 ms | 0.92 ms — through the index |
-| `SELECT id … WHERE n = 3 AND cat <> 'c0'` | 200 | 4.3 ms | 1.01 ms — through the index; the other predicate filters the fetched rows |
-| `SELECT id … WHERE n = 3 AND cat <> 'c0' LIMIT 10` | 10 | 0.19 ms | 0.05 ms — one page |
-| `SELECT id … WHERE n BETWEEN 3 AND 5` | 600 | 6.7 ms | 2.4 ms — through the index: a narrow range |
+| `SELECT id … WHERE n = 3` | 200 | 4.5 ms | 0.62 ms — through the index |
+| `SELECT id … WHERE n = 3 AND cat <> 'c0'` | 200 | 4.3 ms | 0.64 ms — through the index; the other predicate filters the fetched rows |
+| `SELECT id … WHERE n = 3 AND cat <> 'c0' LIMIT 10` | 10 | 0.19 ms | 0.03 ms — one page |
+| `SELECT id … WHERE n BETWEEN 3 AND 5` | 600 | 6.7 ms | 1.3 ms — through the index: a narrow range |
 | `SELECT id … WHERE n BETWEEN 500 AND 510` | 2,200 | 7.0 ms | 6.3 ms — the scan: 2,200 rows is past the cut-off |
 | `SELECT * … WHERE n BETWEEN 500 AND 510` | 2,200 | 7.0 ms | 7.0 ms — the scan |
 | `SELECT id … WHERE n >= 500 AND n <= 510` | 2,200 | 7.0 ms | 6.3 ms — the scan |
@@ -186,16 +186,16 @@ selective (`cat` with 1,000 values, 300 rows each; `n` with 30,000 values,
 
 | Query | Rows | Without index | With index |
 |---|---|---|---|
-| `SELECT id … WHERE n = 500` | 10 | 1.42 ms | 0.046 ms |
-| `SELECT id … WHERE n = 500 AND cat <> 'c0'` | 10 | 1.28 ms | 0.049 ms |
-| `SELECT id … WHERE cat = 'c500' AND n = 500` | 10 | 1.45 ms | 0.055 ms — both indexes, intersected |
-| `SELECT * … WHERE cat = 'c500' AND n = 500` | 10 | 1.48 ms | 0.055 ms |
-| `SELECT id … WHERE n BETWEEN 5000 AND 5010` | 110 | 2.0 ms | 0.41 ms — through the index: a narrow range |
-| `SELECT * … WHERE n BETWEEN 5000 AND 5010` | 110 | 2.0 ms | 0.40 ms |
-| `SELECT id … WHERE n >= 5000 AND n <= 5010` | 110 | 1.9 ms | 0.44 ms |
-| `SELECT id … WHERE n BETWEEN 5000 AND 5010 AND f > 300` | 11 | 1.9 ms | 0.41 ms — the other predicate filters the fetched rows |
-| `SELECT id … WHERE n > 29990` | 90 | 1.2 ms | 0.34 ms |
-| `SELECT id … WHERE n < 5` | 50 | 1.2 ms | 0.19 ms |
+| `SELECT id … WHERE n = 500` | 10 | 1.42 ms | 0.030 ms |
+| `SELECT id … WHERE n = 500 AND cat <> 'c0'` | 10 | 1.28 ms | 0.033 ms |
+| `SELECT id … WHERE cat = 'c500' AND n = 500` | 10 | 1.45 ms | 0.035 ms — both indexes, intersected |
+| `SELECT * … WHERE cat = 'c500' AND n = 500` | 10 | 1.48 ms | 0.035 ms |
+| `SELECT id … WHERE n BETWEEN 5000 AND 5010` | 110 | 2.0 ms | 0.19 ms — through the index: a narrow range |
+| `SELECT * … WHERE n BETWEEN 5000 AND 5010` | 110 | 2.0 ms | 0.18 ms |
+| `SELECT id … WHERE n >= 5000 AND n <= 5010` | 110 | 1.9 ms | 0.21 ms |
+| `SELECT id … WHERE n BETWEEN 5000 AND 5010 AND f > 255` | 11 | 1.9 ms | 0.20 ms — the other predicate filters the fetched rows |
+| `SELECT id … WHERE n > 29990` | 90 | 1.2 ms | 0.16 ms |
+| `SELECT id … WHERE n < 5` | 50 | 1.2 ms | 0.09 ms |
 | `SELECT id … WHERE cat >= 'c500' AND cat < 'c501'` | 300 | 2.3 ms | 2.3 ms — the scan: 300 rows is past the cut-off |
 | `SELECT id … WHERE cat = 'c500'` | 300 | 1.54 ms | 1.66 ms — the scan: 300 rows is past the cut-off |
 | `SELECT id … WHERE cat = 'c500' AND n > 0` | 300 | 1.56 ms | 1.67 ms — the scan |
@@ -218,12 +218,13 @@ whose `g` has 20 values, so every lookup matches 50,000 rows; in the second,
 | million rows, 20 values | `SELECT id FROM wide WHERE g = 'g3'` | 50,000 | 6.6 ms | 6.5 ms — the scan |
 | million rows, 20 values | `SELECT * FROM wide WHERE g = 'g3'` | 50,000 | 7.1 ms | 7.1 ms — the scan |
 | 300,000 rows, correlated | `SELECT id FROM corr WHERE g1 = 7 AND g2 = 7` | 7,500 | 1.26 ms | 1.39 ms — the scan: the intersection is as large as either side |
-| 300,000 rows, correlated | `SELECT id FROM corr WHERE g1 = 7 AND k = 3` | 22 | 1.23 ms | 0.14 ms — both indexes, intersected |
-| 300,000 rows, correlated | `SELECT id FROM corr WHERE g1 = 7 AND g2 = 7 AND k = 3` | 22 | 1.25 ms | 0.20 ms — every pair is a candidate; `g1` with `k` is chosen |
+| 300,000 rows, correlated | `SELECT id FROM corr WHERE g1 = 7 AND k = 3` | 22 | 1.23 ms | 0.10 ms — both indexes, intersected |
+| 300,000 rows, correlated | `SELECT id FROM corr WHERE g1 = 7 AND g2 = 7 AND k = 3` | 22 | 1.25 ms | 0.15 ms — every pair is a candidate; `g1` with `k` is chosen |
 
-Fetching a row by its id costs about 5 µs on a columnar table, against about
-5 ns for meeting it in a scan — and more on a busy machine, which is why an
-index plan is taken only when its estimated cost, times 1.5, is still below
+Fetching a row by its id costs about 4 µs from a large segment on a columnar
+table (0.7 µs when the segments are small enough to sit in memory), against
+about 5 ns for meeting it in a scan — and more on a busy machine, which is why
+an index plan is taken only when its estimated cost, times 1.5, is still below
 the scan's. That is why an index pays off only when few rows match, and why a
 predicate matching more than about 0.08% of the table is left to the scan —
 about 240 rows in 300,000, 790 in a million. A range is held to the same line:
@@ -248,6 +249,20 @@ same indexes took:
 - `SELECT … WHERE g = 'g3'` on the 20-value table was answered without the
   parser by a row-by-row filter: 28.0 ms with the index, 6.6 ms without.
   `SELECT *`: 31.5 ms against 7.1 ms
+
+A point read of a large segment (over 8 MiB, not held in memory) used to read
+the file three times per value — the column's flag byte, the row's null bit,
+the value itself. The first two are the same bytes for every row of a column,
+so since 0.18.7 they are read once per column and kept with the segment (one
+bit per row; counted against the column cache budget, and dropped with it):
+an integer value costs one read, a text value two. The rows above that fetch
+by id were re-taken with the build before that change run back to back —
+`n BETWEEN 5000 AND 5010` on the 300,000-row table 0.41 → 0.19 ms, `n < 5`
+0.20 → 0.09 ms, `n > 29990` 0.34 → 0.16 ms; `n = 3` on the million-row table
+1.02 → 0.62 ms, `n BETWEEN 3 AND 5` 2.6 → 1.3 ms — while the scans stayed
+within 7% of each other. The planner's estimate of a fetch (5 µs a row) and
+the cut-off it gives were not changed: the index path got faster, the line
+where the scan takes over did not move.
 
 `EXPLAIN SELECT …` replays the statement on the row-by-row execution path
 and reports what that path does — for the queries above,

@@ -49,6 +49,9 @@ A: Only the ones written to since their last full write; a checkpoint with nothi
 **Q: `VACUUM` failed with "the merge was stopped and the old segments were kept — … cannot be read". Is my data lost?**
 A: Not by that statement. A merge copies every value of the old segments into the new one; this one stopped at the first value it could not read, before writing anything. The old segments are as they were and the table keeps answering queries. The damaged column is whatever its file still holds: a value that cannot be read comes back as `NULL`, and `MATCH` or a spatial nearest-neighbour query on that column returns an error. Restore the segment files from a backup. Until then every `VACUUM` returns the same error, `ALTER TABLE … ADD COLUMN` fails, and checkpoints log a warning and leave the table as it is (see "A value that cannot be read" in [Transactions](./05-transactions.md#a-value-that-cannot-be-read)). Before 0.18.7 the merge wrote `NULL` over every value it could not read and then retired the old segments — the column was lost for good, and `VACUUM` reported success.
 
+**Q: `doctor` reports `table.<name>.segments` as `FAIL`: a segment file cannot be opened. What happens to the table, and what do I do?**
+A: The file is left as it is and its rows are not loaded; everything else in the table is readable. While the file exists the table takes no new rows — `INSERT` / `UPDATE` / `DELETE`, `CREATE INDEX` of every kind, `ALTER TABLE … ADD COLUMN` and `VACUUM` fail with `segment … cannot be opened` — because a primary key that lives in that file would be accepted again and, once the file is back, the new row would take the old one's place. Close the database and put the file back from a backup to get its rows and the writes back; close it and delete the file to give the rows up (it is then reported as missing on every `open()`; do not put it back afterwards). See "A segment file that cannot be opened" in [Transactions](./05-transactions.md).
+
 **Q: Can I disable WAL?**
 A: No — there is no switch for it; every write goes to `<database>/wal`. What you can choose is when it is synced, with `wal_config.durability_level`: `GroupCommit` (the default) fsyncs before a write is acknowledged, `Periodic` every `interval_ms`, and `NoSync` never fsyncs — benchmarks only.
 
@@ -56,6 +59,9 @@ A: No — there is no switch for it; every write goes to `<database>/wal`. What 
 
 **Q: How can I verify that an index is being used?**
 A: `SHOW INDEXES FROM <table>` lists the indexes. `EXPLAIN SELECT …` replays the statement on the row-by-row path and reports what that path does; `execute()` streams the statement and may answer it from an index without `EXPLAIN` showing it. To tell which one answered a query, time it with and without the index ([Column Index](./07-column-index.md)).
+
+**Q: How can I check a database for damage?**
+A: `db.doctor()` returns one report — PASS / WARN / FAIL per check, `motedb-cli doctor <path>` prints it. It names segment files that could not be opened or are missing (`table.<name>.segments`, FAIL), values an index could not be built from (`index.build_errors`), an index that is behind its table, a write buffer left unflushed and a column cache near its budget. A damaged value inside a segment is not listed: it reads as `NULL`, and `VACUUM` reports it when it reaches it.
 
 **Q: How can I check current memory and index status?**
 A: `db.vector_index_stats(name)` returns the number of vectors, the dimension, the cache hit rate and the memory and disk usage of a vector index; `db.transaction_stats()` returns the transaction counters. There is no statistics call for spatial, full-text or column indexes.

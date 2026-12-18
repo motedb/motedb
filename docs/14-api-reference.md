@@ -781,6 +781,63 @@ println!("Active transactions: {}", stats.active_transactions);
 println!("Committed transactions: {}", stats.total_committed);
 ```
 
+### doctor
+
+Check the running database: one PASS / WARN / FAIL verdict per item. Read-only —
+it takes no lock for longer than a cache read, so it is safe on a live
+database. `motedb-cli doctor <path>` prints the same report.
+
+```rust
+pub fn doctor(&self) -> DoctorReport
+```
+
+**Returns**:
+```rust
+pub struct DoctorReport {
+    pub version: String,
+    pub db_path: String,
+    pub checks: Vec<DoctorCheck>,
+}
+pub struct DoctorCheck {
+    pub name: String,
+    pub status: DoctorStatus, // Pass | Warn | Fail
+    pub detail: String,
+}
+
+impl DoctorReport {
+    /// FAIL if any check failed, else WARN if any warned, else PASS.
+    pub fn worst(&self) -> DoctorStatus;
+    pub fn format_text(&self) -> String;
+}
+```
+
+The checks, by name:
+
+| Name | Verdict | What it reports |
+|---|---|---|
+| `table.<t>.layout` | WARN above 8 segments | Storage records, segments, unflushed rows of table `t` |
+| `table.<t>.segments` | FAIL | A segment file of table `t` that cannot be opened — the table then takes no new rows — or that the manifest lists but is missing. See [Transactions](./05-transactions.md#a-segment-file-that-cannot-be-opened) |
+| `durability.<t>.write_buffer` | WARN | More than 10,000 rows only in the write buffer |
+| `memory.<t>.col_cache` | WARN | The column cache of table `t` near its budget |
+| `index.<name>.coverage` | WARN when behind | Entries of a vector index against the rows of its table |
+| `index.<name>.integrity` | FAIL / WARN | Structural problems in an index file; orphan pages |
+| `index.build_errors` | WARN | Background index builds that failed |
+| `index.files_integrity` | FAIL / WARN | Rollup of the index file audits |
+| `memory.col_cache_total`, `disk.layout` | PASS | Decoded column cache in use; size of each directory |
+
+A healthy database reports PASS throughout. A value inside a segment that
+cannot be read is not listed: it reads as `NULL`, and `VACUUM` reports it when
+a merge reaches it.
+
+**Example**:
+```rust
+let report = db.doctor();
+println!("{}", report.format_text());
+if report.worst() == DoctorStatus::Fail {
+    // look at the FAIL lines before writing to the tables they name
+}
+```
+
 ## CRUD Operations
 
 ### insert_row_map

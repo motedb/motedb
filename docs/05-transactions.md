@@ -201,6 +201,67 @@ then retired the old segments: one checkpoint turned a damaged column into an
 empty one for good, and `VACUUM` reported success. Regression:
 `tests/test_unreadable_column.rs`.
 
+### A segment file that cannot be opened
+
+A segment file that does not open — a header or footer no writer produced (a
+column count above what the header holds, a type tag nobody writes, a row map
+outside the file), bytes that do not decode as their flag byte says, an I/O
+error — is not loaded. Its rows are not in the table, and nothing pretends
+otherwise:
+
+- opening the database writes a warning to the log for each such file
+- `db.doctor()` reports `table.<name>.segments` as `FAIL`, naming the file and
+  the reason; `motedb-cli doctor <path>` prints the same report
+- the file is left as it is, and the manifest still lists it
+- while it exists the table takes no new rows: `INSERT`, `UPDATE` and `DELETE`
+  on it fail with `table 't': segment 0000000012.sst cannot be opened (…) —
+  its rows are not loaded, and a write would leave them out until the file is
+  restored, or removed to give them up`. `CREATE INDEX`,
+  `CREATE VECTOR INDEX`, `CREATE TEXT INDEX`, `CREATE SPATIAL INDEX`,
+  `ALTER TABLE … ADD COLUMN` and `VACUUM` fail the same way, and an index
+  whose build was refused leaves nothing behind — not in memory, not on disk —
+  so it can be created once the file is back. A checkpoint and a query still
+  fold the tail segments — that merge keeps its tombstones and forgets
+  nothing — and skip the one that would rewrite the table.
+
+What went wrong before, on 0.18.6, when the table kept taking writes: an
+`INSERT` of a primary key that lives in the damaged file was accepted — the
+table does not show that row — and once the file was put back the new row had
+taken the old one's place, with no error. `ALTER TABLE … ADD COLUMN` succeeded
+and rewrote the segments that were loaded; with the file back, `COUNT(*)`
+returned 0 while a lookup by key returned rows, and the new column was `NULL`
+on the restored rows instead of its default. A merge that drops tombstones
+and an index build are refused for the same reason: both would be done
+without the rows of that file and look complete.
+
+To repair: close the database and put the file back from a backup — a good
+copy of that same file. The next `open()` loads it and the table takes writes
+again. To give the rows up: close the database and delete the file. From then
+on `doctor()` reports it on every `open()` (`FAIL`, `… are in the manifest but
+missing`) and a shared read-only open refuses the database; the table itself
+reads and writes as before. Do not put that file back afterwards — a row
+written since may hold the same key as one of its rows. Rows committed before
+the damage and still in the WAL are written to the table when the database is
+opened, as always.
+
+Before 0.18.7 such a file was skipped without a word: the table looked
+smaller, `doctor()` passed, writes and `ALTER TABLE` went through as above, a
+header with too many columns crashed the process at `open()`, and `DROP
+TABLE` left the file in the directory. Regression:
+`tests/test_segment_file_damage.rs`.
+
+The same suite covers the bytes inside a segment that does open:
+
+- a column whose compressed bytes do not decompress is a column that cannot be
+  read: `NULL` to a `SELECT`, an error from a merge (`… its bytes are flagged 2
+  (zstd) but do not decode: …`) and from a nearest-neighbour query on it,
+  instead of an empty answer
+- a point read stays inside the column's own entry of the file: an entry that
+  is too short reads as `NULL`, not as the next column's bytes
+- a vector column whose stored dimension does not fit its bytes is reported
+  (`the vector column 'emb' of table 'v' cannot be read: …`) instead of the
+  segment being skipped and the query returning no rows
+
 ### How an index file is rewritten
 
 A column index and the postings of a full-text index are each one B-tree
