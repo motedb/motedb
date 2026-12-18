@@ -22120,14 +22120,21 @@ impl QueryExecutor {
                             .into(),
                     ));
                 }
-                match self.execute_select_internal(sel)? {
-                    QueryResult::Select { rows, .. } => Some(rows),
+                // 🔴 0.18.8: SELECT 是只读路径, 读不出来的值给的是 NULL。行先物化、后插入,
+                // 所以读之前取一份"已知损坏的段", 读完对一下: 读的过程中才发现损坏的段,
+                // 这条语句报错, 不把 NULL 当成读到的值插进表里。
+                let damage_before = self.db.damage_snapshot();
+                let rows = match self.execute_select_internal(sel)? {
+                    QueryResult::Select { rows, .. } => rows,
                     _ => {
                         return Err(MoteDBError::InvalidArgument(
                             "INSERT ... SELECT source must be a SELECT query".into(),
                         ))
                     }
-                }
+                };
+                self.db
+                    .damage_found_since(&damage_before, "INSERT … SELECT")?;
+                Some(rows)
             }
             None => None,
         };
@@ -22915,6 +22922,17 @@ impl QueryExecutor {
         }
     }
 
+    /// 🔴 0.18.8: UPDATE 的严格读报错时, 段已经记成损坏的了。这时报写入路径的那句话
+    /// （说得出是哪个文件、表为什么不收写入）, 而不是只说某一列读不出来; 与段损坏无关的
+    /// 读错误原样报。
+    fn row_read_failure(&self, table: &str, what: &str, e: MoteDBError) -> MoteDBError {
+        self.db
+            .col_segment_stores
+            .get(table)
+            .and_then(|store| store.refuse_over_damaged_segment(what).err())
+            .unwrap_or(e)
+    }
+
     fn execute_update(&self, stmt: UpdateStmt) -> Result<QueryResult> {
         // 🔒 Round-7: in explicit txns, flush the shared write buffer (see
         // below) AND take a statement-start WATERMARK — any row committed by
@@ -23104,17 +23122,22 @@ impl QueryExecutor {
                                 ids.push(*rid);
                             }
                         }
+                        // 🔴 0.18.8: 按行号取回旧行是只读路径, 读不出来的值给的是 NULL; 读完对
+                        // 一下读的过程中有没有段被发现损坏（同 `INSERT … SELECT`）。走扫描
+                        // 的那一支用的是严格读, 那里读不出来就是错误。
+                        let damage_before = self.db.damage_snapshot();
                         let fetched = self.db.get_table_rows_batch(&stmt.table, &ids)?;
+                        self.db.damage_found_since(&damage_before, "UPDATE")?;
                         Box::new(
                             fetched
                                 .into_iter()
                                 .filter_map(|(rid, opt)| opt.map(|row| Ok((rid, row)))),
                         )
                     }
-                    None => Box::new(self.db.scan_table_rows_streaming(&stmt.table)?),
+                    None => Box::new(self.db.scan_table_rows_streaming_strict(&stmt.table)?),
                 }
             }
-            None => Box::new(self.db.scan_table_rows_streaming(&stmt.table)?),
+            None => Box::new(self.db.scan_table_rows_streaming_strict(&stmt.table)?),
         };
 
         // 🔑 In transaction mode, also process rows from the write_set
@@ -23129,7 +23152,10 @@ impl QueryExecutor {
         };
 
         for result in row_iter {
-            let (row_id, mut row) = result?;
+            let (row_id, mut row) = match result {
+                Ok(found) => found,
+                Err(e) => return Err(self.row_read_failure(&stmt.table, "an UPDATE", e)),
+            };
             if pending_delete_ids_u.contains(&row_id) {
                 continue;
             }
@@ -24771,7 +24797,8 @@ impl QueryExecutor {
                     }
                     _ if already_indexed > 0 => {}
                     _ => {
-                        let iter = self.db.scan_table_rows_streaming(&stmt.table)?;
+                        // 🔴 0.18.8: 读不出来的值是错误 —— 宽松的扫描把它当 NULL, 不进索引。
+                        let iter = self.db.scan_table_rows_streaming_strict(&stmt.table)?;
                         for result in iter {
                             let (row_id, row) = result?;
                             if let Some(Value::Spatial(geometry)) = row.get(column_pos) {
@@ -27830,7 +27857,7 @@ impl QueryExecutor {
                         return;
                     }
                     if matches!(texts[s], TextCol::NotLoaded) {
-                        texts[s] = match segs[s].sst.read_text(col_pos) {
+                        texts[s] = match segs[s].sst.read_text_strict(col_pos) {
                             Ok(t) => TextCol::Loaded(t),
                             Err(e) => {
                                 unreadable = Some(e);

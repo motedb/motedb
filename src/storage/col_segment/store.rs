@@ -797,6 +797,13 @@ pub(crate) enum UnopenableKind {
     Damaged,
     /// The manifest lists the segment; its file is gone.
     Missing,
+    /// 🔴 0.18.8: the file opened and is loaded, and a read found that it is
+    /// not what was written — text offsets that do not line up with their
+    /// bytes, a block whose checksum does not match. What was read before
+    /// that is still served; from then on the table is treated as if the file
+    /// could not be opened: no new rows, no index built over it, no merge
+    /// that forgets anything, until the file is restored.
+    Corrupt,
 }
 
 #[derive(Debug, Clone)]
@@ -881,29 +888,50 @@ impl ColSegmentStore {
     /// 🔴 0.18.7: the segment files that could not be opened at recovery, in
     /// id order.
     pub(crate) fn unopenable_segments(&self) -> Vec<UnopenableSegment> {
+        self.refresh_segment_damage();
         self.unopenable_segments.lock().clone()
     }
 
     fn note_unopenable_segment(&self, id: u64, kind: UnopenableKind, reason: &str) {
-        if kind == UnopenableKind::Damaged {
-            self.damaged_segment_present.store(true, Ordering::Release);
+        let mut listed = self.unopenable_segments.lock();
+        if listed.iter().any(|s| s.id == id && s.kind == kind) {
+            return;
         }
-        self.unopenable_segments.lock().push(UnopenableSegment {
+        listed.push(UnopenableSegment {
             id,
             kind,
             reason: reason.to_owned(),
         });
+        if matches!(kind, UnopenableKind::Damaged | UnopenableKind::Corrupt) {
+            self.damaged_segment_present.store(true, Ordering::Release);
+        }
     }
 
-    /// The first damaged segment file of the table, if there is one.
+    /// 🔴 0.18.8: a segment that is loaded can still turn out to be damaged —
+    /// its header and footer were fine, and a read met bytes that are not
+    /// what was written (see [`UnopenableKind::Corrupt`]). The segment
+    /// remembers that itself; this moves it to the list the write paths and
+    /// `doctor()` look at. Cheap enough for every write: one atomic load per
+    /// loaded segment.
+    fn refresh_segment_damage(&self) {
+        for seg in self.segs().iter() {
+            if let Some(reason) = seg.sst.damage_reason() {
+                self.note_unopenable_segment(seg.id, UnopenableKind::Corrupt, reason);
+            }
+        }
+    }
+
+    /// The first segment of the table whose file is damaged — one that could
+    /// not be opened, or one a read found to be not what was written.
     fn first_damaged_segment(&self) -> Option<UnopenableSegment> {
+        self.refresh_segment_damage();
         if !self.damaged_segment_present.load(Ordering::Acquire) {
             return None;
         }
         self.unopenable_segments
             .lock()
             .iter()
-            .find(|s| s.kind == UnopenableKind::Damaged)
+            .find(|s| matches!(s.kind, UnopenableKind::Damaged | UnopenableKind::Corrupt))
             .cloned()
     }
 
@@ -912,11 +940,19 @@ impl ColSegmentStore {
     /// or writes is decided without them, and looks complete.
     fn merge_refusal(&self) -> Option<crate::StorageError> {
         let s = self.first_damaged_segment()?;
-        Some(self.merge_stopped_error(&format!(
-            "segment {:010}.sst cannot be opened ({}); a merge reads every \
-             older version before it forgets any",
-            s.id, s.reason
-        )))
+        let why = match s.kind {
+            UnopenableKind::Corrupt => format!(
+                "segment {:010}.sst is damaged ({}); a merge would copy values that are \
+                 not there to be read",
+                s.id, s.reason
+            ),
+            _ => format!(
+                "segment {:010}.sst cannot be opened ({}); a merge reads every \
+                 older version before it forgets any",
+                s.id, s.reason
+            ),
+        };
+        Some(self.merge_stopped_error(&why))
     }
 
     /// 🔴 0.18.7: the error that stops `what` while the table has a segment
@@ -924,16 +960,28 @@ impl ColSegmentStore {
     /// segment's rows and look complete. On 0.18.6 an INSERT of a key that
     /// lives in the damaged file was accepted, and once the file was put back
     /// the new row had taken the old one's place.
+    ///
+    /// 🔴 0.18.8: the same for a segment a read found damaged. Its rows are
+    /// loaded and read as far as they can be, but a write on top of them — an
+    /// UPDATE whose old row holds a value that reads as NULL because it
+    /// cannot be read — would put that NULL in place of real data.
     pub(crate) fn refuse_over_damaged_segment(&self, what: &str) -> Result<()> {
         let Some(s) = self.first_damaged_segment() else {
             return Ok(());
         };
-        Err(crate::StorageError::Corruption(format!(
-            "table '{}': segment {:010}.sst cannot be opened ({}) — its rows are not loaded, \
-             and {} would leave them out until the file is restored, or removed to give \
-             them up",
-            self.table_name, s.id, s.reason, what
-        )))
+        Err(crate::StorageError::Corruption(match s.kind {
+            UnopenableKind::Corrupt => format!(
+                "table '{}': segment {:010}.sst is damaged ({}) — {} would write over data \
+                 that cannot be read; the table takes no new rows until the file is restored",
+                self.table_name, s.id, s.reason, what
+            ),
+            _ => format!(
+                "table '{}': segment {:010}.sst cannot be opened ({}) — its rows are not \
+                 loaded, and {} would leave them out until the file is restored, or removed \
+                 to give them up",
+                self.table_name, s.id, s.reason, what
+            ),
+        }))
     }
 
     /// 🔴 0.18.7: WAL replay at open applies records that were committed
@@ -944,9 +992,18 @@ impl ColSegmentStore {
     }
 
     fn check_writable(&self) -> Result<()> {
-        // One relaxed load on the common path: no damaged segment.
+        // One relaxed load on the common path: no damaged segment is known.
         if !self.damaged_segment_present.load(Ordering::Acquire) {
-            return Ok(());
+            // A segment damaged under a read is only known to the segment
+            // until someone asks — and this write may be the very UPDATE that
+            // just read a value as NULL because it cannot be read.
+            if self
+                .segs()
+                .iter()
+                .all(|seg| seg.sst.damage_reason().is_none())
+            {
+                return Ok(());
+            }
         }
         if !self.refuse_writes.load(Ordering::Acquire) {
             return Ok(());

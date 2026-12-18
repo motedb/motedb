@@ -54,7 +54,7 @@ impl ColumnRead {
             ))
         };
         if matches!(col_type, ColumnType::Text) {
-            sst.read_text(col_position)
+            sst.read_text_strict(col_position)
                 .map(ColumnRead::Text)
                 .map_err(|e| unreadable("text", e))
         } else {

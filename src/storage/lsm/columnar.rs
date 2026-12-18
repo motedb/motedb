@@ -894,10 +894,216 @@ pub struct TextSegment {
     string_data: SegData,
     /// Skip UTF-8 validation — safe because data was encoded by our builder
     /// AND the column is TEXT. A BLOB column rides the same layout with
-    /// arbitrary bytes; `read_text` turns the shortcut off for those.
+    /// arbitrary bytes; `read_text` turns the shortcut off for those, and so
+    /// does a decode that found anything wrong with the column.
     pub trust_utf8: bool,
     #[allow(dead_code)]
     offsets_start: usize,
+    /// 0.18.8: rows whose two offsets do not line up with the string bytes,
+    /// and so read as NULL (see `unreadable_text_rows`). `None` when every
+    /// row's do. Kept apart from the null bitmap: a caller that copies values
+    /// onward must refuse these rows, not write NULL over them.
+    unreadable: Option<Box<[u8]>>,
+}
+
+// ── Text offset table ──────────────────────────────────────────────
+
+/// What a decode through the text layout checks. Only TEXT and BLOB columns
+/// are stored in it (`[flag][null bitmap][offsets u32 × (rows + 1)][bytes]`);
+/// VECTOR and SPATIAL columns have layouts of their own, and readers that
+/// take any non-fixed column through this one get nothing they can use from
+/// such a column — so nothing here is checked, and nothing here counts as
+/// damage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TextCheck {
+    /// Not a TEXT or BLOB column.
+    Nothing,
+    /// A BLOB column: the offset table. The bytes are whatever they are.
+    Offsets,
+    /// A TEXT column: the offset table, and that every value is UTF-8.
+    Utf8,
+}
+
+/// What a text column's offset table says about its rows: which ones cannot
+/// be read. See [`ColumnarSSTable::text_layout`].
+#[derive(Debug)]
+pub(crate) struct TextLayout {
+    unreadable: Option<Box<[u8]>>,
+}
+
+impl TextLayout {
+    #[inline]
+    pub(crate) fn is_unreadable(&self, row_idx: usize) -> bool {
+        self.unreadable
+            .as_ref()
+            .is_some_and(|b| (b[row_idx / 8] >> (row_idx % 8)) & 1 != 0)
+    }
+}
+
+/// Check a text column's offset table entry by entry: `[u32 × (rows + 1)]`,
+/// row `i` being the string bytes at `[offsets[i], offsets[i+1])`. What the
+/// writer guarantees: the table starts at 0, ends at the end of the string
+/// bytes, no entry lies past them, and no two neighbours run backwards. An
+/// entry that breaks a bound is the wrong one itself; of two that run
+/// backwards, either may be — so both count. Every row that uses such an
+/// entry is unreadable: rows `i - 1` and `i` for entry `i`.
+///
+/// 🔴 0.18.8: nobody looked at this table before. A payload of the right
+/// total length was taken at its word, so a scrambled offset read another
+/// row's bytes, an empty string where the offsets ran backwards, or — on the
+/// raw-offset scan paths — panicked on a slice.
+///
+/// Returns one bit per row; `None` when every row lines up.
+fn unreadable_text_rows(offsets: &[u8], num_rows: usize, strings_len: usize) -> Option<Box<[u8]>> {
+    let mut suspect = suspect_text_entries(offsets, num_rows, strings_len);
+    finish_text_rows(&mut suspect, None, num_rows)
+}
+
+/// The per-entry half of [`unreadable_text_rows`]: `suspect[i]` for entries
+/// `0..=num_rows`.
+fn suspect_text_entries(offsets: &[u8], num_rows: usize, strings_len: usize) -> Vec<bool> {
+    let entry = |i: usize| {
+        let at = i * 4;
+        u32::from_le_bytes([
+            offsets[at],
+            offsets[at + 1],
+            offsets[at + 2],
+            offsets[at + 3],
+        ]) as usize
+    };
+    // Wrong by itself, whatever its neighbours say: outside the bytes, or
+    // off the end of the table it is — the writer's table starts at 0 and
+    // ends exactly at the end of the bytes. A first entry past 0 cuts the
+    // first value short; a last entry short of the end cuts the last one.
+    let wrong_alone = |i: usize, v: usize| {
+        v > strings_len || (i == 0 && v != 0) || (i == num_rows && v != strings_len)
+    };
+    let mut suspect = vec![false; num_rows + 1];
+    for i in 0..num_rows {
+        let (a, b) = (entry(i), entry(i + 1));
+        let (a_wrong, b_wrong) = (wrong_alone(i, a), wrong_alone(i + 1, b));
+        if a_wrong {
+            suspect[i] = true;
+        }
+        if b_wrong {
+            suspect[i + 1] = true;
+        }
+        // Backwards with both entries inside the bytes: either of the two
+        // may be the wrong one.
+        if !a_wrong && !b_wrong && a > b {
+            suspect[i] = true;
+            suspect[i + 1] = true;
+        }
+    }
+    suspect
+}
+
+/// Turn suspect entries into unreadable rows: row `i` uses entries `i` and
+/// `i + 1`. `bad` lists rows that are unreadable on their own account.
+fn finish_text_rows(
+    suspect: &mut [bool],
+    bad: Option<&[usize]>,
+    num_rows: usize,
+) -> Option<Box<[u8]>> {
+    if bad.is_none() && !suspect.iter().any(|&s| s) {
+        return None;
+    }
+    let mut bitmap = vec![0u8; num_rows.div_ceil(8)];
+    for row in 0..num_rows {
+        if suspect[row] || suspect[row + 1] || bad.is_some_and(|bad| bad.contains(&row)) {
+            bitmap[row / 8] |= 1 << (row % 8);
+        }
+    }
+    Some(bitmap.into_boxed_slice())
+}
+
+/// For a TEXT column (not a BLOB one — its bytes are arbitrary): every offset
+/// must sit on a UTF-8 character boundary and every row's bytes must be valid
+/// UTF-8, because `get_str` hands them out as `&str` unchecked.
+///
+/// An offset that points into the middle of a character — an offset table
+/// that is wrong but still monotonic — cannot be blamed on one of its two
+/// neighbours: both count, and they go into `suspect`. The same for a row
+/// whose invalid bytes are cut off by one of its edges: the edge may be the
+/// entry that is wrong, and the row on the other side of it too. A stretch
+/// of invalid bytes that lies whole inside one row is that row's own: it
+/// alone is unreadable.
+///
+/// Returns the rows whose own bytes are not UTF-8; `None` when the whole
+/// string region is valid.
+fn suspect_utf8_entries(
+    strings: &[u8],
+    offsets: &[u8],
+    num_rows: usize,
+    suspect: &mut [bool],
+) -> Option<Vec<usize>> {
+    let entry = |i: usize| {
+        let at = i * 4;
+        u32::from_le_bytes([
+            offsets[at],
+            offsets[at + 1],
+            offsets[at + 2],
+            offsets[at + 3],
+        ]) as usize
+    };
+    // An offset that points into the middle of a character lands on a
+    // continuation byte (10xxxxxx). A row that ends in the middle of one is
+    // caught the same way: its end entry is the next row's start.
+    for i in 0..=num_rows {
+        let at = entry(i);
+        if at < strings.len() && strings[at] & 0xC0 == 0x80 {
+            suspect[i] = true;
+        }
+    }
+    if std::str::from_utf8(strings).is_ok() {
+        return None;
+    }
+    // The bytes that are not UTF-8, as spans in file order: sorted, not
+    // overlapping.
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut pos = 0;
+    while pos < strings.len() {
+        match std::str::from_utf8(&strings[pos..]) {
+            Ok(_) => break,
+            Err(e) => {
+                let start = pos + e.valid_up_to();
+                let end = start + e.error_len().unwrap_or(strings.len() - start);
+                spans.push((start, end));
+                pos = end;
+            }
+        }
+    }
+    let mut bad = Vec::new();
+    for row in 0..num_rows {
+        let (a, b) = (entry(row), entry(row + 1));
+        if a > b {
+            continue; // already suspect
+        }
+        // The first span that ends after `a`; it meets [a, b) when it starts
+        // before `b`.
+        let first = spans.partition_point(|&(_, end)| end <= a);
+        if first == spans.len() {
+            continue;
+        }
+        let (start, _) = spans[first];
+        if start >= b {
+            continue;
+        }
+        // All the spans that meet the row, as one stretch.
+        let mut last = first;
+        while last + 1 < spans.len() && spans[last + 1].0 < b {
+            last += 1;
+        }
+        let (s, e) = (start, spans[last].1);
+        let whole_inside = (s == a && e == b) || (s > a && e < b);
+        if whole_inside {
+            bad.push(row);
+        } else {
+            suspect[row] = true;
+            suspect[row + 1] = true;
+        }
+    }
+    Some(bad)
 }
 
 impl TextSegment {
@@ -926,20 +1132,22 @@ impl TextSegment {
         if data.len() < null_bytes + offsets_size {
             return Err(StorageError::InvalidData("Text segment too short".into()));
         }
-        Ok(Self {
+        Self::build(
+            data[..null_bytes].to_vec(),
+            data[null_bytes..null_bytes + offsets_size].to_vec(),
+            data[null_bytes + offsets_size..].to_vec(),
             num_rows,
-            null_bitmap: SegData::Owned(data[..null_bytes].to_vec()),
-            offsets_data: SegData::Owned(data[null_bytes..null_bytes + offsets_size].to_vec()),
-            string_data: SegData::Owned(data[null_bytes + offsets_size..].to_vec()),
-            trust_utf8: true, // data written by our builder is already validated UTF-8
-            offsets_start: 0,
-        })
+            TextCheck::Utf8,
+        )
     }
 
     /// Zero-copy constructor from an owned Vec. Avoids 3× `.to_vec()` by
     /// using drain() to split the buffer in-place (no reallocation).
     /// null_bitmap (~250KB) is cloned; offsets + string_data are moved.
-    pub(crate) fn from_owned(mut data: Vec<u8>, num_rows: usize) -> Result<Self> {
+    ///
+    /// `check` says what kind of column the bytes come from, and so what is
+    /// checked here (see [`TextCheck`]).
+    pub(crate) fn from_owned(mut data: Vec<u8>, num_rows: usize, check: TextCheck) -> Result<Self> {
         let null_bytes = num_rows.div_ceil(8);
         let offsets_size = (num_rows + 1) * 4;
         if data.len() < null_bytes + offsets_size {
@@ -959,14 +1167,71 @@ impl TextSegment {
         let offsets = data[..offsets_size].to_vec();
         data.drain(..offsets_size);
         data.shrink_to_fit();
+        Self::build(null_bitmap, offsets, data, num_rows, check)
+    }
+
+    /// Put the three parts together and check the offset table (see
+    /// [`unreadable_text_rows`]). Rows whose offsets do not line up become
+    /// NULL and are counted in `unreadable`; anything wrong turns the UTF-8
+    /// shortcut off, so a value that is not UTF-8 reads as NULL instead of
+    /// being handed out as a `&str`.
+    fn build(
+        mut null_bitmap: Vec<u8>,
+        offsets: Vec<u8>,
+        strings: Vec<u8>,
+        num_rows: usize,
+        check: TextCheck,
+    ) -> Result<Self> {
+        let check_utf8 = check == TextCheck::Utf8;
+        let mut suspect = if check == TextCheck::Nothing {
+            Vec::new()
+        } else {
+            suspect_text_entries(&offsets, num_rows, strings.len())
+        };
+        let bad = if check_utf8 {
+            suspect_utf8_entries(&strings, &offsets, num_rows, &mut suspect)
+        } else {
+            None
+        };
+        let unreadable = if check == TextCheck::Nothing {
+            None
+        } else {
+            finish_text_rows(&mut suspect, bad.as_deref(), num_rows)
+        };
+        let clean = unreadable.is_none();
+        if let Some(bitmap) = &unreadable {
+            // Same layout as the null bitmap: one bit per row.
+            for (null_byte, &bits) in null_bitmap.iter_mut().zip(bitmap) {
+                *null_byte |= bits;
+            }
+        }
         Ok(Self {
             num_rows,
             null_bitmap: SegData::Owned(null_bitmap),
             offsets_data: SegData::Owned(offsets),
-            string_data: SegData::Owned(data), // remaining = string data only
-            trust_utf8: true,
+            string_data: SegData::Owned(strings),
+            trust_utf8: check_utf8 && clean && bad.is_none(),
             offsets_start: 0,
+            unreadable,
         })
+    }
+
+    /// 0.18.8: this row's offsets do not line up with the string bytes, so
+    /// its value cannot be read (`is_null` is true for it). A caller that
+    /// copies values onward refuses such a row instead of writing NULL.
+    #[inline]
+    pub fn is_unreadable(&self, row_idx: usize) -> bool {
+        self.unreadable
+            .as_ref()
+            .is_some_and(|b| (b[row_idx / 8] >> (row_idx % 8)) & 1 != 0)
+    }
+
+    /// 0.18.8: how many rows of the column cannot be read (see
+    /// [`Self::is_unreadable`]).
+    pub fn unreadable_rows(&self) -> usize {
+        self.unreadable
+            .as_ref()
+            .map_or(0, |b| b.iter().map(|byte| byte.count_ones() as usize).sum())
     }
 
     #[inline]
@@ -1358,8 +1623,16 @@ impl TextSegment {
     /// Fast string access: skips null check and boundary check.
     /// Only safe when has_any_null() returned false and data was self-encoded.
     /// Reads offsets directly from the slice (inlined, no function call).
+    ///
+    /// 0.18.8: a row whose offsets do not line up gives `""`, not a slice of
+    /// the bytes at an offset nobody wrote — the callers are twenty scan
+    /// loops, and an unreadable row is in the null bitmap, so those that
+    /// check never get here; this is for the ones that do not.
     #[inline]
     pub fn get_str_fast(&self, row_idx: usize) -> &str {
+        if self.unreadable.is_some() && self.is_unreadable(row_idx) {
+            return "";
+        }
         let off_base = row_idx * 4;
         let start_bytes = self.offsets_data.slice(off_base, 4);
         let end_bytes = self.offsets_data.slice(off_base + 4, 4);
@@ -1608,6 +1881,13 @@ pub struct ColumnarSSTable {
     /// every row. Kept per column actually read by a point query: a null
     /// bitmap is one bit per row, 1/64 of the column's values.
     column_heads: parking_lot::Mutex<Vec<Option<Arc<Vec<u8>>>>>,
+    /// 🚀 0.18.8: the checked offset table of each TEXT / BLOB column, filled
+    /// by the first read that needs it (see `text_layout`). One bit per row.
+    text_layouts: parking_lot::Mutex<Vec<Option<Arc<TextLayout>>>>,
+    /// 🔴 0.18.8: why the file is not what it was written as, set by the first
+    /// read that found it (see [`Self::note_damage`]). Read by the store at
+    /// every write: from then on the table takes no new rows.
+    damage: std::sync::OnceLock<String>,
 }
 
 /// The flag byte and null bitmap of one column, as a point reader needs them:
@@ -1993,6 +2273,8 @@ impl ColumnarSSTable {
             num_rows,
             key_block_cache: parking_lot::Mutex::new(KeyBlockCache::new()),
             column_heads: parking_lot::Mutex::new(vec![None; num_columns]),
+            text_layouts: parking_lot::Mutex::new(vec![None; num_columns]),
+            damage: std::sync::OnceLock::new(),
         })
     }
 
@@ -2348,6 +2630,22 @@ impl ColumnarSSTable {
         Ok(ColumnHead::Kept(kept))
     }
 
+    /// 🔴 0.18.8: remember why this file is not what it was written as —
+    /// text offsets that do not line up, a block whose checksum does not
+    /// match. The first reason wins. The values that read as unreadable stay
+    /// NULL for a SELECT; the store asks for this before every write and
+    /// refuses, so nothing is written over data that cannot be read. Stays
+    /// for the life of this handle; restoring the file and reopening is what
+    /// clears it.
+    pub(crate) fn note_damage(&self, what: impl Into<String>) {
+        let _ = self.damage.set(what.into());
+    }
+
+    /// 0.18.8: why a read found this file damaged, if one did.
+    pub fn damage_reason(&self) -> Option<&str> {
+        self.damage.get().map(String::as_str)
+    }
+
     /// Bytes held by the kept column heads (see `column_heads`). Counted with
     /// the segment's decoded columns against the cache budget.
     pub(crate) fn column_head_bytes(&self) -> usize {
@@ -2627,17 +2925,97 @@ impl ColumnarSSTable {
         let start = entry.offset as usize;
         let end = start + entry.size as usize;
         let raw = self.read_segment_payload_owned(start, end)?;
-        let mut seg = TextSegment::from_owned(raw, self.num_rows)?;
         // 🔴 BLOB 列与 TEXT 同一个布局，字节却是任意的: "builder 已经校验过 UTF-8"
         // 的捷径对它不成立 —— get_str() 会把一段不是 UTF-8 的字节当成 `&str` 交给
         // 调用方（未定义行为）。凡是经由文本访问器读 BLOB 列的路径都踩在这上面
         // （0.18.5 上 `WHERE s IN (SELECT …)` 把 BLOB 列读成 TEXT，拿到的 String
-        // 里就不是合法的 UTF-8）。按 tag 关掉捷径: get_str 逐次校验（不是 UTF-8
-        // 的值返回 None），get_bytes 照旧给原始字节。
-        if matches!(self.column_tags.get(col_idx), Some(ColumnTypeTag::Blob)) {
-            seg.trust_utf8 = false;
+        // 里就不是合法的 UTF-8）。所以只有 TEXT 列按 UTF-8 核对。
+        let check = match self.column_tags.get(col_idx) {
+            Some(ColumnTypeTag::Text) => TextCheck::Utf8,
+            Some(ColumnTypeTag::Blob) => TextCheck::Offsets,
+            _ => TextCheck::Nothing,
+        };
+        let seg = TextSegment::from_owned(raw, self.num_rows, check)?;
+        let unreadable = seg.unreadable_rows();
+        if unreadable > 0 {
+            self.note_damage(format!(
+                "column {col_idx} holds text values whose offsets do not line up with their \
+                 bytes ({unreadable} of {} rows cannot be read)",
+                self.num_rows
+            ));
         }
         Ok(seg)
+    }
+
+    /// [`Self::read_text`] for a caller that copies the values onward — an
+    /// index build. A column with rows that cannot be read is an error: an
+    /// index built over it would answer from a text column that is not all
+    /// there, and say nothing.
+    pub(crate) fn read_text_strict(&self, col_idx: usize) -> Result<TextSegment> {
+        let seg = self.read_text(col_idx)?;
+        let unreadable = seg.unreadable_rows();
+        if unreadable > 0 {
+            return Err(StorageError::Corruption(format!(
+                "column {col_idx} holds text values whose offsets do not line up with their bytes \
+                 ({unreadable} of {} rows cannot be read)",
+                self.num_rows
+            )));
+        }
+        Ok(seg)
+    }
+
+    /// The offset table of TEXT / BLOB column `col_idx` (stored uncompressed),
+    /// checked entry by entry (see `unreadable_text_rows`) on the first read
+    /// and kept. The point readers — which read one pair of offsets at a time
+    /// — ask it before they trust a pair. Compressed text columns are decoded
+    /// whole instead and never get here.
+    pub(crate) fn text_layout(&self, col_idx: usize) -> Result<Arc<TextLayout>> {
+        if let Some(layout) = self
+            .text_layouts
+            .lock()
+            .get(col_idx)
+            .and_then(|layout| layout.clone())
+        {
+            return Ok(layout);
+        }
+        let entry = self
+            .column_index
+            .get(col_idx)
+            .ok_or_else(|| StorageError::InvalidData("column out of range".into()))?;
+        if !matches!(
+            self.column_tags.get(col_idx),
+            Some(ColumnTypeTag::Text | ColumnTypeTag::Blob)
+        ) {
+            return Ok(Arc::new(TextLayout { unreadable: None }));
+        }
+        let null_bytes = self.num_rows.div_ceil(8);
+        let offsets = entry.offset as usize + 1 + null_bytes;
+        let end = offsets + (self.num_rows + 1) * 4;
+        let seg_end = entry.offset as usize + entry.size as usize;
+        if end > seg_end {
+            return Err(self.column_too_short(col_idx));
+        }
+        let bytes = self.read_bytes_at(offsets, (self.num_rows + 1) * 4)?;
+        let unreadable = unreadable_text_rows(&bytes, self.num_rows, seg_end - end);
+        if let Some(bitmap) = &unreadable {
+            self.note_damage(format!(
+                "column {col_idx} holds text values whose offsets do not line up with their \
+                 bytes ({} of {} rows cannot be read)",
+                bitmap
+                    .iter()
+                    .map(|byte| byte.count_ones() as usize)
+                    .sum::<usize>(),
+                self.num_rows
+            ));
+        }
+        let layout = Arc::new(TextLayout { unreadable });
+        // Read without the lock: a concurrent reader of the same column does
+        // the same read once; whoever is second keeps the first one's result.
+        let mut layouts = self.text_layouts.lock();
+        Ok(match layouts.get_mut(col_idx) {
+            Some(slot) => slot.get_or_insert(layout).clone(),
+            None => layout,
+        })
     }
 
     /// Read a BLOB column — identical on-disk layout to text; the bytes are
@@ -2689,6 +3067,12 @@ impl ColumnarSSTable {
         let seg_end = seg_start + entry.size as usize;
         if strings_region > seg_end {
             return Err(self.column_too_short(col_idx));
+        }
+        // 0.18.8: the pair of offsets read below is only trusted once the
+        // whole table has been checked — a pair on its own cannot say whether
+        // it points into another row's bytes.
+        if self.text_layout(col_idx)?.is_unreadable(row_idx) {
+            return Ok(None);
         }
 
         // Single read: null byte (1B) + offset pair (8B) = 9 bytes.
@@ -5024,6 +5408,190 @@ mod tests {
             file_data, file_len as usize,
             "exactly one copy is published"
         );
+    }
+}
+
+/// 0.18.8: 文本 / BLOB 列的偏移表逐项校验（`unreadable_text_rows`）。这里直接喂载荷,
+/// 不经过文件 —— BLOB 列默认是压缩存的, 集成测试里改不到它的偏移表。
+#[cfg(test)]
+mod text_offset_tests {
+    use super::*;
+
+    /// 一列的载荷, 按写入端的布局: `[空值位图][偏移 u32 × (行数 + 1)][字节]`。
+    fn text_payload(values: &[Option<&[u8]>]) -> Vec<u8> {
+        let mut nulls = vec![0u8; values.len().div_ceil(8)];
+        let mut offsets = 0u32.to_le_bytes().to_vec();
+        let mut strings = Vec::new();
+        for (i, v) in values.iter().enumerate() {
+            match v {
+                Some(bytes) => strings.extend_from_slice(bytes),
+                None => nulls[i / 8] |= 1 << (i % 8),
+            }
+            offsets.extend_from_slice(&(strings.len() as u32).to_le_bytes());
+        }
+        let mut data = nulls;
+        data.extend_from_slice(&offsets);
+        data.extend_from_slice(&strings);
+        data
+    }
+
+    fn set_entry(payload: &mut [u8], rows: usize, entry: usize, value: u32) {
+        let at = rows.div_ceil(8) + entry * 4;
+        payload[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    /// 读不出来的行的下标, 和每一行读出来的字节（NULL 是 `None`）。
+    fn decoded(
+        payload: Vec<u8>,
+        rows: usize,
+        check: TextCheck,
+    ) -> (Vec<usize>, Vec<Option<Vec<u8>>>) {
+        let seg = TextSegment::from_owned(payload, rows, check).unwrap();
+        let unreadable = (0..rows).filter(|&i| seg.is_unreadable(i)).collect();
+        let values = (0..rows)
+            .map(|i| seg.get_bytes(i).map(<[u8]>::to_vec))
+            .collect();
+        (unreadable, values)
+    }
+
+    const VALUES: [Option<&[u8]>; 5] = [
+        Some(b"aa"),
+        Some(b"bbbb"),
+        Some(b"cc"),
+        Some(b"dddddd"),
+        Some(b"e"),
+    ];
+    /// `VALUES` 按行读出来的字节。
+    fn read() -> Vec<Option<Vec<u8>>> {
+        VALUES.iter().map(|v| v.map(<[u8]>::to_vec)).collect()
+    }
+
+    /// 写入端保证的四件事: 表从 0 开始、到字节区的末尾结束、没有一项越界、相邻两项不
+    /// 倒着走。犯了边界的那一项是自己错了, 用到它的两行读不出来; 倒着走的两项说不清,
+    /// 用到它们的三行读不出来。别的行照常。
+    #[test]
+    fn an_offset_table_is_checked_entry_by_entry() {
+        let rows = VALUES.len();
+        // 偏移是 0, 2, 6, 8, 14, 15。
+        for (entry, value, unreadable) in [
+            (2, 9, vec![1, 2, 3]), // 倒着走: 第 2 项挪到第 3 项后面
+            (2, 115, vec![1, 2]),  // 中间一项越过字节区的末尾
+            (5, 115, vec![4]),     // 最后一项越过末尾
+            (5, 13, vec![4]),      // 最后一项没到末尾
+            (0, 1, vec![0]),       // 第一项不从 0 开始
+        ] {
+            let mut payload = text_payload(&VALUES);
+            set_entry(&mut payload, rows, entry, value);
+            let (got_unreadable, got_values) = decoded(payload, rows, TextCheck::Utf8);
+            assert_eq!(got_unreadable, unreadable, "entry {entry} := {value}");
+            let read = read();
+            for i in 0..rows {
+                assert_eq!(
+                    got_values[i],
+                    if unreadable.contains(&i) {
+                        None
+                    } else {
+                        read[i].clone()
+                    },
+                    "entry {entry} := {value}, row {i}"
+                );
+            }
+        }
+
+        let (got_unreadable, got_values) = decoded(text_payload(&VALUES), rows, TextCheck::Utf8);
+        assert!(got_unreadable.is_empty());
+        assert_eq!(got_values, read());
+    }
+
+    /// 单调、不越界的偏移表也可以是错的: 一项落在多字节字符的中间。TEXT 列的值是按
+    /// `&str` 交出去的, 这样的两项都不可信。
+    #[test]
+    fn an_offset_inside_a_multibyte_character_makes_the_two_rows_unreadable() {
+        let values = [Some(&b"\xc3\xa9"[..]), Some(b"bb"), Some(b"cc")];
+        let mut payload = text_payload(&values);
+        // 第 1 项从 2 挪到 1: "é" 的第二个字节上。
+        set_entry(&mut payload, 3, 1, 1);
+        let seg = TextSegment::from_owned(payload, 3, TextCheck::Utf8).unwrap();
+        assert!(seg.is_unreadable(0) && seg.is_unreadable(1) && !seg.is_unreadable(2));
+        assert_eq!(seg.get_str(0), None);
+        assert_eq!(seg.get_str(1), None);
+        assert_eq!(seg.get_str(2), Some("cc"));
+        // 没动过的表: 三个值都在。
+        let seg = TextSegment::from_owned(text_payload(&values), 3, TextCheck::Utf8).unwrap();
+        assert_eq!(seg.get_str(0), Some("\u{e9}"));
+        assert_eq!(seg.unreadable_rows(), 0);
+    }
+
+    /// TEXT 列里有一行不是 UTF-8: 只有这一行读不出来, 其余的行逐行校验照常给出。同一个
+    /// 载荷放在 BLOB 列里: 字节是任意的, 全都读得出来。
+    #[test]
+    fn text_that_is_not_utf8_reads_as_null_only_in_the_row_that_holds_it() {
+        let values = [
+            Some(&b"aa"[..]),
+            Some(&[0xFF, 0xFE][..]),
+            Some(b"cc"),
+            Some(b"dd"),
+        ];
+        let payload = text_payload(&values);
+        let (unreadable, values_read) = decoded(payload.clone(), 4, TextCheck::Utf8);
+        assert_eq!(unreadable, vec![1]);
+        assert_eq!(
+            values_read,
+            vec![
+                Some(b"aa".to_vec()),
+                None,
+                Some(b"cc".to_vec()),
+                Some(b"dd".to_vec()),
+            ]
+        );
+        assert!(
+            !TextSegment::from_owned(payload.clone(), 4, TextCheck::Utf8)
+                .unwrap()
+                .trust_utf8
+        );
+
+        let (unreadable, values_read) = decoded(payload, 4, TextCheck::Offsets);
+        assert!(unreadable.is_empty());
+        assert_eq!(values_read[1], Some(vec![0xFF, 0xFE]));
+    }
+
+    /// 不是 TEXT / BLOB 的变长列（向量、空间）有自己的布局, 读它的某些路径图省事从这个
+    /// 解码器走一遍: 那些字节在这里什么都不核对 —— 按偏移表去读它们, 每一行都对不上,
+    /// 要是算数, 一张健康的表就被判成损坏的了。
+    #[test]
+    fn a_column_of_another_layout_is_never_judged_by_the_offset_table() {
+        // 按文本布局读没有意义的字节: 偏移表倒着走、不从 0 开始、不结束在字节区的末尾。
+        let mut bytes = vec![0u8];
+        for v in [7u32, 6, 5, 4, 3] {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        bytes.extend_from_slice(b"wxyz");
+        let seg = TextSegment::from_owned(bytes.clone(), 4, TextCheck::Nothing).unwrap();
+        assert_eq!(seg.unreadable_rows(), 0);
+        assert!(!seg.trust_utf8);
+        // 同样的字节当成 BLOB 列: 四行都读不出来。
+        let seg = TextSegment::from_owned(bytes, 4, TextCheck::Offsets).unwrap();
+        assert_eq!(seg.unreadable_rows(), 4);
+    }
+
+    /// BLOB 列的偏移表同样核对: 对不上的行读不出来, 不是别的行的字节、不是空串。
+    #[test]
+    fn a_blob_with_a_scrambled_offset_table_does_not_read_another_rows_bytes() {
+        let values = [
+            Some(&[0x00, 0x01][..]),
+            Some(&[0xFF, 0xFE][..]),
+            Some(b"ab"),
+            Some(b"c"),
+        ];
+        let mut payload = text_payload(&values);
+        // 偏移是 0, 2, 4, 6, 7; 第 2 项挪到第 3 项后面。
+        set_entry(&mut payload, 4, 2, 7);
+        let (unreadable, values_read) = decoded(payload, 4, TextCheck::Offsets);
+        assert_eq!(unreadable, vec![1, 2, 3]);
+        assert_eq!(values_read[0], Some(vec![0x00, 0x01]));
+        assert_eq!(values_read[1], None);
+        assert_eq!(values_read[2], None);
+        assert_eq!(values_read[3], None);
     }
 }
 

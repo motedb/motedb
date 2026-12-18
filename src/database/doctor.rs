@@ -146,8 +146,36 @@ impl MoteDB {
                     .iter()
                     .filter(|s| s.kind == UnopenableKind::Missing)
                     .collect();
+                // 🔴 0.18.8: a segment that opened and is loaded, and that a
+                // read found not to be what was written.
+                let corrupt: Vec<&_> = unopenable
+                    .iter()
+                    .filter(|s| s.kind == UnopenableKind::Corrupt)
+                    .collect();
                 let mut detail = String::new();
+                if !corrupt.is_empty() {
+                    let list: Vec<String> = corrupt
+                        .iter()
+                        .map(|s| format!("{:010}.sst ({})", s.id, s.reason))
+                        .collect();
+                    detail.push_str(&format!(
+                        "{} segment file(s) {} damaged — a read found {} not what was written: \
+                         {}. The values affected read as NULL; the table takes no new rows and \
+                         VACUUM fails until the file is restored",
+                        corrupt.len(),
+                        if corrupt.len() == 1 { "is" } else { "are" },
+                        if corrupt.len() == 1 {
+                            "it is"
+                        } else {
+                            "they are"
+                        },
+                        list.join("; ")
+                    ));
+                }
                 if !damaged.is_empty() {
+                    if !detail.is_empty() {
+                        detail.push_str(" — ");
+                    }
                     let list: Vec<String> = damaged
                         .iter()
                         .map(|s| format!("{:010}.sst ({})", s.id, s.reason))

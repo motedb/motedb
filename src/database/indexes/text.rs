@@ -105,7 +105,8 @@ impl MoteDB {
 
         // ✅ Fallback: 批量流式扫描（每批10000行，避免内存爆炸）
         let mut backfill_count = 0usize;
-        let batch_iter = self.scan_table_rows_batched(table_name, 10000)?;
+        // 🔴 0.18.8: 读不出来的值是错误 —— 宽松的扫描把它当 NULL, 不进索引。
+        let batch_iter = self.scan_table_rows_batched_strict(table_name, 10000)?;
         for batch_result in batch_iter {
             let batch = batch_result?;
 
@@ -288,7 +289,8 @@ impl MoteDB {
             Some(sst) => sst.clone(),
             None => return Ok(0),
         };
-        let text_seg = match col_sst.read_text(col_position) {
+        // 0.18.8: 有读不出来的行也是错误 —— 索引不能建在一个不完整的文本列上。
+        let text_seg = match col_sst.read_text_strict(col_position) {
             Ok(seg) => seg,
             Err(_) => return Ok(0),
         };
@@ -340,7 +342,7 @@ impl MoteDB {
 
         let segs = store.segments_snapshot();
         let mut cursor = crate::storage::col_segment::KeyOrderCursor::new(&segs);
-        // 每个段的文本列在第一次读到它的行时解码一次; 读不出来的段整段跳过
+        // 每个段的文本列在第一次读到它的行时解码一次
         enum TextCol {
             NotLoaded,
             Failed,
@@ -349,12 +351,21 @@ impl MoteDB {
         let mut texts: Vec<TextCol> = (0..segs.len()).map(|_| TextCol::NotLoaded).collect();
         let mut batch: Vec<(RowId, String)> = Vec::with_capacity(10000);
         let mut total = 0usize;
+        // 🔴 0.18.8: 读不出来的段不再整段跳过。此前这样的段只是不进索引, 索引照样建成、
+        // 登记 —— 建在一个不完整的文本列上, `MATCH` 少给行, 什么都不说。
+        let mut unreadable: Option<(usize, StorageError)> = None;
 
-        while let Some((s, i)) = cursor.next_position(&segs) {
+        while unreadable.is_none() {
+            let Some((s, i)) = cursor.next_position(&segs) else {
+                break;
+            };
             if matches!(texts[s], TextCol::NotLoaded) {
-                texts[s] = match segs[s].sst.read_text(col_position) {
+                texts[s] = match segs[s].sst.read_text_strict(col_position) {
                     Ok(t) => TextCol::Loaded(t),
-                    Err(_) => TextCol::Failed,
+                    Err(e) => {
+                        unreadable = Some((s, e));
+                        TextCol::Failed
+                    }
                 };
             }
             let TextCol::Loaded(tseg) = &texts[s] else {
@@ -371,6 +382,13 @@ impl MoteDB {
                 total += self.batch_insert_texts(index_name, &refs)?;
                 batch.clear();
             }
+        }
+        if let Some((s, e)) = unreadable {
+            return Err(StorageError::Corruption(format!(
+                "the text column {col_position} of table '{table_name}' cannot be read from \
+                 segment {:010}.sst, so text index '{index_name}' is not built: {e}",
+                segs[s].id
+            )));
         }
         if !batch.is_empty() {
             let refs: Vec<(RowId, &str)> = batch.iter().map(|(id, s)| (*id, s.as_str())).collect();

@@ -627,6 +627,9 @@ impl Segment {
                 .sst
                 .read_binary(ci)
                 .map_err(|e| unreadable(&e.to_string()))?;
+            if t.is_unreadable(idx) {
+                return Err(unreadable("its offsets do not line up with its bytes"));
+            }
             return Ok(t
                 .get_bytes(idx)
                 .map(|b| Value::Blob(crate::types::ArcBytes::new(b.to_vec())))
@@ -652,6 +655,35 @@ impl Segment {
         col_types: &[crate::types::ColumnType],
     ) -> Vec<crate::types::Value> {
         self.decode_row_at(idx, col_types, true)
+    }
+
+    /// [`Self::get_row_at_idx`] for a caller that copies the row onward — a
+    /// scan that feeds `INSERT … SELECT`, an index build, an UPDATE's new
+    /// version. Every column goes through
+    /// [`Self::try_read_column_at_idx`]: a value that cannot be read is an
+    /// error, never a NULL that would be taken for the old value.
+    pub fn try_get_row_at_idx(
+        &self,
+        idx: usize,
+        col_types: &[crate::types::ColumnType],
+    ) -> crate::Result<Vec<crate::types::Value>> {
+        col_types
+            .iter()
+            .enumerate()
+            .map(|(ci, ct)| {
+                self.try_read_column_at_idx(idx, ci, ct)
+                    .map_err(|e| self.unreadable_row_error(ci, &e.to_string()))
+            })
+            .collect()
+    }
+
+    /// A strict row read failed: name the segment file — that is what the
+    /// operator has to look at.
+    fn unreadable_row_error(&self, ci: usize, what: &str) -> crate::StorageError {
+        crate::StorageError::Corruption(format!(
+            "segment {:010}.sst: column {ci} cannot be read: {what}",
+            self.id
+        ))
     }
 
     /// 整列缓存视图下的行读取器（见 [`CachedRowReader`]）。
@@ -915,6 +947,9 @@ impl Segment {
                 let mut cache = self.col_cache.lock();
                 if let Some(cached) = cache.get(col_idx) {
                     return match cached {
+                        CachedCol::Text(t) if t.is_unreadable(row_idx) => {
+                            Err(unreadable("its offsets do not line up with its bytes"))
+                        }
                         CachedCol::Text(t) => Ok(t.get_str(row_idx).map(|s| s.to_string())),
                         _ => Err(unreadable("the column cache holds another kind of column")),
                     };
@@ -924,9 +959,13 @@ impl Segment {
                 .sst
                 .read_text(col_idx)
                 .map_err(|e| unreadable(&e.to_string()))?;
-            let result = t.get_str(row_idx).map(|s| s.to_string());
+            let result = if t.is_unreadable(row_idx) {
+                Err(unreadable("its offsets do not line up with its bytes"))
+            } else {
+                Ok(t.get_str(row_idx).map(|s| s.to_string()))
+            };
             self.col_cache.lock().insert(col_idx, CachedCol::Text(t));
-            return Ok(result);
+            return result;
         }
 
         // Uncompressed text — use page-level cache (file layout below).
@@ -939,6 +978,15 @@ impl Segment {
         let seg_end = entry.offset as usize + entry.size as usize;
         if strings_region > seg_end {
             return Err(unreadable("it holds fewer bytes than its rows need"));
+        }
+        // 🔴 0.18.8: 这一对偏移只有整张表核对过才可信 —— 单看一对, 说不出它指的是不是
+        // 别的行的字节。此前偏移倒着走的行在这里读成空串, 指到字节区外面的是 NULL。
+        let layout = self
+            .sst
+            .text_layout(col_idx)
+            .map_err(|e| unreadable(&e.to_string()))?;
+        if layout.is_unreadable(row_idx) {
+            return Err(unreadable("its offsets do not line up with its bytes"));
         }
 
         if head.is_null(row_idx) {
@@ -1205,11 +1253,23 @@ fn decode_row_cached(
 }
 
 /// [`CachedRowReader`] 的可存放形式: 段由 `Arc` 持有, 可以放进迭代器里逐行往下走
-/// （`MoteDB::scan_table_rows_streaming` 按段读多段的表）。读法相同。
+/// （`MoteDB::scan_table_rows_streaming` 按段读多段的表）。
+///
+/// 两种读法。[`OwnedRowReader::new`] 与 [`CachedRowReader::row`] 相同: 读不出来的值是
+/// NULL —— 给只读的 SELECT 用, 一个坏值不让整张表查不了。
+///
+/// 🔴 0.18.8: [`OwnedRowReader::new_strict`] 给"读了要往下写"的调用方
+/// （`MoteDB::scan_table_rows_streaming_strict`）: UPDATE 的新版本、建索引、导出。此前它们
+/// 也拿 NULL: 一列解不开, 每一行的这一列都是 NULL, 调用方照样往下走, 把 NULL 写回了表、
+/// 写进了索引和导出文件。现在解不开的列、文本列里偏移对不上的行、读不出来的向量 / 空间值
+/// 都是错误。
 pub(crate) struct OwnedRowReader {
     seg: Arc<Segment>,
     col_types: Vec<crate::types::ColumnType>,
     cols: Vec<Option<CachedCol>>,
+    /// 严格的形式: 段里有的某一列整列解不开的原因; 段里没有的列（加列之前的段）是
+    /// NULL, 不在此列。宽松的形式不用它。
+    undecodable: Vec<Option<String>>,
 }
 
 impl OwnedRowReader {
@@ -1219,10 +1279,68 @@ impl OwnedRowReader {
             seg,
             col_types,
             cols,
+            undecodable: Vec::new(),
         }
     }
 
     pub(crate) fn row(&self, idx: usize) -> Vec<crate::types::Value> {
         decode_row_cached(&self.seg, &self.cols, &self.col_types, idx)
+    }
+
+    pub(crate) fn new_strict(seg: Arc<Segment>, col_types: Vec<crate::types::ColumnType>) -> Self {
+        let cols = cached_cols(&seg, &col_types);
+        let mut undecodable = vec![None; col_types.len()];
+        for ci in 0..col_types.len() {
+            if cols[ci].is_some() {
+                continue;
+            }
+            let Some(&tag) = seg.sst.column_tags.get(ci) else {
+                continue; // a column added after this segment was written: NULL is its value
+            };
+            // 向量 / 空间列逐行读, 不在这里。
+            undecodable[ci] = if tag.is_fixed() {
+                seg.sst.read_fixed_i64(ci).err()
+            } else if matches!(tag, ColumnTypeTag::Text | ColumnTypeTag::Blob) {
+                seg.sst.read_text_strict(ci).err()
+            } else {
+                None
+            }
+            .map(|e| e.to_string());
+        }
+        Self {
+            seg,
+            col_types,
+            cols,
+            undecodable,
+        }
+    }
+
+    pub(crate) fn try_row(&self, idx: usize) -> crate::Result<Vec<crate::types::Value>> {
+        let unreadable = |ci: usize, what: &str| self.seg.unreadable_row_error(ci, what);
+        let mut row = Vec::with_capacity(self.col_types.len());
+        for (ci, ct) in self.col_types.iter().enumerate() {
+            if let Some(Some(err)) = self.undecodable.get(ci) {
+                return Err(unreadable(ci, err));
+            }
+            match self.cols.get(ci) {
+                // The cached handles only exist for columns that decoded; a
+                // text column that decoded may still hold unreadable rows.
+                Some(Some(cached)) => {
+                    if let CachedCol::Text(text) = cached {
+                        if text.is_unreadable(idx) {
+                            return Err(unreadable(
+                                ci,
+                                "its offsets do not line up with their bytes",
+                            ));
+                        }
+                    }
+                    row.push(decode_cached_value(cached, idx, ct));
+                }
+                // Vector / spatial (read per row), and a column this segment
+                // predates (NULL is its value).
+                _ => row.push(self.seg.try_read_column_at_idx(idx, ci, ct)?),
+            }
+        }
+        Ok(row)
     }
 }

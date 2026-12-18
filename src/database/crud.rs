@@ -1941,6 +1941,29 @@ impl MoteDB {
         table_name: &str,
         batch_size: usize,
     ) -> Result<TableRowBatchedIterator> {
+        self.scan_table_rows_batched_with(table_name, batch_size, false)
+    }
+
+    /// 🔴 0.18.8: [`Self::scan_table_rows_batched`] 读出来的行要往下写的形式 —— 建索引、
+    /// 导出。同一批行、同样的批次; 区别在值: 段里读不出来的值（解不开的列、文本列里偏移
+    /// 对不上的行）是 `Err`, 不是 NULL。宽松的那个把它们当 NULL 给出来, 此前建索引、导出
+    /// 照样往下走, 把 NULL 写了进去。
+    ///
+    /// 只对列存（ColSegmentStore）的表有区别: 行在 LSM 里的表不经过列解码。
+    pub fn scan_table_rows_batched_strict(
+        &self,
+        table_name: &str,
+        batch_size: usize,
+    ) -> Result<TableRowBatchedIterator> {
+        self.scan_table_rows_batched_with(table_name, batch_size, true)
+    }
+
+    fn scan_table_rows_batched_with(
+        &self,
+        table_name: &str,
+        batch_size: usize,
+        strict: bool,
+    ) -> Result<TableRowBatchedIterator> {
         ensure_open!(self);
         // Get table schema first (validates table exists)
         let schema = self.table_registry.get_table(table_name)?;
@@ -1953,7 +1976,7 @@ impl MoteDB {
         {
             return Ok(TableRowBatchedIterator {
                 lsm_iter: None,
-                stream: Some(self.scan_table_rows_streaming(table_name)?),
+                stream: Some(self.scan_table_rows_streaming_with(table_name, strict)?),
                 batch_size,
                 pending_err: None,
                 _table_name: table_name.to_string(),
@@ -2008,6 +2031,28 @@ impl MoteDB {
     /// println!("Total rows: {}", count);
     /// ```
     pub fn scan_table_rows_streaming(&self, table_name: &str) -> Result<TableRowStreamingIterator> {
+        self.scan_table_rows_streaming_with(table_name, false)
+    }
+
+    /// 🔴 0.18.8: [`Self::scan_table_rows_streaming`] 读出来的行要往下写的形式 ——
+    /// UPDATE 的新版本、建索引、导出。同一批行、同样的顺序; 区别在值: 段里读不出来的值
+    /// （解不开的列、文本列里偏移对不上的行）是 `Err`, 不是 NULL。宽松的那个把它们当 NULL
+    /// 给出来, 只读的 SELECT 要的是这个; 此前往下写的调用方也用它, 读不出来的旧值就以 NULL
+    /// 的样子写回了表、写进了索引和导出文件。
+    ///
+    /// 只对列存（ColSegmentStore）的表有区别: 行在 LSM 里的表不经过列解码。
+    pub fn scan_table_rows_streaming_strict(
+        &self,
+        table_name: &str,
+    ) -> Result<TableRowStreamingIterator> {
+        self.scan_table_rows_streaming_with(table_name, true)
+    }
+
+    fn scan_table_rows_streaming_with(
+        &self,
+        table_name: &str,
+        strict: bool,
+    ) -> Result<TableRowStreamingIterator> {
         ensure_open!(self);
         let schema = self.table_registry.get_table(table_name)?;
         let col_types = schema.col_types();
@@ -2038,6 +2083,7 @@ impl MoteDB {
                     col_types: col_types.to_vec(),
                     readers: (0..n).map(|_| None).collect(),
                     visited: vec![0; n],
+                    strict,
                 })),
             });
         }
@@ -2086,6 +2132,52 @@ impl MoteDB {
                 use_raw,
             },
         })
+    }
+
+    /// 🔴 0.18.8: 这个库里已知损坏的段文件 —— 打不开的, 和读出来不是写下去的那些 ——
+    /// `(表名, 段号)` 升序。把读到的行往下写、而取行走的是只读路径的语句（`INSERT …
+    /// SELECT` 的 SELECT、UPDATE 按行号取回旧行）在读之前取一份, 读完用
+    /// [`Self::damage_found_since`] 问一句: 读的过程中才发现的损坏, 取行处不报错, 值是
+    /// NULL —— 不问的话这个 NULL 就以旧值的样子写下去了。
+    pub(crate) fn damage_snapshot(&self) -> Vec<(String, u64)> {
+        use crate::storage::col_segment::UnopenableKind;
+        let mut out: Vec<(String, u64)> = Vec::new();
+        for entry in self.col_segment_stores.iter() {
+            let (table, store) = entry.pair();
+            out.extend(
+                store
+                    .unopenable_segments()
+                    .into_iter()
+                    .filter(|s| matches!(s.kind, UnopenableKind::Damaged | UnopenableKind::Corrupt))
+                    .map(|s| (table.clone(), s.id)),
+            );
+        }
+        out.sort_unstable();
+        out
+    }
+
+    /// 读之前取的快照与现在的差: 这期间新发现损坏的段。有就报错 —— 说出段文件和原因,
+    /// `what` 是这条语句要做的事。此时这条语句还没有写任何东西。
+    pub(crate) fn damage_found_since(&self, before: &[(String, u64)], what: &str) -> Result<()> {
+        use crate::storage::col_segment::UnopenableKind;
+        for entry in self.col_segment_stores.iter() {
+            let (table, store) = entry.pair();
+            for s in store.unopenable_segments() {
+                if !matches!(s.kind, UnopenableKind::Damaged | UnopenableKind::Corrupt) {
+                    continue;
+                }
+                if before.binary_search(&(table.clone(), s.id)).is_ok() {
+                    continue;
+                }
+                return Err(StorageError::Corruption(format!(
+                    "{what} read a value that cannot be read: segment {:010}.sst of table '{}' \
+                     is damaged ({}) — writing it on would put a NULL in place of real data; \
+                     nothing was written",
+                    s.id, table, s.reason
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Raw byte streaming scan — returns (row_id, raw_data_bytes) without decoding.
@@ -4578,6 +4670,9 @@ struct ColSegmentScan {
     segs: Vec<Arc<crate::storage::col_segment::Segment>>,
     cursor: crate::storage::col_segment::KeyOrderCursor,
     col_types: Vec<ColumnType>,
+    /// 🔴 0.18.8: `true` —— 读不出来的值是 `Err`（`scan_table_rows_streaming_strict`）;
+    /// `false` —— 是 NULL（`scan_table_rows_streaming`, 只读的 SELECT 用）。
+    strict: bool,
     /// 每个段的整列缓存读取器（按段记: key 有重叠时相邻的两行可能来自不同的段）。
     readers: Vec<Option<crate::storage::col_segment::OwnedRowReader>>,
     /// 每个段已经访问的行数
@@ -4593,23 +4688,38 @@ impl ColSegmentScan {
         let (s, i) = self.cursor.next_position(&self.segs)?;
         let seg = &self.segs[s];
         let row_id = (seg.sst.row_map.key(i) & 0xFFFFFFFF) as RowId;
-        let row = if let Some(reader) = &self.readers[s] {
-            reader.row(i)
+        let read: crate::Result<Row> = if let Some(reader) = &self.readers[s] {
+            match self.strict {
+                true => reader.try_row(i),
+                false => Ok(reader.row(i)),
+            }
         } else {
             self.visited[s] += 1;
             if self.visited[s] > POINT_READ_BUDGET {
-                let reader = crate::storage::col_segment::OwnedRowReader::new(
-                    Arc::clone(seg),
-                    self.col_types.clone(),
-                );
-                let row = reader.row(i);
+                let reader = if self.strict {
+                    crate::storage::col_segment::OwnedRowReader::new_strict(
+                        Arc::clone(seg),
+                        self.col_types.clone(),
+                    )
+                } else {
+                    crate::storage::col_segment::OwnedRowReader::new(
+                        Arc::clone(seg),
+                        self.col_types.clone(),
+                    )
+                };
+                let row = match self.strict {
+                    true => reader.try_row(i),
+                    false => Ok(reader.row(i)),
+                };
                 self.readers[s] = Some(reader);
                 row
+            } else if self.strict {
+                seg.try_get_row_at_idx(i, &self.col_types)
             } else {
-                seg.get_row_at_idx(i, &self.col_types)
+                Ok(seg.get_row_at_idx(i, &self.col_types))
             }
         };
-        Some(Ok((row_id, row)))
+        Some(read.map(|row| (row_id, row)))
     }
 }
 

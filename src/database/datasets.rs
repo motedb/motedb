@@ -169,9 +169,10 @@ impl MoteDB {
         }
         // Native delete: scan the manifest, remove rows of this dataset.
         let mut victims: Vec<(u64, Vec<Value>)> = Vec::new();
-        let iter = self.scan_table_rows_streaming(DATASET_MANIFEST_TABLE)?;
-        for item in iter.flatten() {
-            let (rid, row) = item;
+        // 🔴 0.18.8: 读不出来的值是错误 —— 宽松的扫描把它当 NULL。
+        let iter = self.scan_table_rows_streaming_strict(DATASET_MANIFEST_TABLE)?;
+        for item in iter {
+            let (rid, row) = item?;
             if matches!(row.first(), Some(Value::Text(d)) if d.as_str() == name) {
                 victims.push((rid, row));
             }
@@ -203,7 +204,8 @@ impl MoteDB {
         }
         let mut manifest: Vec<(String, HashSet<u64>)> = Vec::new(); // first-seen table order
         let mut idx: HashMap<String, usize> = HashMap::new();
-        let iter = self.scan_table_rows_streaming(DATASET_MANIFEST_TABLE)?;
+        // 🔴 0.18.8: 导出把读到的值往下写 —— 读不出来的值是错误, 不是 NULL。
+        let iter = self.scan_table_rows_streaming_strict(DATASET_MANIFEST_TABLE)?;
         for item in iter.flatten() {
             let (_rid, row) = item;
             let (Some(Value::Text(d)), Some(Value::Text(t)), Some(Value::Integer(id))) = (

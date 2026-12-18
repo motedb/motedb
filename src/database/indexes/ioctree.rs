@@ -68,11 +68,27 @@ impl MoteDB {
                 if let Ok(schema) = self.table_registry.get_table(&table) {
                     if let Some(col_def) = schema.columns.iter().find(|c| c.name == column) {
                         let pos = col_def.position;
-                        let iter = self.scan_table_rows_streaming(&table)?;
+                        // 🔴 0.18.8: 严格读 —— 读不出来的值是错误, 不是不进索引的 NULL;
+                        // 遇到就把刚建的空索引撤掉, 整条报错。
+                        let iter = self.scan_table_rows_streaming_strict(&table)?;
                         for result in iter {
                             let (row_id, row) = match result {
                                 Ok(r) => r,
-                                Err(_) => continue,
+                                Err(e) => {
+                                    if let Some(store) = self.col_segment_stores.get(&table) {
+                                        let _ =
+                                            store.refuse_over_damaged_segment("an index built now");
+                                    }
+                                    self.discard_index(
+                                        &crate::database::index_metadata::IndexMetadata::new(
+                                            name.to_string(),
+                                            table.clone(),
+                                            column.clone(),
+                                            crate::database::index_metadata::IndexType::Octree,
+                                        ),
+                                    );
+                                    return Err(e);
+                                }
                             };
                             if let Some(crate::types::Value::Spatial(geometry)) = row.get(pos) {
                                 if geometry.is_3d() {
@@ -263,7 +279,8 @@ impl MoteDB {
 
         let mut count = 0usize;
         let mut guard = index.write();
-        let iter = self.scan_table_rows_streaming(table_name)?;
+        // 🔴 0.18.8: 读不出来的值是错误 —— 宽松的扫描把它当 NULL, 不进索引。
+        let iter = self.scan_table_rows_streaming_strict(table_name)?;
         for result in iter {
             let (row_id, row) = result?;
             if let Some(crate::types::Value::Spatial(geometry)) = row.get(position) {

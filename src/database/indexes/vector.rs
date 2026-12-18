@@ -728,7 +728,9 @@ impl MoteDB {
                 // lsm_engine.scan_range fallback only saw LSM data and returned
                 // nothing for ColSegmentStore-resident tables.
                 if vectors_to_index.is_empty() {
-                    match self.scan_table_rows_streaming(table_name) {
+                    // 🔴 0.18.8: 严格读 —— 读不出来的向量是错误（记在 debug 日志里, 这一行
+                    // 不进图; 新鲜度护栏照旧管这种缺行）, 不是 NULL。
+                    match self.scan_table_rows_streaming_strict(table_name) {
                         Ok(iter) => {
                             for result in iter {
                                 match result {
