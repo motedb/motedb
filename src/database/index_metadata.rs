@@ -508,6 +508,47 @@ pub(crate) fn adopt_unregistered_indexes(
     adopted
 }
 
+impl crate::database::core::MoteDB {
+    /// 🔴 0.18.7: Take back an index whose build was refused before it read the table —
+    /// a segment file of the table cannot be opened. Out of memory, out of the registry,
+    /// off disk: nothing empty is left for a later build under the same name to trip
+    /// over ("already exists"), or for the next `open()` to adopt as if it were complete.
+    pub(crate) fn discard_index(&self, meta: &IndexMetadata) {
+        match meta.index_type {
+            IndexType::Vector => {
+                self.vector_indexes.remove(&meta.name);
+            }
+            IndexType::Text => {
+                self.text_indexes.remove(&meta.name);
+            }
+            IndexType::Column => {
+                self.column_indexes.remove(&meta.name);
+                let alias = format!("{}.{}", meta.table_name, meta.column_name);
+                if alias != meta.name {
+                    self.column_indexes.remove(&alias);
+                }
+            }
+            IndexType::Octree => {
+                self.ioctree_indexes.remove(&meta.name);
+            }
+        }
+        if self.index_registry.get(&meta.name).is_some() {
+            let _ = self.index_registry.remove(&meta.name);
+        }
+        let indexes_dir = self.path.join("indexes");
+        let paths = meta.paths_on_disk(&indexes_dir);
+        if !self.index_registry.paths_shared_with_other_indexes(
+            &indexes_dir,
+            &paths,
+            std::slice::from_ref(&meta.name),
+        ) {
+            for path in &paths {
+                crate::database::table::remove_index_files(path);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

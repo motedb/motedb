@@ -188,6 +188,23 @@ pub enum ColumnTypeTag {
 }
 
 impl ColumnTypeTag {
+    /// The tag a segment header carries for a column of this type, and back
+    /// (`None` for a byte no writer emits).
+    pub(crate) fn from_byte(b: u8) -> Option<Self> {
+        Some(match b {
+            0 => Self::Integer,
+            1 => Self::Float,
+            2 => Self::Bool,
+            3 => Self::Timestamp,
+            4 => Self::Text,
+            5 => Self::Vector,
+            6 => Self::Spatial,
+            7 => Self::Blob,
+            8 => Self::Date,
+            _ => return None,
+        })
+    }
+
     fn from_column_type(ct: &ColumnType) -> Self {
         match ct {
             ColumnType::Integer => Self::Integer,
@@ -1758,6 +1775,37 @@ impl ColumnarSSTable {
         let num_columns = header.num_columns as usize;
         let num_rows = header.num_rows as usize;
 
+        // 🔴 0.18.7: 头部和页脚里的数此前没有人看。列数超过头部放得下的、行号表落在文件
+        // 外面的, 之后在切片上 panic（带着整个进程）; 列的类型标签不认识的, 被转成一个不存在
+        // 的枚举值。现在都是"这个段打不开", 由打开它的那一方按打不开的段处理。
+        if num_columns > MAX_COLUMNS {
+            return Err(StorageError::InvalidData(format!(
+                "the segment header describes {num_columns} columns; a header holds at most {MAX_COLUMNS}"
+            )));
+        }
+        if let Some(column) =
+            (0..num_columns).find(|&i| ColumnTypeTag::from_byte(header.column_tags[i]).is_none())
+        {
+            return Err(StorageError::InvalidData(format!(
+                "column {column} of the segment has an unknown type tag {}",
+                header.column_tags[column]
+            )));
+        }
+        let column_index_end = (HEADER_SIZE + num_columns * COLUMN_INDEX_ENTRY_SIZE) as u64;
+        let (_, keys_size, timestamps_size, deleted_len) = RowMap::compute_sizes(num_rows);
+        let row_map_len = (keys_size + timestamps_size + deleted_len) as u64;
+        let body_end = file_len - FOOTER_SIZE as u64;
+        if column_index_end > body_end
+            || row_map_offset < column_index_end
+            || row_map_offset > body_end
+            || row_map_len > body_end - row_map_offset
+        {
+            return Err(StorageError::InvalidData(format!(
+                "the segment's column index or row map lies outside the file \
+                 ({num_columns} columns, {num_rows} rows, {file_len} bytes)"
+            )));
+        }
+
         // Read column index.
         let ci_size = num_columns * COLUMN_INDEX_ENTRY_SIZE;
         let ci_start = HEADER_SIZE;
@@ -1884,7 +1932,7 @@ impl ColumnarSSTable {
 
         let column_tags: Vec<ColumnTypeTag> = header.column_tags[..num_columns]
             .iter()
-            .map(|&t| unsafe { std::mem::transmute(t) })
+            .map(|&t| ColumnTypeTag::from_byte(t).expect("validated when the header was read"))
             .collect();
 
         // Cache the file handle for column data reads (seek+read on demand).
@@ -2120,106 +2168,101 @@ impl ColumnarSSTable {
         None
     }
 
-    /// Read a fixed column as an i64 array (zero-copy from mmap).
-    /// Decompress segment data if needed. Format: [flag: u8] [data].
-    fn decompress_segment<'a>(
-        &self,
-        data: &'a [u8],
-        _col_idx: usize,
-    ) -> std::borrow::Cow<'a, [u8]> {
-        if data.is_empty() {
-            return std::borrow::Cow::Borrowed(data);
+    /// A column's payload without its flag byte, decompressed if the flag says
+    /// so. A payload that is not what its flag byte says — compressed bytes
+    /// that do not decompress, a paged block with fewer bytes than its page
+    /// table promises, an encoded column shorter than its own null bitmap, a
+    /// flag nobody writes — is an error. 🔴 0.18.7: 此前这几种都把字节原样交出去,
+    /// 压缩后的字节就被当成了值。
+    fn decompress_payload<'a>(&self, data: &'a [u8]) -> Result<std::borrow::Cow<'a, [u8]>> {
+        use std::borrow::Cow;
+        fn undecodable(flag: u8, how: &str, e: impl std::fmt::Display) -> StorageError {
+            StorageError::Corruption(format!(
+                "its bytes are flagged {flag} ({how}) but do not decode: {e}"
+            ))
         }
-        match data[0] {
-            1 => match snap::raw::Decoder::new().decompress_vec(&data[1..]) {
-                Ok(v) => std::borrow::Cow::Owned(v),
-                Err(_) => std::borrow::Cow::Borrowed(&data[1..]),
-            },
-            2 => match zstd::decode_all(&data[1..]) {
-                Ok(v) => std::borrow::Cow::Owned(v),
-                Err(_) => std::borrow::Cow::Borrowed(&data[1..]),
-            },
-            3 => Self::decompress_paged(data),
-            4 => {
-                // 🚀 Timestamp delta-of-delta: [flag=4][null_bitmap][encoded]
+        let Some((&flag, body)) = data.split_first() else {
+            return Err(StorageError::InvalidData("Empty segment".into()));
+        };
+        Ok(match flag {
+            0 => Cow::Borrowed(body),
+            1 => Cow::Owned(
+                snap::raw::Decoder::new()
+                    .decompress_vec(body)
+                    .map_err(|e| undecodable(flag, "Snappy", e))?,
+            ),
+            2 => Cow::Owned(zstd::decode_all(body).map_err(|e| undecodable(flag, "zstd", e))?),
+            3 => Cow::Owned(Self::decompress_paged(data)?),
+            4..=6 => {
+                // 🚀 Timestamp delta-of-delta (4) / Float XOR (5) / Integer
+                // delta+varint (6): [flag][null_bitmap][encoded]
                 let null_bytes = self.num_rows.div_ceil(8);
-                // A payload shorter than its own null bitmap is a torn column:
-                // hand back what there is (the decoders read NULLs), do not panic.
-                let Some(encoded) = data.get(1 + null_bytes..) else {
-                    return std::borrow::Cow::Borrowed(&data[1..]);
+                let (bitmap, encoded) = data
+                    .get(1..)
+                    .and_then(|rest| rest.split_at_checked(null_bytes))
+                    .ok_or_else(|| {
+                        StorageError::InvalidData(format!(
+                            "it holds {} bytes after the flag, fewer than the null bitmap of its {} rows",
+                            data.len() - 1,
+                            self.num_rows
+                        ))
+                    })?;
+                let vals = match flag {
+                    4 => i64_slice_to_bytes(&crate::storage::columnar::gorilla::decode_timestamps(
+                        encoded,
+                        self.num_rows,
+                    )),
+                    5 => f64_slice_to_bytes(&crate::storage::columnar::gorilla::decode_floats(
+                        encoded,
+                        self.num_rows,
+                    )),
+                    _ => i64_slice_to_bytes(&crate::storage::columnar::gorilla::decode_integers(
+                        encoded,
+                        self.num_rows,
+                    )),
                 };
-                let vals =
-                    crate::storage::columnar::gorilla::decode_timestamps(encoded, self.num_rows);
-                let mut out = Vec::with_capacity(null_bytes + vals.len() * 8);
-                out.extend_from_slice(&data[1..1 + null_bytes]);
-                out.extend_from_slice(&i64_slice_to_bytes(&vals));
-                std::borrow::Cow::Owned(out)
+                let mut out = Vec::with_capacity(bitmap.len() + vals.len());
+                out.extend_from_slice(bitmap);
+                out.extend_from_slice(&vals);
+                Cow::Owned(out)
             }
-            5 => {
-                // 🚀 Float XOR: [flag=5][null_bitmap][encoded]
-                let null_bytes = self.num_rows.div_ceil(8);
-                // A payload shorter than its own null bitmap is a torn column:
-                // hand back what there is (the decoders read NULLs), do not panic.
-                let Some(encoded) = data.get(1 + null_bytes..) else {
-                    return std::borrow::Cow::Borrowed(&data[1..]);
-                };
-                let vals = crate::storage::columnar::gorilla::decode_floats(encoded, self.num_rows);
-                let mut out = Vec::with_capacity(null_bytes + vals.len() * 8);
-                out.extend_from_slice(&data[1..1 + null_bytes]);
-                out.extend_from_slice(&f64_slice_to_bytes(&vals));
-                std::borrow::Cow::Owned(out)
+            _ => {
+                return Err(StorageError::InvalidData(format!(
+                    "its bytes carry compression flag {flag}, which no writer emits"
+                )))
             }
-            6 => {
-                // 🚀 Integer delta+varint: [flag=6][null_bitmap][encoded]
-                let null_bytes = self.num_rows.div_ceil(8);
-                // A payload shorter than its own null bitmap is a torn column:
-                // hand back what there is (the decoders read NULLs), do not panic.
-                let Some(encoded) = data.get(1 + null_bytes..) else {
-                    return std::borrow::Cow::Borrowed(&data[1..]);
-                };
-                let vals =
-                    crate::storage::columnar::gorilla::decode_integers(encoded, self.num_rows);
-                let mut out = Vec::with_capacity(null_bytes + vals.len() * 8);
-                out.extend_from_slice(&data[1..1 + null_bytes]);
-                out.extend_from_slice(&i64_slice_to_bytes(&vals));
-                std::borrow::Cow::Owned(out)
-            }
-            _ => std::borrow::Cow::Borrowed(&data[1..]),
-        }
+        })
     }
 
-    /// Decompress page-level zstd data. Concatenates all decompressed pages.
-    fn decompress_paged(data: &[u8]) -> std::borrow::Cow<'_, [u8]> {
-        if data.len() < 5 {
-            return std::borrow::Cow::Borrowed(&data[1..]);
-        }
-        let page_count = u32::from_le_bytes([data[1], data[2], data[3], data[4]]) as usize;
-        let header_size = 1 + 4 + page_count * 4;
-        if data.len() < header_size {
-            return std::borrow::Cow::Borrowed(&data[1..]);
-        }
-        // Read page sizes
-        let page_sizes: Vec<usize> = (0..page_count)
-            .map(|i| {
-                let off = 5 + i * 4;
-                u32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]])
-                    as usize
-            })
-            .collect();
-        // Decompress each page and concatenate
-        let mut offset = header_size;
+    /// Decompress page-level zstd data — `[flag=3][page_count: u32][page sizes:
+    /// u32 × count][pages…]` — and concatenate the pages. A block with fewer
+    /// bytes than its page table promises, or a page that does not decompress,
+    /// is an error.
+    fn decompress_paged(data: &[u8]) -> Result<Vec<u8>> {
+        let short = || {
+            StorageError::InvalidData(format!(
+                "it is a paged block of {} bytes, fewer than its page table needs",
+                data.len()
+            ))
+        };
+        let count = data.get(1..5).ok_or_else(short)?;
+        let page_count = u32::from_le_bytes([count[0], count[1], count[2], count[3]]) as usize;
+        let sizes_end = 5 + page_count * 4;
+        let sizes = data.get(5..sizes_end).ok_or_else(short)?;
         let mut result = Vec::new();
-        for &psize in &page_sizes {
-            if offset + psize > data.len() {
-                break;
-            }
-            match zstd::decode_all(&data[offset..offset + psize]) {
-                Ok(decompressed) => result.extend_from_slice(&decompressed),
-                Err(_) => result.extend_from_slice(&data[offset..offset + psize]),
-            }
+        let mut offset = sizes_end;
+        for size in sizes.chunks_exact(4) {
+            let psize = u32::from_le_bytes([size[0], size[1], size[2], size[3]]) as usize;
+            let page = data.get(offset..offset + psize).ok_or_else(short)?;
+            let decompressed = zstd::decode_all(page).map_err(|e| {
+                StorageError::Corruption(format!(
+                    "it is a paged zstd block but a page does not decode: {e}"
+                ))
+            })?;
+            result.extend_from_slice(&decompressed);
             offset += psize;
         }
-        std::borrow::Cow::Owned(result)
+        Ok(result)
     }
 
     /// Read a single fixed-width column value at a specific row index WITHOUT
@@ -2245,7 +2288,7 @@ impl ColumnarSSTable {
         // Strategy: read just the bytes we need via seek+read (bypasses
         // decompression for uncompressed segments, which is the common case).
         let seg_start = entry.offset as usize;
-        let _seg_end = seg_start + entry.size as usize;
+        let seg_end = seg_start + entry.size as usize;
 
         // Read the flag byte first.
         let flag = if !self.file_data.is_empty() {
@@ -2274,6 +2317,11 @@ impl ColumnarSSTable {
         // Values: data_start + null_bytes .. end
         let null_offset = data_start + row_idx / 8;
         let value_offset = data_start + null_bytes + row_idx * elem_size;
+        // 🔴 0.18.7: 只在本列自己的条目里读。短了一截的列此前读的是邻列的字节 —— 值是
+        // 错的, 不报错; 条目落在文件末尾时是 panic。
+        if null_offset >= seg_end || value_offset + elem_size > seg_end {
+            return Err(self.column_too_short(col_idx));
+        }
 
         // Read null bitmap byte.
         let null_byte = if !self.file_data.is_empty() {
@@ -2310,6 +2358,16 @@ impl ColumnarSSTable {
         };
 
         Ok(Some(val))
+    }
+
+    /// The error for a column whose entry cannot hold what the segment's rows
+    /// need. The bytes after the entry belong to the next column.
+    fn column_too_short(&self, col_idx: usize) -> StorageError {
+        let entry = &self.column_index[col_idx];
+        StorageError::InvalidData(format!(
+            "column {col_idx} holds {} bytes, fewer than its {} rows need",
+            entry.size, self.num_rows
+        ))
     }
 
     /// Read raw bytes from the file at an absolute offset. Uses the cached file
@@ -2377,8 +2435,12 @@ impl ColumnarSSTable {
                 "compressed segment — use full-column decode".into(),
             ));
         }
-        // Header (null bitmap + dim), then just this row's floats.
+        // Header (null bitmap + dim), then just this row's floats — inside
+        // this column's entry, never the next column's bytes.
         let data_start = seg_start + 1;
+        if data_start + null_bytes + 2 > seg_end {
+            return Err(self.column_too_short(col_idx));
+        }
         let head = self.read_bytes_at(data_start, null_bytes + 2)?;
         if (head[row_idx / 8] >> (row_idx % 8)) & 1 != 0 {
             return Ok(None);
@@ -2389,7 +2451,7 @@ impl ColumnarSSTable {
         }
         let row_off = data_start + null_bytes + 2 + row_idx * dim * 4;
         if row_off + dim * 4 > seg_end {
-            return Ok(None);
+            return Err(self.column_too_short(col_idx));
         }
         let bytes = self.read_bytes_at(row_off, dim * 4)?;
         Ok(Some(
@@ -2413,6 +2475,9 @@ impl ColumnarSSTable {
             return Some(0);
         }
         let null_bytes = self.num_rows.div_ceil(8);
+        if 1 + null_bytes > entry.size as usize {
+            return None;
+        }
         let head = self
             .read_bytes_at(entry.offset as usize, 1 + null_bytes)
             .ok()?;
@@ -2496,9 +2561,9 @@ impl ColumnarSSTable {
         self.read_text(col_idx)
     }
 
-    /// Read a column segment's payload (after the flag byte) into an owned Vec.
-    /// Handles Snappy decompression. The returned Vec is the raw segment payload
-    /// WITHOUT the flag byte — ready for from_owned.
+    /// Read a column segment's payload (after the flag byte) into an owned
+    /// Vec, decompressed. The returned Vec is the raw segment payload WITHOUT
+    /// the flag byte — ready for from_owned.
     fn read_segment_payload_owned(&self, start: usize, end: usize) -> Result<Vec<u8>> {
         // The range comes from the file's column index, which no checksum
         // covers: a torn entry must read as an error, not panic.
@@ -2507,67 +2572,10 @@ impl ColumnarSSTable {
                 "column bytes {start}..{end} are not a range"
             )));
         }
-        let len = end - start;
-        if len == 0 {
-            return Err(StorageError::InvalidData("Empty segment".into()));
-        }
-        // Read the raw bytes (with flag byte).
-        let raw = if !self.file_data.is_empty() {
-            self.file_data
-                .get(start..end)
-                .ok_or_else(|| {
-                    StorageError::InvalidData(format!(
-                        "column bytes {start}..{end} lie outside the segment file"
-                    ))
-                })?
-                .to_vec()
-        } else if let Some(ref mmap) = self.mmap {
-            if end <= mmap.len() {
-                mmap[start..end].to_vec()
-            } else {
-                return Err(StorageError::InvalidData("mmap out of bounds".into()));
-            }
-        } else {
-            let mut buf = vec![0u8; len];
-
-            let ok = if let Some(ref cached) = self.file {
-                read_exact_at(cached, &mut buf, start as u64).is_ok()
-            } else if let Ok(f) = std::fs::File::open(&self.path) {
-                read_exact_at(&f, &mut buf, start as u64).is_ok()
-            } else {
-                false
-            };
-            if !ok {
-                return Err(StorageError::InvalidData("read failed".into()));
-            }
-            buf
-        };
-        // Check flag byte and decompress if needed.
-        if raw[0] == 1 {
-            // Snappy compressed.
-            match snap::raw::Decoder::new().decompress_vec(&raw[1..]) {
-                Ok(decompressed) => Ok(decompressed),
-                Err(_) => Ok(raw[1..].to_vec()),
-            }
-        } else if raw[0] == 2 {
-            // zstd compressed
-            match zstd::decode_all(&raw[1..]) {
-                Ok(decompressed) => Ok(decompressed),
-                Err(_) => Ok(raw[1..].to_vec()),
-            }
-        } else if raw[0] == 3 {
-            // 🚀 page-level zstd — decompress all pages and concatenate
-            match Self::decompress_paged(&raw) {
-                std::borrow::Cow::Owned(v) => Ok(v),
-                std::borrow::Cow::Borrowed(b) => Ok(b.to_vec()),
-            }
-        } else {
-            // Uncompressed — skip flag byte via drain (no realloc).
-            let mut data = raw;
-            data.drain(..1);
-            data.shrink_to_fit();
-            Ok(data)
-        }
+        let raw = self
+            .read_raw_range(start, end)
+            .ok_or_else(|| StorageError::InvalidData("read failed".into()))?;
+        Ok(self.decompress_payload(&raw)?.into_owned())
     }
 
     /// Read a single text value at a specific row index WITHOUT decoding the
@@ -2597,6 +2605,11 @@ impl ColumnarSSTable {
         let data_base = seg_start + 1; // skip flag byte
         let offsets_region = data_base + null_bytes;
         let strings_region = offsets_region + (self.num_rows + 1) * 4;
+        // 🔴 0.18.7: 同 read_fixed_i64_at —— 偏移和字符串都只能落在本列的条目里。
+        let seg_end = seg_start + entry.size as usize;
+        if strings_region > seg_end {
+            return Err(self.column_too_short(col_idx));
+        }
 
         // Single read: null byte (1B) + offset pair (8B) = 9 bytes.
         // Read them in one seek+read to minimize syscall count.
@@ -2606,13 +2619,14 @@ impl ColumnarSSTable {
         // Read null byte + offsets in one combined read if they're close enough.
         // null_off and off_pos may be far apart, so read separately but batch
         // the offset pair (8 bytes) in one read.
+        if null_off >= seg_end {
+            return Err(self.column_too_short(col_idx));
+        }
         let null_byte = if !self.file_data.is_empty() {
-            self.file_data.get(null_off).copied().unwrap_or(0)
+            self.file_data[null_off]
         } else {
             let mut buf = [0u8; 1];
-            if self.read_raw(null_off, &mut buf).is_err() {
-                return Ok(None);
-            }
+            self.read_raw(null_off, &mut buf)?;
             buf[0]
         };
         if (null_byte >> (row_idx % 8)) & 1 != 0 {
@@ -2620,15 +2634,14 @@ impl ColumnarSSTable {
         }
 
         // Read offset pair (8 bytes).
+        if off_pos + 8 > seg_end {
+            return Err(self.column_too_short(col_idx));
+        }
         let mut off_buf = [0u8; 8];
         if !self.file_data.is_empty() {
-            if off_pos + 8 <= self.file_data.len() {
-                off_buf.copy_from_slice(&self.file_data[off_pos..off_pos + 8]);
-            } else {
-                return Ok(None);
-            }
-        } else if self.read_raw(off_pos, &mut off_buf).is_err() {
-            return Ok(None);
+            off_buf.copy_from_slice(&self.file_data[off_pos..off_pos + 8]);
+        } else {
+            self.read_raw(off_pos, &mut off_buf)?;
         }
         let start = u32::from_le_bytes([off_buf[0], off_buf[1], off_buf[2], off_buf[3]]) as usize;
         let end = u32::from_le_bytes([off_buf[4], off_buf[5], off_buf[6], off_buf[7]]) as usize;
@@ -2639,69 +2652,94 @@ impl ColumnarSSTable {
 
         // Read string bytes.
         let str_pos = strings_region + start;
+        if str_pos + len > seg_end {
+            return Err(self.column_too_short(col_idx));
+        }
         let mut str_buf = vec![0u8; len];
         if !self.file_data.is_empty() {
-            if str_pos + len <= self.file_data.len() {
-                str_buf.copy_from_slice(&self.file_data[str_pos..str_pos + len]);
-            }
+            str_buf.copy_from_slice(&self.file_data[str_pos..str_pos + len]);
         } else {
-            let _ = self.read_raw(str_pos, &mut str_buf);
+            self.read_raw(str_pos, &mut str_buf)?;
         }
         Ok(Some(String::from_utf8_lossy(&str_buf).into_owned()))
     }
 
-    /// Read column segment bytes into an owned Vec (zero extra copy for the
-    /// uncompressed case). Used by read_fixed_i64/read_text to avoid the
-    /// Cow::into_owned() round-trip. The returned Vec INCLUDES the flag byte.
+    /// Read a column segment's raw bytes (flag byte included) into an owned
+    /// Vec; empty when the range lies outside the file or cannot be read.
     pub fn read_segment_bytes_owned(&self, start: usize, end: usize) -> Vec<u8> {
-        let len = end - start;
-        // If file_data is populated (small files), slice it.
-        if !self.file_data.is_empty() {
-            return self.file_data[start..start + len].to_vec();
-        }
-        // mmap path (if enabled).
-        if let Some(ref mmap) = self.mmap {
-            if end <= mmap.len() {
-                return mmap[start..end].to_vec();
-            }
-        }
-        // Seek+read into a fresh Vec.
-        let mut buf = vec![0u8; len];
-
-        let ok = if let Some(ref cached) = self.file {
-            read_exact_at(cached, &mut buf, start as u64).is_ok()
-        } else if let Ok(f) = std::fs::File::open(&self.path) {
-            read_exact_at(&f, &mut buf, start as u64).is_ok()
-        } else {
-            false
+        // The range comes from the file's column index, which no checksum
+        // covers: outside the file there is nothing to return, not a panic.
+        let Some(raw) = self.read_raw_range(start, end) else {
+            return Vec::new();
         };
-        if ok {
-            buf
-        } else {
-            Vec::new()
-        }
+        raw
     }
 
-    /// Read column segment bytes via seek+read from file. Only reads the
-    /// specific column's bytes — NOT the entire file. This avoids mmap
-    /// page residency and keeps RSS low (<30MB for embedded devices).
+    /// Read column segment bytes via seek+read from file — only this
+    /// column's bytes, not the entire file — decompressed. A column that
+    /// cannot be read comes back empty; [`Self::try_read_segment_bytes`] is
+    /// the form that says so.
     pub fn read_segment_bytes(
         &self,
         start: usize,
         end: usize,
-        col_idx: usize,
+        _col_idx: usize,
     ) -> std::borrow::Cow<'_, [u8]> {
+        self.try_read_segment_bytes(start, end)
+            .unwrap_or(std::borrow::Cow::Borrowed(&[]))
+    }
+
+    /// A column's bytes, flag byte and all, decompressed; an error when they
+    /// cannot be read or are not what the flag says (see
+    /// [`Self::decompress_payload`]). The callers that copy values onward —
+    /// merges, index builds, the scans that refuse to skip — use this one.
+    fn try_read_segment_bytes(
+        &self,
+        start: usize,
+        end: usize,
+    ) -> Result<std::borrow::Cow<'_, [u8]>> {
+        use std::borrow::Cow;
+        let outside = || {
+            StorageError::InvalidData(format!(
+                "column bytes {start}..{end} lie outside the segment file"
+            ))
+        };
         if !self.file_data.is_empty() {
-            return self.decompress_segment(&self.file_data[start..end], col_idx);
+            return self.decompress_payload(self.file_data.get(start..end).ok_or_else(outside)?);
         }
         if let Some(ref mmap) = self.mmap {
-            if end <= mmap.len() {
-                return self.decompress_segment(&mmap[start..end], col_idx);
-            }
+            return self.decompress_payload(mmap.get(start..end).ok_or_else(outside)?);
         }
-        let len = end - start;
-        let mut buf = vec![0u8; len];
+        let Some(raw) = self.read_raw_range(start, end) else {
+            return Err(StorageError::InvalidData("read failed".into()));
+        };
+        // The bytes live in a local buffer: an uncompressed payload is copied
+        // out of it (as before); a decompressed one is owned already.
+        self.decompress_payload_owned(raw).map(Cow::Owned)
+    }
 
+    /// [`Self::decompress_payload`] over bytes that were read into a buffer of
+    /// their own — the result never borrows from it.
+    fn decompress_payload_owned(&self, raw: Vec<u8>) -> Result<Vec<u8>> {
+        match self.decompress_payload(&raw)? {
+            std::borrow::Cow::Borrowed(body) => Ok(body.to_vec()),
+            std::borrow::Cow::Owned(decompressed) => Ok(decompressed),
+        }
+    }
+
+    /// The file's bytes in `start..end` as they are, when the range lies
+    /// inside the file and can be read.
+    fn read_raw_range(&self, start: usize, end: usize) -> Option<Vec<u8>> {
+        if start > end {
+            return None;
+        }
+        if !self.file_data.is_empty() {
+            return self.file_data.get(start..end).map(<[u8]>::to_vec);
+        }
+        if let Some(ref mmap) = self.mmap {
+            return (end <= mmap.len()).then(|| mmap[start..end].to_vec());
+        }
+        let mut buf = vec![0u8; end - start];
         let ok = if let Some(ref cached) = self.file {
             read_exact_at(cached, &mut buf, start as u64).is_ok()
         } else if let Ok(f) = std::fs::File::open(&self.path) {
@@ -2709,11 +2747,7 @@ impl ColumnarSSTable {
         } else {
             false
         };
-        if ok {
-            self.decompress_segment(&buf, col_idx).into_owned().into()
-        } else {
-            std::borrow::Cow::Owned(Vec::new())
-        }
+        ok.then_some(buf)
     }
 
     /// Read spatial geometries from column segment.
@@ -2772,7 +2806,7 @@ impl ColumnarSSTable {
         let seg_end = seg_start + entry.size as usize;
         // Decompress the segment (Snappy-flagged) before parsing — the on-disk
         // layout is [flag][compressed or raw bytes], same as Fixed/Text segments.
-        let seg_bytes = self.read_segment_bytes(seg_start, seg_end, col_idx);
+        let seg_bytes = self.try_read_segment_bytes(seg_start, seg_end)?;
         let data = seg_bytes.as_ref();
         let null_bytes = self.num_rows.div_ceil(8);
         if self.num_rows == 0 {
@@ -2879,6 +2913,34 @@ impl ColumnarSSTable {
         Some(row)
     }
 
+    /// Whether the entry of vector column `col_idx` holds what it must: a raw
+    /// flag, the null bitmap, a dimension, and that many f32 per row. O(1) —
+    /// the head of the column, not its values. A caller that would otherwise
+    /// skip a segment it cannot decode calls this first, so that it can say so.
+    pub fn check_vector_column_layout(&self, col_idx: usize) -> Result<()> {
+        if col_idx >= self.column_tags.len() || self.num_rows == 0 {
+            return Ok(());
+        }
+        let entry = &self.column_index[col_idx];
+        let seg_start = entry.offset as usize;
+        let seg_end = seg_start + entry.size as usize;
+        let null_bytes = self.num_rows.div_ceil(8);
+        let head = self
+            .read_bytes_at(seg_start, 1 + null_bytes + 2)
+            .map_err(|_| self.column_too_short(col_idx))?;
+        if head[0] != 0 {
+            return Err(StorageError::InvalidData(format!(
+                "column {col_idx} is a vector column but its bytes carry compression flag {}",
+                head[0]
+            )));
+        }
+        let dim = u16::from_le_bytes([head[1 + null_bytes], head[2 + null_bytes]]) as usize;
+        if seg_start + 1 + null_bytes + 2 + self.num_rows * dim * 4 > seg_end {
+            return Err(self.column_too_short(col_idx));
+        }
+        Ok(())
+    }
+
     /// Read vector data from column segment.
     /// Format: [flag: u8] [null_bitmap] [dim: u16 LE] [f32×dim per row]
     /// Decode a whole Vector column into an aligned `VectorSegment`
@@ -2888,11 +2950,8 @@ impl ColumnarSSTable {
             .column_index
             .get(col_idx)
             .ok_or_else(|| StorageError::InvalidData("column out of range".into()))?;
-        let seg_bytes = self.read_segment_bytes(
-            entry.offset as usize,
-            (entry.offset + entry.size) as usize,
-            col_idx,
-        );
+        let seg_bytes = self
+            .try_read_segment_bytes(entry.offset as usize, (entry.offset + entry.size) as usize)?;
         let data = seg_bytes.as_ref();
         let null_bytes = self.num_rows.div_ceil(8);
         if null_bytes + 2 > data.len() {
@@ -2901,11 +2960,12 @@ impl ColumnarSSTable {
         let dim = u16::from_le_bytes([data[null_bytes], data[null_bytes + 1]]) as usize;
         let stride = dim * 4;
         let data_start = null_bytes + 2;
-        let n = if stride == 0 {
-            0
-        } else {
-            ((data.len() - data_start) / stride).min(self.num_rows)
-        };
+        // 🔴 0.18.7: 维数读自没有校验和的字节。先按它核对载荷的长度, 再按它分配 ——
+        // 此前一个损坏的维数能让下面这一行去分配几十 GB。
+        if stride > 0 && data.len() < data_start + self.num_rows * stride {
+            return Err(self.column_too_short(col_idx));
+        }
+        let n = if stride == 0 { 0 } else { self.num_rows };
         let mut floats = vec![0f32; self.num_rows * dim];
         copy_le_f32(
             &mut floats[..n * dim],
@@ -2925,11 +2985,8 @@ impl ColumnarSSTable {
         // and returns empty on failure) rather than slicing self.backing()
         // directly — backing() can be empty (length 0) when the SSTable is opened
         // zero-copy and no backing buffer is resident, which would panic here.
-        let seg_bytes = self.read_segment_bytes(
-            entry.offset as usize,
-            (entry.offset + entry.size) as usize,
-            col_idx,
-        );
+        let seg_bytes = self
+            .try_read_segment_bytes(entry.offset as usize, (entry.offset + entry.size) as usize)?;
         let data = seg_bytes.as_ref();
         let null_bytes = self.num_rows.div_ceil(8);
         if null_bytes + 2 > data.len() {

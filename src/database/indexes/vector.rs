@@ -653,6 +653,20 @@ impl MoteDB {
             }
         };
         let (table_name, column_name) = (table_name.as_str(), column_name.as_str());
+        // 🔴 0.18.7: built from the rows that are loaded; a segment file that
+        // cannot be opened keeps its rows out of the index for good. Nothing
+        // is left behind: the empty index created above goes with the error.
+        if let Some(store) = self.col_segment_stores.get(table_name) {
+            if let Err(e) = store.refuse_over_damaged_segment("an index built now") {
+                self.discard_index(&crate::database::index_metadata::IndexMetadata::new(
+                    name.to_string(),
+                    table_name.to_string(),
+                    column_name.to_string(),
+                    crate::database::index_metadata::IndexType::Vector,
+                ));
+                return Err(e);
+            }
+        }
 
         // 获取列在schema中的位置
         if let Ok(schema) = self.table_registry.get_table(table_name) {

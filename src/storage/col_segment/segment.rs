@@ -941,6 +941,12 @@ impl Segment {
         let data_base = entry.offset as usize + 1; // skip flag
         let offsets_region = data_base + null_bytes;
         let strings_region = offsets_region + (num_rows + 1) * 4;
+        // 🔴 0.18.7: 偏移和字符串只能落在本列自己的条目里。此前只按整个文件划界,
+        // 短了一截的列读到的是邻列的字节。
+        let seg_end = entry.offset as usize + entry.size as usize;
+        if strings_region > seg_end {
+            return Err(unreadable("it holds fewer bytes than its rows need"));
+        }
 
         // Null check: read 1 byte for this row's null bit.
         let null_off = data_base + row_idx / 8;
@@ -963,8 +969,8 @@ impl Segment {
         // Read the offset pair for this row (start, end) — 8 bytes.
         let off_pos = offsets_region + row_idx * 4;
         let (start, end) = if !self.sst.file_data.is_empty() {
-            if off_pos + 8 > self.sst.file_data.len() {
-                return Err(unreadable("its offsets are outside the file"));
+            if off_pos + 8 > seg_end {
+                return Err(unreadable("its offsets lie outside the column"));
             }
             let s = u32::from_le_bytes(self.sst.file_data[off_pos..off_pos + 4].try_into().unwrap())
                 as usize;
@@ -996,6 +1002,9 @@ impl Segment {
                         let len = end.saturating_sub(start);
                         if len == 0 {
                             return Ok(Some(String::new()));
+                        }
+                        if str_pos + len > seg_end {
+                            return Err(unreadable("a value lies outside the column"));
                         }
                         // Sanity check against CORRUPTION, not length: a value
                         // can never be longer than its whole column region.
@@ -1055,6 +1064,9 @@ impl Segment {
             return Err(unreadable("a value is longer than the column"));
         }
         let str_pos = strings_region + start;
+        if str_pos + len > seg_end {
+            return Err(unreadable("a value lies outside the column"));
+        }
         if !self.sst.file_data.is_empty() {
             if let Some(bytes) = self.sst.file_data.get(str_pos..str_pos + len) {
                 return Ok(Some(String::from_utf8_lossy(bytes).into_owned()));

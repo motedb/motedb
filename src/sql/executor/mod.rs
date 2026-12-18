@@ -24682,8 +24682,21 @@ impl QueryExecutor {
                 let column_pos = schema
                     .get_column_position(&stmt.column)
                     .ok_or_else(|| MoteDBError::ColumnNotFound(stmt.column.clone()))?;
-                self.db
-                    .backfill_text_index(&index_name, &stmt.table, column_pos)?;
+                // 🔴 0.18.7: 回填失败不留索引（内存里的、盘上的空索引都带走）—— 此前这里的
+                // `?` 把一个空的、没登记的索引留在两处, 同名再建报 "already exists"。
+                if let Err(e) = self
+                    .db
+                    .backfill_text_index(&index_name, &stmt.table, column_pos)
+                {
+                    self.db
+                        .discard_index(&crate::database::index_metadata::IndexMetadata::new(
+                            index_name.clone(),
+                            stmt.table.clone(),
+                            stmt.column.clone(),
+                            crate::database::index_metadata::IndexType::Text,
+                        ));
+                    return Err(e);
+                }
 
                 // 3️⃣ Register metadata
                 let metadata = crate::database::index_metadata::IndexMetadata::new(
@@ -24727,6 +24740,11 @@ impl QueryExecutor {
                 // No-op, but return success
             }
             IndexType::Octree => {
+                // 🔴 0.18.7: backfilled from the rows that are loaded; a segment file that
+                // cannot be opened keeps its rows out of the index for good.
+                if let Some(store) = self.db.col_segment_stores.get(&stmt.table) {
+                    store.refuse_over_damaged_segment("an index built now")?;
+                }
                 // Create i-Octree index for 3D point cloud data
                 self.db.create_ioctree_index(&index_name)?;
 
@@ -28012,6 +28030,15 @@ impl QueryExecutor {
                 if !seg.sst.row_map.has_full_keys_loaded() {
                     let _ = seg.sst.load_full_keys();
                 }
+            }
+            // 🔴 0.18.7: 向量列的字节与它的维数对不上（或读不出来）时, 下面的计划只是
+            // 把这一段跳过 —— 近邻查询返回 0 行, 照常成功。先核对每一段, 报出原因。
+            for seg in &segs {
+                seg.sst.check_vector_column_layout(col_pos).map_err(|e| {
+                    crate::StorageError::Corruption(format!(
+                        "the vector column '{col}' of table '{table}' cannot be read: {e}"
+                    ))
+                })?;
             }
             // 🔑 Top-K MAX-heap by (distance, key): peek() is the WORST kept
             // candidate; a new candidate replaces it only when strictly

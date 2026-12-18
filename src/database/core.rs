@@ -2100,6 +2100,11 @@ impl MoteDB {
                 // and emitted every replayed row a SECOND time (kill-recovery
                 // double-visibility: 8 seed rows reopened as 16).
                 store.note_overlapping_write();
+                // 🔴 0.18.7: a table with a damaged segment file takes no new
+                // rows — but these were committed before the damage was
+                // found, and dropping them would be the loss the refusal
+                // exists to prevent.
+                store.refuse_writes_for_damaged_segments(false);
                 for (key, op) in ops {
                     let ts = db
                         .write_lsn
@@ -2130,6 +2135,7 @@ impl MoteDB {
                 // a second crash (before any later checkpoint) can't lose
                 // them, and newest-wins dedup applies per key.
                 let _ = store.flush_buffer();
+                store.refuse_writes_for_damaged_segments(true);
             }
             if replayed > 0 {
                 debug_log!(

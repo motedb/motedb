@@ -34,6 +34,22 @@ impl MoteDB {
         // The name-only API resolves via the documented "{table}_{column}"
         // convention against Spatial columns.
         if let Some((table, column)) = self.resolve_octree_target(name) {
+            // 🔴 0.18.7: backfilled from the rows that are loaded; a segment file that
+            // cannot be opened keeps its rows out of the index for good. The empty index
+            // created above goes with the error.
+            if is_new {
+                if let Some(store) = self.col_segment_stores.get(&table) {
+                    if let Err(e) = store.refuse_over_damaged_segment("an index built now") {
+                        self.discard_index(&crate::database::index_metadata::IndexMetadata::new(
+                            name.to_string(),
+                            table.clone(),
+                            column.clone(),
+                            crate::database::index_metadata::IndexType::Octree,
+                        ));
+                        return Err(e);
+                    }
+                }
+            }
             // Tolerant registration: the SQL CREATE INDEX path also registers
             // (its own metadata is authoritative); "already exists" is fine.
             let metadata = crate::database::index_metadata::IndexMetadata::new(

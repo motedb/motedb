@@ -18,8 +18,8 @@ pub use manifest::{migrate_to_global, Manifest, ManifestState, SharedManifest, L
 pub use merge::MergeCursor;
 pub(crate) use segment::OwnedRowReader;
 pub use segment::Segment;
-pub(crate) use store::KeyOrderCursor;
 pub use store::{
     AggregateResult, ColSegmentStore, MultiAggResult, DEFAULT_COL_CACHE_BUDGET_BYTES,
     DEFAULT_VECTOR_COL_CACHE_BUDGET_BYTES,
 };
+pub(crate) use store::{KeyOrderCursor, UnopenableKind};

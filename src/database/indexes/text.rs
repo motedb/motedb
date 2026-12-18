@@ -59,14 +59,23 @@ impl MoteDB {
         let metadata = crate::database::index_metadata::IndexMetadata::new(
             name.to_string(),
             table.clone(),
-            column,
+            column.clone(),
             crate::database::index_metadata::IndexType::Text,
         );
         if let Err(e) = self.index_registry.register(metadata) {
             self.text_indexes.remove(name);
             return Err(e);
         }
-        self.backfill_text_index(name, &table, position)?;
+        if let Err(e) = self.backfill_text_index(name, &table, position) {
+            // 🔴 0.18.7: a fill that failed leaves no index behind.
+            self.discard_index(&crate::database::index_metadata::IndexMetadata::new(
+                name.to_string(),
+                table,
+                column,
+                crate::database::index_metadata::IndexType::Text,
+            ));
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -79,6 +88,11 @@ impl MoteDB {
         table_name: &str,
         column_pos: usize,
     ) -> Result<usize> {
+        // 🔴 0.18.7: filled from the rows that are loaded; a segment file that cannot be
+        // opened keeps its rows out of the index for good.
+        if let Some(store) = self.col_segment_stores.get(table_name) {
+            store.refuse_over_damaged_segment("an index built now")?;
+        }
         let start_time = std::time::Instant::now();
         if let Ok(count) = self.build_text_index_from_columnar(index_name, table_name, column_pos) {
             debug_log!(

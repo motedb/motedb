@@ -734,6 +734,15 @@ pub struct ColSegmentStore {
     /// Separate budget for decoded VECTOR columns (see
     /// DEFAULT_VECTOR_COL_CACHE_BUDGET_BYTES).
     vector_cache_budget_bytes: std::sync::atomic::AtomicUsize,
+    /// 🔴 0.18.7: segment files that could not be opened at recovery, with the
+    /// reason. Reported by `doctor()`; see [`UnopenableKind`] for what each
+    /// one costs the table. `damaged_segment_present` lets the write paths
+    /// answer "is there one?" without the lock.
+    unopenable_segments: Mutex<Vec<UnopenableSegment>>,
+    damaged_segment_present: std::sync::atomic::AtomicBool,
+    /// Whether a damaged segment refuses writes. Off only while the WAL
+    /// replay at open applies records that were committed before.
+    refuse_writes: std::sync::atomic::AtomicBool,
 }
 
 /// Default col_cache budget: 64MB per table. Caching decoded columns beyond
@@ -776,6 +785,26 @@ enum SegmentKeyStatus {
     Mixed,
     /// No key belongs to the table — pure crash residue, drop the segment.
     AllForeign,
+}
+
+/// 🔴 0.18.7: a segment file of a table that was not loaded at recovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnopenableKind {
+    /// The file is there and cannot be opened — a header or footer no writer
+    /// produced, bytes outside the file, an I/O error. It is left as it is:
+    /// while it exists the table takes no new rows and no merge forgets
+    /// anything, so restoring the file puts everything back.
+    Damaged,
+    /// The manifest lists the segment; its file is gone.
+    Missing,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct UnopenableSegment {
+    pub(crate) id: u64,
+    pub(crate) kind: UnopenableKind,
+    /// Why it could not be opened, in the reader's words.
+    pub(crate) reason: String,
 }
 
 impl ColSegmentStore {
@@ -832,6 +861,9 @@ impl ColSegmentStore {
             overlap_possible: std::sync::atomic::AtomicBool::new(false),
             pending_gc: Mutex::new(Vec::new()),
             gc_filter: parking_lot::RwLock::new(None),
+            unopenable_segments: Mutex::new(Vec::new()),
+            damaged_segment_present: std::sync::atomic::AtomicBool::new(false),
+            refuse_writes: std::sync::atomic::AtomicBool::new(true),
         });
         // 🔥 Auto-recover segments from the manifest + directory scan.
         // No-op for brand-new tables (empty state, empty dir). Handles the
@@ -844,6 +876,82 @@ impl ColSegmentStore {
     /// Lock-free segment snapshot (Arc clone) for read paths.
     fn segs(&self) -> Arc<Vec<Arc<Segment>>> {
         self.segments.load_full()
+    }
+
+    /// 🔴 0.18.7: the segment files that could not be opened at recovery, in
+    /// id order.
+    pub(crate) fn unopenable_segments(&self) -> Vec<UnopenableSegment> {
+        self.unopenable_segments.lock().clone()
+    }
+
+    fn note_unopenable_segment(&self, id: u64, kind: UnopenableKind, reason: &str) {
+        if kind == UnopenableKind::Damaged {
+            self.damaged_segment_present.store(true, Ordering::Release);
+        }
+        self.unopenable_segments.lock().push(UnopenableSegment {
+            id,
+            kind,
+            reason: reason.to_owned(),
+        });
+    }
+
+    /// The first damaged segment file of the table, if there is one.
+    fn first_damaged_segment(&self) -> Option<UnopenableSegment> {
+        if !self.damaged_segment_present.load(Ordering::Acquire) {
+            return None;
+        }
+        self.unopenable_segments
+            .lock()
+            .iter()
+            .find(|s| s.kind == UnopenableKind::Damaged)
+            .cloned()
+    }
+
+    /// Why a merge that forgets rows cannot run: it has not read the damaged
+    /// segment's versions, so whatever it drops — a tombstone, an old value —
+    /// or writes is decided without them, and looks complete.
+    fn merge_refusal(&self) -> Option<crate::StorageError> {
+        let s = self.first_damaged_segment()?;
+        Some(self.merge_stopped_error(&format!(
+            "segment {:010}.sst cannot be opened ({}); a merge reads every \
+             older version before it forgets any",
+            s.id, s.reason
+        )))
+    }
+
+    /// 🔴 0.18.7: the error that stops `what` while the table has a segment
+    /// file that cannot be opened: done now, it would leave out that
+    /// segment's rows and look complete. On 0.18.6 an INSERT of a key that
+    /// lives in the damaged file was accepted, and once the file was put back
+    /// the new row had taken the old one's place.
+    pub(crate) fn refuse_over_damaged_segment(&self, what: &str) -> Result<()> {
+        let Some(s) = self.first_damaged_segment() else {
+            return Ok(());
+        };
+        Err(crate::StorageError::Corruption(format!(
+            "table '{}': segment {:010}.sst cannot be opened ({}) — its rows are not loaded, \
+             and {} would leave them out until the file is restored, or removed to give \
+             them up",
+            self.table_name, s.id, s.reason, what
+        )))
+    }
+
+    /// 🔴 0.18.7: WAL replay at open applies records that were committed
+    /// before the damage was found; it must not be refused. Call it again
+    /// with `true` when that pass is over.
+    pub(crate) fn refuse_writes_for_damaged_segments(&self, on: bool) {
+        self.refuse_writes.store(on, Ordering::Release);
+    }
+
+    fn check_writable(&self) -> Result<()> {
+        // One relaxed load on the common path: no damaged segment.
+        if !self.damaged_segment_present.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if !self.refuse_writes.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.refuse_over_damaged_segment("a write")
     }
 
     /// Global-mode row keys are composite `(table_id << 32) | row_id`, so a
@@ -891,6 +999,9 @@ impl ColSegmentStore {
     /// 🔥 Stability: auto-compacts when segments exceed threshold, preventing
     /// unbounded segment accumulation from repeated writes.
     pub fn append_rows(&self, rows: &[(u64, u64, Vec<Value>)]) -> Result<()> {
+        if !rows.is_empty() {
+            self.check_writable()?;
+        }
         // Invalidate caches on write.
         if !rows.is_empty() {
             self.groupby_cache.write().clear();
@@ -916,6 +1027,7 @@ impl ColSegmentStore {
     /// append_rows requires (it takes &[(.., Vec<Value>)]). This is the hot
     /// path for single-row INSERT (saves one heap allocation per INSERT).
     pub fn append_row_ref(&self, key: u64, ts: u64, row: &[Value]) -> Result<()> {
+        self.check_writable()?;
         self.groupby_cache.write().clear();
         self.in_hash_cache.write().clear();
         let mut buf = self.write_buf.lock();
@@ -948,6 +1060,9 @@ impl ColSegmentStore {
     /// overlap_possible reset for the other half of the protocol.
     pub fn append_rows_marked(&self, rows: &[(u64, u64, Vec<Value>)]) -> Result<()> {
         if !rows.is_empty() {
+            self.check_writable()?;
+        }
+        if !rows.is_empty() {
             self.groupby_cache.write().clear();
             self.in_hash_cache.write().clear();
         }
@@ -964,6 +1079,7 @@ impl ColSegmentStore {
 
     /// 🔒 Round-10: single-row `append_rows_marked` (no Vec<Value> clone).
     pub fn append_row_ref_marked(&self, key: u64, ts: u64, row: &[Value]) -> Result<()> {
+        self.check_writable()?;
         self.groupby_cache.write().clear();
         self.in_hash_cache.write().clear();
         let mut buf = self.write_buf.lock();
@@ -996,6 +1112,7 @@ impl ColSegmentStore {
         if ops.is_empty() {
             return Ok(());
         }
+        self.check_writable()?;
         self.groupby_cache.write().clear();
         self.in_hash_cache.write().clear();
         let mut buf = self.write_buf.lock();
@@ -1015,6 +1132,7 @@ impl ColSegmentStore {
     /// the row in multi-segment scans (newest-version-wins with deleted=true).
     /// 🔥 Stability: auto-compacts when segments exceed threshold.
     pub fn append_tombstone(&self, key: u64, ts: u64) -> Result<()> {
+        self.check_writable()?;
         let col_types = self.col_types.load();
         let mut buf = self.write_buf.lock();
         // A tombstone always targets an existing (possibly segmented) key.
@@ -1228,6 +1346,17 @@ impl ColSegmentStore {
             let path = self.dir.join(format!("{:010}.sst", id));
             let _ = std::fs::remove_file(&path);
         }
+        // 🔴 0.18.7: a segment file that could not be opened is not in the
+        // list above. It goes with the table too.
+        self.unopenable_segments.lock().clear();
+        self.damaged_segment_present.store(false, Ordering::Release);
+        if let Ok(entries) = std::fs::read_dir(&self.dir) {
+            for entry in entries.flatten() {
+                if entry.path().extension().is_some_and(|e| e == "sst") {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
         // Delete the manifest file so a reopen finds no manifest → creates a
         // fresh one with no segments.
         if self.table_id == super::manifest::LOCAL_TABLE_ID {
@@ -1277,7 +1406,10 @@ impl ColSegmentStore {
                     false
                 }
             };
-            if !tiered {
+            // 🔴 0.18.7: a merge refused because of a damaged segment file
+            // would be refused by every query; the warning at recovery and
+            // `doctor()` say it once.
+            if !tiered && self.first_damaged_segment().is_none() {
                 if let Err(e) = self.force_compact_all() {
                     warn_log!("[Compaction] table '{}': {}", self.table_name, e);
                 }
@@ -5605,10 +5737,34 @@ impl ColSegmentStore {
         for id in loadable {
             let path = self.dir.join(format!("{:010}.sst", id));
             if !path.exists() {
+                // Only an id the manifest lists can be absent: orphans were
+                // just found on disk.
+                warn_log!(
+                    "[Recovery] table '{}': segment {:010}.sst is in the manifest but its \
+                     file is missing — its rows are not loaded; `doctor()` reports it",
+                    self.table_name,
+                    id
+                );
+                self.note_unopenable_segment(id, UnopenableKind::Missing, "its file is missing");
                 continue;
             }
-            let Ok(seg) = Segment::open(&path, id) else {
-                continue;
+            // 🔴 0.18.7: 此前打不开的段一声不响地跳过 —— 行消失、没有任何记录; 那一段里
+            // 有的主键还能再插一次, 文件修好放回去之后新行顶掉了原来那一行; ADD COLUMN 照常
+            // 成功, 放回去之后 COUNT(*) 是 0、按键查却有行。现在记下来（`doctor()` 报告）,
+            // 表不再收新行, 忘记行的合并不做, 文件原样留着。
+            let seg = match Segment::open(&path, id) {
+                Ok(seg) => seg,
+                Err(e) => {
+                    warn_log!(
+                        "[Recovery] table '{}': segment {:010}.sst cannot be opened ({}) — \
+                         not loaded; the file is kept and `doctor()` reports it",
+                        self.table_name,
+                        id,
+                        e
+                    );
+                    self.note_unopenable_segment(id, UnopenableKind::Damaged, &e.to_string());
+                    continue;
+                }
             };
             match self.segment_key_status(&seg) {
                 SegmentKeyStatus::Clean => {}
@@ -5742,6 +5898,18 @@ impl ColSegmentStore {
                 .filter(|id| !on_disk.contains(id))
                 .copied()
                 .collect();
+            if orphaned.is_empty() {
+                // 🔴 0.18.7: 不是脏关闭 —— 文件不在了, 以写模式打开也修不回来。
+                return Err(crate::error::StorageError::InvalidData(format!(
+                    "table '{}': the manifest lists segment(s) {missing:?} but {} \
+                     file{} missing, so {} rows are not there to read — the database opens \
+                     read-write and `doctor()` reports it",
+                    self.table_name,
+                    if missing.len() == 1 { "its" } else { "their" },
+                    if missing.len() == 1 { " is" } else { "s are" },
+                    if missing.len() == 1 { "its" } else { "their" }
+                )));
+            }
             return Err(crate::error::StorageError::InvalidData(format!(
                 "table '{}': segment files disagree with manifest \
                  (orphans {orphaned:?}, missing {missing:?}) — dirty close; \
@@ -5754,7 +5922,12 @@ impl ColSegmentStore {
         let mut loaded: Vec<Arc<Segment>> = Vec::with_capacity(on_disk.len());
         for id in &on_disk {
             let path = self.dir.join(format!("{:010}.sst", id));
-            let seg = Segment::open(&path, *id)?;
+            let seg = Segment::open(&path, *id).map_err(|e| {
+                crate::error::StorageError::InvalidData(format!(
+                    "table '{}': segment {id:010}.sst cannot be opened: {e}",
+                    self.table_name
+                ))
+            })?;
             match self.segment_key_status(&seg) {
                 SegmentKeyStatus::Clean => loaded.push(Arc::new(seg)),
                 SegmentKeyStatus::Mixed => {
@@ -5820,6 +5993,11 @@ impl ColSegmentStore {
     /// ran it on any multi-segment table, so one legacy-shaped query rewrote
     /// the whole table.
     pub fn force_compact_all(&self) -> Result<()> {
+        // 🔴 0.18.7: said here, before the count check, so VACUUM reports a
+        // table whose damaged segment is its only one.
+        if let Some(e) = self.merge_refusal() {
+            return Err(e);
+        }
         // 🔒 Round-9: same lock-first snapshot protocol as compact_once.
         let _guard = self.flush_merge_lock.lock();
         let old_segs: Vec<Arc<Segment>> = {
@@ -5956,6 +6134,16 @@ impl ColSegmentStore {
         new_col_default: Option<&crate::types::Value>,
         keep_tombstones: bool,
     ) -> Result<()> {
+        // 🔴 0.18.7: a merge that forgets rows has not read the damaged
+        // segment's versions. Before anything else — with no loaded segment
+        // either, so `ALTER TABLE ADD COLUMN` does not widen the table around
+        // a file it will not be able to read back. A merge that keeps its
+        // tombstones (the tiered tail) forgets nothing and still runs.
+        if !keep_tombstones {
+            if let Some(e) = self.merge_refusal() {
+                return Err(e);
+            }
+        }
         if old_segs.is_empty() {
             return Ok(());
         }

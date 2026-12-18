@@ -147,6 +147,11 @@ impl MoteDB {
     ) -> Result<()> {
         ensure_open!(self);
         let col_type = self.indexed_column_type(table_name, column_name)?;
+        // 🔴 0.18.7: filled from the rows that are loaded; a segment file that
+        // cannot be opened keeps its rows out of the index for good.
+        if let Some(store) = self.col_segment_stores.get(table_name) {
+            store.refuse_over_damaged_segment("an index built now")?;
+        }
         let index_path = self.column_index_path(index_name);
         if let Some(dir) = index_path.parent() {
             std::fs::create_dir_all(dir)?;
@@ -255,6 +260,12 @@ impl MoteDB {
         index_name: &str,
     ) -> Result<Arc<ColumnValueIndex>> {
         let col_type = self.indexed_column_type(table_name, column_name)?;
+        // 🔴 0.18.7: see `create_column_index_with_name`. The caller takes the
+        // same road as any other failed rebuild: the index stays out of
+        // service and queries scan the table.
+        if let Some(store) = self.col_segment_stores.get(table_name) {
+            store.refuse_over_damaged_segment("an index built now")?;
+        }
         let index_path = self.column_index_path(index_name);
         if let Some(dir) = index_path.parent() {
             std::fs::create_dir_all(dir)?;

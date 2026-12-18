@@ -6,6 +6,7 @@
 //! doctor <path>` and `PyDatabase.doctor()`.
 
 use crate::database::core::MoteDB;
+use crate::storage::col_segment::UnopenableKind;
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,6 +133,58 @@ impl MoteDB {
                     buffered
                 ),
             });
+
+            // 🔴 0.18.7: a segment file that could not be opened at recovery is
+            // in none of the numbers above — its rows are simply not there.
+            let unopenable = store.unopenable_segments();
+            if !unopenable.is_empty() {
+                let damaged: Vec<&_> = unopenable
+                    .iter()
+                    .filter(|s| s.kind == UnopenableKind::Damaged)
+                    .collect();
+                let missing: Vec<&_> = unopenable
+                    .iter()
+                    .filter(|s| s.kind == UnopenableKind::Missing)
+                    .collect();
+                let mut detail = String::new();
+                if !damaged.is_empty() {
+                    let list: Vec<String> = damaged
+                        .iter()
+                        .map(|s| format!("{:010}.sst ({})", s.id, s.reason))
+                        .collect();
+                    detail.push_str(&format!(
+                        "{} segment file(s) cannot be opened, so their rows are not loaded: {}. \
+                         The table takes no new rows and VACUUM fails until each file is restored, \
+                         or removed to give its rows up",
+                        damaged.len(),
+                        list.join("; ")
+                    ));
+                }
+                if !missing.is_empty() {
+                    if !detail.is_empty() {
+                        detail.push_str(" — ");
+                    }
+                    let list: Vec<String> = missing
+                        .iter()
+                        .map(|s| format!("{:010}.sst", s.id))
+                        .collect();
+                    detail.push_str(&format!(
+                        "{} segment file(s) are in the manifest but missing, so their rows \
+                         are not read: {}. The table reads and writes as before; do not put \
+                         the file{} back — a row written since may hold the same key as \
+                         one of {} rows",
+                        missing.len(),
+                        list.join(", "),
+                        if missing.len() == 1 { "" } else { "s" },
+                        if missing.len() == 1 { "its" } else { "their" }
+                    ));
+                }
+                checks.push(DoctorCheck {
+                    name: format!("table.{table}.segments"),
+                    status: DoctorStatus::Fail,
+                    detail,
+                });
+            }
 
             if buffered > 10_000 {
                 checks.push(DoctorCheck {
