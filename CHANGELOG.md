@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.18.7] — 开发中
+## [0.18.7] — 2026-12-18
 
 ### 🔴 打不开的段文件: 行无声地消失, 表照常读写
 
@@ -1734,6 +1734,12 @@ key / 时间戳数组那一处的证据是 ThreadSanitizer 在单元测试这一
 两条读路径落到空间列那个本来就是平方级的查找上; 这一批里空间近邻的报错分支在读取器改成
 可失败之前走不到、`ALTER TABLE ADD COLUMN` 在合并中止时登记项先加了列 —— 都被全量
 矩阵、既有测试和针对它们的回归测试拦下来修掉了，见上面对应的小节。
+
+发版之前，在版本号改成 0.18.7 之后的源码上又跑了一遍，这次不带跳过清单: 376 个测试二进制
++ 文档测试，向量化执行器关 / 开各一遍 —— 各 4,687 条通过、0 失败（320 条是既有的 ignored;
+文档测试各 1 条通过、90 条 ignored）。`cargo fmt` / clippy（0 错误）/ check_sql_cmp 40/40 /
+check_doc_versions / check_docs_language / 两个绑定 crate 的 check、`cargo deny check
+advisories licenses sources` 通过。
 
 CI 的"向量化执行器关闭"回归矩阵加入这 31 个套件。
 
