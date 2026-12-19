@@ -2234,13 +2234,15 @@ impl MoteDB {
                     // doc. A stored stamp differing from this build's means
                     // the postings were tokenized differently: rebuild
                     // regardless of the clean-close marker.
+                    // 🔴 0.18.8: the stamp an index should carry is the one its
+                    // own tokenizer calls for. 0.18.7 wrote the default's stamp into
+                    // every index and tokenized every index with the default — so after
+                    // a 0.18.7 process has written a `USING TOKENIZER ngram(2)` index,
+                    // the stamp says so, and the rebuild below cuts it one way again.
                     let tokenizer_drift = db
                         .text_indexes
                         .get(&name)
-                        .map(|i| {
-                            i.read().stored_tokenizer_stamp()
-                                != crate::index::text_fts::TextFTSIndex::TOKENIZER_STAMP
-                        })
+                        .map(|i| !i.read().tokenizer_stamp_is_current())
                         .unwrap_or(false);
                     // 🔴 这次打开才补上登记项的全文索引（0.18.6 及更早的 Rust API 建的）也
                     // 重建: `create_text_index` 此前不索引建索引时表里已有的行, 而上面
@@ -2269,27 +2271,22 @@ impl MoteDB {
                     // rows. Re-resetting an already-fresh index (replayed /
                     // corrupt paths reset during load) is harmless.
                     //
-                    // 🔒 ORDER MATTERS (Windows): TextFTSIndex::new is
-                    // create-OR-OPEN — it loads whatever files still exist.
-                    // The map entry is therefore removed FIRST so the last
-                    // Arc (and its open handles into text_*.fts.d) drops
-                    // BEFORE remove_dir_all: with the loaded index still
-                    // alive, Windows sharing violations make the removal
-                    // fail and new() would re-load the stale state, silently
-                    // reviving the append bug. (The builder pipeline starts
-                    // only after this loop, so the map is the sole holder.)
-                    db.text_indexes.remove(&name);
-                    let fts_dir = indexes_dir.join(format!("text_{}.fts.d", name));
-                    let dict_dir = indexes_dir.join(format!("text_{}.dict.d", name));
-                    let _ = std::fs::remove_dir_all(&fts_dir);
-                    let _ = std::fs::remove_dir_all(&dict_dir);
-                    match TextFTSIndex::new(indexes_dir.join(format!("text_{}", name))) {
-                        Ok(fresh) => {
-                            db.text_indexes.insert(
-                                name.clone(),
-                                std::sync::Arc::new(parking_lot::RwLock::new(fresh)),
-                            );
-                        }
+                    // 🔒 ORDER MATTERS (Windows): the reset opens whatever files
+                    // still exist. `reset_text_index` removes the map entry
+                    // FIRST so the last Arc (and its open handles into
+                    // text_*.fts.d) drops BEFORE remove_dir_all: with the
+                    // loaded index still alive, Windows sharing violations
+                    // make the removal fail and the new index would re-load
+                    // the stale state, silently reviving the append bug. (The
+                    // builder pipeline starts only after this loop, so the map
+                    // is the sole holder.)
+                    //
+                    // 🔴 0.18.8: it starts the index over with the tokenizer it
+                    // was built with. Until now this reset — and the one in
+                    // `load_text_indexes` — made the default tokenizer of every
+                    // `USING TOKENIZER ngram(2)` / `whitespace` index.
+                    match db.reset_text_index(&name) {
+                        Ok(()) => {}
                         Err(e) => warn_log!(
                             "[Recovery] ⚠️ text index '{}' reset failed ({:?}) — \
                              index left absent; queries on it error until re-created",
@@ -2740,7 +2737,7 @@ impl MoteDB {
                             //  1. The canonical index name is the dir name
                             //     minus "text_" AND minus ".fts.d" (else every
                             //     lookup by the registry name fails).
-                            //  2. TextFTSIndex::new must receive the BASE
+                            //  2. TextFTSIndex::open must receive the BASE
                             //     path ("text_{name}"), not the ".fts.d" dir —
                             //     passing the dir made with_extension produce
                             //     "text_x.fts.fts.d", a fresh empty index at a
@@ -2766,14 +2763,10 @@ impl MoteDB {
                                 .map(|(t, _)| replayed_tables.contains(&t))
                                 .unwrap_or(true); // unknown table → rebuild
                             if table_stale {
-                                let _ = std::fs::remove_dir_all(entry.path());
-                                let _ = std::fs::remove_dir_all(
-                                    base_path
-                                        .parent()
-                                        .unwrap()
-                                        .join(format!("text_{}.dict.d", index_name)),
-                                );
-                                if let Ok(index) = TextFTSIndex::new(base_path) {
+                                // 🔴 0.18.8: over from empty, with the tokenizer the
+                                // index was built with (`reset` removes both
+                                // directories — after reading what they say).
+                                if let Ok(index) = TextFTSIndex::reset(base_path) {
                                     indexes.insert(
                                         index_name.to_string(),
                                         Arc::new(RwLock::new(index)),
@@ -2796,12 +2789,30 @@ impl MoteDB {
                                     .map(|m| m.len() >= 16) // [len:u32][bincode superblock…]
                                     .unwrap_or(false);
                                 if plausible {
-                                    if let Ok(index) = TextFTSIndex::new(base_path.clone()) {
-                                        indexes.insert(
-                                            index_name.to_string(),
-                                            Arc::new(RwLock::new(index)),
-                                        );
-                                        debug_log!("[MoteDB] Loaded text index: {}", index_name);
+                                    // 🔴 0.18.8: loaded with the tokenizer it was built
+                                    // with — `new` made it the default one, and an
+                                    // index created with `USING TOKENIZER ngram(2)`
+                                    // missed rows from the second open on. One that
+                                    // names a tokenizer this build does not have is
+                                    // left as it is: read with another tokenizer it
+                                    // would answer wrongly, not late.
+                                    match TextFTSIndex::open(base_path.clone()) {
+                                        Ok(index) => {
+                                            indexes.insert(
+                                                index_name.to_string(),
+                                                Arc::new(RwLock::new(index)),
+                                            );
+                                            debug_log!(
+                                                "[MoteDB] Loaded text index: {}",
+                                                index_name
+                                            );
+                                        }
+                                        Err(e) => warn_log!(
+                                            "[MoteDB] Text index '{}' is not loaded ({}); \
+                                             MATCH on it errors until it can be opened",
+                                            index_name,
+                                            e
+                                        ),
                                     }
                                     continue;
                                 }
@@ -2809,25 +2820,28 @@ impl MoteDB {
                                 // / missing file). Reset + rebuild from data —
                                 // corruption degrades to a rebuild, not a
                                 // silently missing index.
-                                let _ = std::fs::remove_dir_all(entry.path());
-                                let _ = std::fs::remove_dir_all(
-                                    base_path
-                                        .parent()
-                                        .unwrap()
-                                        .join(format!("text_{}.dict.d", index_name)),
-                                );
-                                if let Ok(index) = TextFTSIndex::new(base_path) {
-                                    indexes.insert(
-                                        index_name.to_string(),
-                                        Arc::new(RwLock::new(index)),
-                                    );
-                                    if let Some((t, _)) =
-                                        index_registry.resolve_index_name(index_name)
-                                    {
-                                        rebuild_text_extra
-                                            .borrow_mut()
-                                            .push((index_name.to_string(), t));
+                                // 🔴 0.18.8: over from empty, with the tokenizer it
+                                // was built with (`reset` removes both directories).
+                                match TextFTSIndex::reset(base_path) {
+                                    Ok(index) => {
+                                        indexes.insert(
+                                            index_name.to_string(),
+                                            Arc::new(RwLock::new(index)),
+                                        );
+                                        if let Some((t, _)) =
+                                            index_registry.resolve_index_name(index_name)
+                                        {
+                                            rebuild_text_extra
+                                                .borrow_mut()
+                                                .push((index_name.to_string(), t));
+                                        }
                                     }
+                                    Err(e) => warn_log!(
+                                        "[MoteDB] Text index '{}' is not loaded ({}); \
+                                         MATCH on it errors until it can be opened",
+                                        index_name,
+                                        e
+                                    ),
                                 }
                             }
                         }

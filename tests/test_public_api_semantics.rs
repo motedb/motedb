@@ -4,6 +4,11 @@
 //! - `scan_table_rows_batched` 对列存（ColSegmentStore）的表返回 0 行
 //! - `for_each` 的 `has_more` 在行数恰好等于 `max_rows` 时误报 true
 //! - 时间索引丢了之后 `checkpoint_full` 重建时读不到多段的列存表
+//!
+//! 0.18.8 加的一条（在 0.18.7 上编译不过 —— 那里没有这个方法）:
+//!
+//! - `Database` 包装上没法给全文索引选分词器: `create_text_index_with_tokenizer` 只在引擎
+//!   `MoteDB` 上, 而它上面没有 SQL
 
 use motedb::sql::{Lexer, Parser, QueryExecutor};
 use motedb::types::{Timestamp, Value};
@@ -422,4 +427,42 @@ fn timestamp_index_rebuild_reads_multisegment_tables() {
     db.close().unwrap();
     let db = Database::open(&path).unwrap();
     assert_eq!(ids(&db, i64::MIN, i64::MAX), want);
+}
+
+/// 🔴 0.18.8: `Database::create_text_index_with_tokenizer`, 同 SQL 的 `USING TOKENIZER`;
+/// 分词器随索引落盘, 重开之后还是它（见 `test_text_index_tokenizer`）。
+#[test]
+fn the_database_wrapper_lets_a_text_index_choose_its_tokenizer() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create(dir.path()).unwrap();
+    db.execute("CREATE TABLE zh (id INT PRIMARY KEY, content TEXT)")
+        .unwrap();
+    db.execute("INSERT INTO zh VALUES (1, '机器人控制系统'), (2, '传感器数据采集')")
+        .unwrap();
+    db.create_text_index_with_tokenizer("zh_content", Some(("ngram".into(), Some(2))))
+        .unwrap();
+    let ids = |db: &Database, term: &str| -> Vec<i64> {
+        let mut ids: Vec<i64> = db
+            .query(&format!("SELECT id FROM zh WHERE MATCH(content, '{term}')"))
+            .unwrap()
+            .iter()
+            .map(|r| match &r[0] {
+                Value::Integer(i) => *i,
+                other => panic!("{term}: {other:?}"),
+            })
+            .collect();
+        ids.sort_unstable();
+        ids
+    };
+    assert_eq!(ids(&db, "器人"), vec![1], "cut into bigrams");
+    assert_eq!(ids(&db, "数据"), vec![2]);
+    db.close().unwrap();
+
+    let db = Database::open(dir.path()).unwrap();
+    assert_eq!(ids(&db, "器人"), vec![1], "still bigrams after a reopen");
+    // 已有的索引: 什么都不做, 也不换分词器。
+    db.create_text_index_with_tokenizer("zh_content", Some(("ngram".into(), Some(3))))
+        .unwrap();
+    assert_eq!(ids(&db, "器人"), vec![1]);
+    db.close().unwrap();
 }

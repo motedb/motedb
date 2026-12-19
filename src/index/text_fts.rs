@@ -11,6 +11,7 @@ use crate::index::btree_generic::{GenericBTree, GenericBTreeConfig};
 use crate::index::text_dictionary::ChunkedDictionary;
 use crate::index::text_types::{
     BM25Config, DocId, FieldNormTable, Position, PostingList, PostingListFormat, TermId, Tokenizer,
+    TokenizerSpec,
 };
 use crate::{Result, StorageError};
 use lru::LruCache;
@@ -20,7 +21,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Document ID type
@@ -55,6 +56,10 @@ pub struct TextFTSIndex {
 
     /// Tokenizer
     tokenizer: Arc<dyn Tokenizer>,
+
+    /// Which tokenizer that is, when it is one that can be named
+    /// ([`Tokenizer::spec`]); `None` for a tokenizer handed in as an object.
+    tokenizer_spec: Option<TokenizerSpec>,
 
     /// BM25 configuration
     bm25_config: BM25Config,
@@ -401,38 +406,187 @@ fn intersect_streams_limited(
 }
 
 impl TextFTSIndex {
-    /// Identity of the tokenizer this build indexes with. Bump when the
-    /// tokenizer selection changes — open() rebuilds indexes whose stored
-    /// stamp differs (see core.rs staleness gate).
+    /// Identity of the default tokenizer this build indexes with. Bump when
+    /// the tokenizer selection changes — open() rebuilds indexes whose stored
+    /// stamp differs (see core.rs staleness gate, and [`Self::stamp_for`]).
     pub const TOKENIZER_STAMP: &'static str = "auto_v1";
 
-    /// Create a new text FTS index
+    /// The stamp an index tokenizing with `spec` carries once this build has
+    /// written it: [`Self::TOKENIZER_STAMP`] for the default tokenizer, its
+    /// name for any other. 0.18.7 wrote `TOKENIZER_STAMP` into every index
+    /// whatever its tokenizer — and tokenized every one of them with the
+    /// default — so a stamp that is not the one the index's tokenizer calls
+    /// for means an older build wrote it (see [`Self::tokenizer_stamp_is_current`]).
+    pub fn stamp_for(spec: Option<TokenizerSpec>) -> String {
+        match spec {
+            None | Some(TokenizerSpec::Auto) => Self::TOKENIZER_STAMP.to_string(),
+            Some(other) => format!("{other}/v1"),
+        }
+    }
+
+    /// The file that says which tokenizer the index at `storage_path` was
+    /// built with: beside its directories, `<name>.tokenizer`. Not inside
+    /// them — a 0.18.7 process rebuilding the index removes both directories,
+    /// and the tokenizer has to outlive it to be restored afterwards (see
+    /// [`Self::tokenizer_stamp_is_current`]).
+    ///
+    /// Named after what the directories are named after: two index names that
+    /// land on the same directories (a database names them `text_<name>`, and
+    /// `a.b` and `a` both give `text_a.fts.d`) get the same file.
+    pub fn tokenizer_file(storage_path: &Path) -> PathBuf {
+        // What `with_extension("fts.d")` leaves of the name: `text_a.b` → `text_a`.
+        let key = storage_path
+            .file_stem()
+            .and_then(|n| n.to_str())
+            .unwrap_or("index");
+        let name = key.strip_prefix("text_").unwrap_or(key);
+        storage_path.with_file_name(format!("{name}.tokenizer"))
+    }
+
+    /// Start an index with the default tokenizer at `storage_path`. An index
+    /// is already there and was built with another tokenizer: an error —
+    /// [`Self::open`] is the way back to it.
     pub fn new(storage_path: PathBuf) -> Result<Self> {
-        Self::with_config(
+        Self::with_spec(storage_path, TokenizerSpec::Auto)
+    }
+
+    /// Open the index at `storage_path` — or start an empty one there — with
+    /// the tokenizer it was built with. An index written by 0.18.7 or earlier
+    /// does not say: the default tokenizer is used for it, as those versions
+    /// did on every open. Nothing is written.
+    pub fn open(storage_path: PathBuf) -> Result<Self> {
+        let spec = Self::stored_spec(&storage_path)?.unwrap_or(TokenizerSpec::Auto);
+        let (tokenizer, enable_positions) = spec.build();
+        Self::start(
             storage_path,
-            // 🔴 round-23: AutoTokenizer (CJK → Jieba, else whitespace) —
-            // the hardcoded WhitespaceTokenizer indexed a Chinese sentence
-            // as ONE token, so keyword MATCH queries silently found nothing.
-            Arc::new(crate::index::tokenizers::AutoTokenizer),
-            true, // enable positions for phrase query support
+            tokenizer,
+            enable_positions,
             32,
+            NonZeroUsize::new(50_000).unwrap(),
+            false,
         )
     }
 
-    /// Create with custom configuration
+    /// Start the index at `storage_path` with the tokenizer `spec` names, on
+    /// top of whatever is there. The tokenizer is written down first, so that
+    /// a later [`Self::open`] — and a rebuild, see [`Self::reset`] — tokenizes
+    /// the same way. What is already there was built with another tokenizer:
+    /// an error, since its postings would be read with the wrong one.
+    pub fn with_spec(storage_path: PathBuf, spec: TokenizerSpec) -> Result<Self> {
+        let (tokenizer, enable_positions) = spec.build();
+        Self::start(
+            storage_path,
+            tokenizer,
+            enable_positions,
+            32,
+            NonZeroUsize::new(50_000).unwrap(),
+            true,
+        )
+    }
+
+    /// Create with a tokenizer given as an object. When it is one that can be
+    /// named ([`Tokenizer::spec`] — the built-in ones are) that name is
+    /// written down for the next open; one written by hand is not, and a
+    /// later [`Self::open`] loads the default tokenizer. Prefer [`Self::open`]
+    /// and [`Self::with_spec`].
     pub fn with_config(
         storage_path: PathBuf,
         tokenizer: Arc<dyn Tokenizer>,
         enable_positions: bool,
         dict_cache_size: usize,
     ) -> Result<Self> {
-        Self::with_config_and_lru_capacity(
+        Self::start(
             storage_path,
             tokenizer,
             enable_positions,
             dict_cache_size,
             NonZeroUsize::new(50_000).unwrap(),
+            true,
         )
+    }
+
+    /// Start the index at `storage_path` over from empty, keeping the one
+    /// thing about it that is identity and not content: its tokenizer. The
+    /// caller refills it from the table. The tokenizer it names is one this
+    /// build does not have: an error, and nothing is removed.
+    pub fn reset(storage_path: PathBuf) -> Result<Self> {
+        let spec = Self::stored_spec(&storage_path)?.unwrap_or(TokenizerSpec::Auto);
+        Self::replace(storage_path, spec)
+    }
+
+    /// Start the index at `storage_path` over from empty with the tokenizer
+    /// `spec` — nothing of what was there is kept, not its tokenizer.
+    pub fn replace(storage_path: PathBuf, spec: TokenizerSpec) -> Result<Self> {
+        let _ = std::fs::remove_file(Self::tokenizer_file(&storage_path));
+        for dir in [
+            storage_path.with_extension("fts.d"),
+            storage_path.with_extension("dict.d"),
+        ] {
+            match std::fs::remove_dir_all(&dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Self::with_spec(storage_path, spec)
+    }
+
+    /// The tokenizer the index at `storage_path` says it was built with;
+    /// `None` when it does not say (0.18.7 or earlier), an error when it
+    /// names one this build does not have.
+    fn stored_spec(storage_path: &Path) -> Result<Option<TokenizerSpec>> {
+        let path = Self::tokenizer_file(storage_path);
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        TokenizerSpec::from_stored(&text).map(Some).ok_or_else(|| {
+            StorageError::InvalidData(format!(
+                "text index at {} was built with the tokenizer '{}', which this build does not \
+                 have (auto | whitespace | ngram(n))",
+                storage_path.display(),
+                text.trim()
+            ))
+        })
+    }
+
+    /// Which tokenizer the index at `storage_path` is built with. What the
+    /// index already says stands; a tokenizer that names itself
+    /// ([`Tokenizer::spec`]) over an index that says nothing is written down
+    /// when `say` is set — the calls that start an index say it,
+    /// [`Self::open`] does not. A tokenizer is not set over an index that
+    /// says another one: its postings were cut differently, and queries would
+    /// miss rows.
+    fn note_tokenizer(
+        storage_path: &Path,
+        tokenizer: &dyn Tokenizer,
+        say: bool,
+    ) -> Result<Option<TokenizerSpec>> {
+        let stored = Self::stored_spec(storage_path)?;
+        let named = tokenizer.spec();
+        if let (Some(named), Some(stored)) = (named, stored) {
+            if named != stored {
+                return Err(StorageError::InvalidData(format!(
+                    "text index at {} was built with the {stored} tokenizer, not {named}; \
+                     open it with TextFTSIndex::open, or start it over with TextFTSIndex::reset",
+                    storage_path.display()
+                )));
+            }
+        }
+        if let (Some(named), None) = (named, stored) {
+            if say {
+                let said = std::fs::write(Self::tokenizer_file(storage_path), named.to_string());
+                // The default tokenizer is what an index that says nothing is
+                // opened with anyway; any other one has to be said.
+                if let Err(e) = said {
+                    if named != TokenizerSpec::Auto {
+                        return Err(e.into());
+                    }
+                }
+            }
+        }
+        Ok(stored.or(named))
     }
 
     /// Create with custom configuration and explicit LRU capacity for shard counters
@@ -443,9 +597,33 @@ impl TextFTSIndex {
         dict_cache_size: usize,
         shard_lru_capacity: NonZeroUsize,
     ) -> Result<Self> {
+        Self::start(
+            storage_path,
+            tokenizer,
+            enable_positions,
+            dict_cache_size,
+            shard_lru_capacity,
+            true,
+        )
+    }
+
+    fn start(
+        storage_path: PathBuf,
+        tokenizer: Arc<dyn Tokenizer>,
+        enable_positions: bool,
+        dict_cache_size: usize,
+        shard_lru_capacity: NonZeroUsize,
+        say: bool,
+    ) -> Result<Self> {
         // Create storage directory
         let storage_dir = storage_path.with_extension("fts.d");
         std::fs::create_dir_all(&storage_dir)?;
+        // 🔴 0.18.8: said before anything is indexed. Until now the tokenizer
+        // existed only in the process that created the index: `USING TOKENIZER
+        // ngram(2)` built an index that every later open loaded with the
+        // default tokenizer — the postings cut one way, queries and new rows
+        // cut another, `MATCH` silently missing rows from the second open on.
+        let tokenizer_spec = Self::note_tokenizer(&storage_path, &*tokenizer, say)?;
 
         // Create or open chunked dictionary
         let dict_dir = storage_path.with_extension("dict.d");
@@ -485,6 +663,7 @@ impl TextFTSIndex {
             pending_posting_lists: Arc::new(RwLock::new(HashMap::new())),
             shard_counters: Arc::new(RwLock::new(LruCache::new(shard_lru_capacity))),
             tokenizer,
+            tokenizer_spec,
             bm25_config: BM25Config::default(),
             enable_positions,
             total_docs,
@@ -2192,7 +2371,7 @@ impl TextFTSIndex {
             self.deleted_term_docs.read().iter().copied().collect();
 
         let metadata = TextFTSMetadata {
-            tokenizer: Self::TOKENIZER_STAMP.to_string(),
+            tokenizer: Self::stamp_for(self.tokenizer_spec),
             total_docs: self.total_docs,
             total_tokens: self.total_tokens,
             avg_doc_length: self.avg_doc_length,
@@ -2237,6 +2416,21 @@ impl TextFTSIndex {
             metadata.deleted_docs,
             metadata.deleted_term_docs,
         ))
+    }
+
+    /// The tokenizer this index cuts with, when it is one that can be named
+    /// (`None` for a tokenizer handed in as an object).
+    pub fn tokenizer_spec(&self) -> Option<TokenizerSpec> {
+        self.tokenizer_spec
+    }
+
+    /// Whether the index's metadata was last written by a build that
+    /// tokenized the way this index does. False after 0.18.7 wrote the index:
+    /// it loaded every index with the default tokenizer, so rows it indexed
+    /// into a `USING TOKENIZER ngram(2)` one were cut into words, not bigrams —
+    /// a rebuild from the table is what makes the index one index again.
+    pub fn tokenizer_stamp_is_current(&self) -> bool {
+        self.stored_tokenizer_stamp() == Self::stamp_for(self.tokenizer_spec)
     }
 
     /// Tokenizer stamp stored in this index's metadata ("" for ≤0.15 files
@@ -2529,6 +2723,168 @@ mod tests {
         assert_eq!(results.len(), 2);
         assert!(results.contains(&2));
         assert!(results.contains(&3));
+    }
+
+    fn spec_file(path: &Path) -> String {
+        std::fs::read_to_string(TextFTSIndex::tokenizer_file(path)).unwrap()
+    }
+
+    /// Beside the index's directories, under the index's own name — not one
+    /// that anything scanning `indexes/` for indexes looks at.
+    #[test]
+    fn the_tokenizer_file_is_named_after_the_index() {
+        let indexes = Path::new("/db/indexes");
+        assert_eq!(
+            TextFTSIndex::tokenizer_file(&indexes.join("text_zh_content")),
+            indexes.join("zh_content.tokenizer")
+        );
+        assert_eq!(
+            TextFTSIndex::tokenizer_file(&indexes.join("t")),
+            indexes.join("t.tokenizer")
+        );
+        // `a.b` and `a` share the index's directories, so they share this.
+        assert_eq!(
+            TextFTSIndex::tokenizer_file(&indexes.join("text_a.b")),
+            TextFTSIndex::tokenizer_file(&indexes.join("text_a"))
+        );
+    }
+
+    /// 🔴 0.18.8: the tokenizer is part of the index. It is said on disk when
+    /// the index is started, and every later open builds the same one.
+    #[test]
+    fn the_tokenizer_is_written_down_and_read_back() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("t");
+        let index = TextFTSIndex::with_spec(path.clone(), TokenizerSpec::Ngram(2)).unwrap();
+        assert_eq!(index.tokenizer_spec(), Some(TokenizerSpec::Ngram(2)));
+        assert_eq!(spec_file(&path), "ngram(2)");
+        drop(index);
+
+        let index = TextFTSIndex::open(path.clone()).unwrap();
+        assert_eq!(index.tokenizer_spec(), Some(TokenizerSpec::Ngram(2)));
+    }
+
+    /// An index written by 0.18.7 or earlier does not say which tokenizer
+    /// built it: it is opened with the default one, as those versions did —
+    /// and `open` writes nothing, so a read-only database stays as it is.
+    #[test]
+    fn an_index_that_does_not_say_is_opened_with_the_default_tokenizer() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("t");
+        std::fs::create_dir_all(path.with_extension("fts.d")).unwrap();
+        let index = TextFTSIndex::open(path.clone()).unwrap();
+        assert_eq!(index.tokenizer_spec(), Some(TokenizerSpec::Auto));
+        assert!(!TextFTSIndex::tokenizer_file(&path).exists());
+
+        drop(TextFTSIndex::new(path.clone()).unwrap());
+        assert_eq!(spec_file(&path), "auto", "starting one says it");
+    }
+
+    /// The stamp says which tokenizer wrote the index. 0.18.7 wrote the
+    /// default's into every index, whatever its tokenizer.
+    #[test]
+    fn the_stamp_is_the_index_s_own_tokenizer() {
+        let dir = TempDir::new().unwrap();
+        let mut index =
+            TextFTSIndex::with_spec(dir.path().join("t"), TokenizerSpec::Ngram(2)).unwrap();
+        assert!(
+            !index.tokenizer_stamp_is_current(),
+            "never written: nothing says how it was cut"
+        );
+        index.insert(1, "机器人控制系统").unwrap();
+        index.flush().unwrap();
+        assert!(index.tokenizer_stamp_is_current());
+        assert_eq!(index.stored_tokenizer_stamp(), "ngram(2)/v1");
+        drop(index);
+
+        let mut index = TextFTSIndex::new(dir.path().join("d")).unwrap();
+        assert_eq!(
+            TextFTSIndex::stamp_for(index.tokenizer_spec()),
+            TextFTSIndex::TOKENIZER_STAMP
+        );
+        index.insert(1, "hello world").unwrap();
+        index.flush().unwrap();
+        assert!(index.tokenizer_stamp_is_current());
+    }
+
+    /// Postings cut one way are not read with another tokenizer.
+    #[test]
+    fn another_tokenizer_is_not_opened_over_it() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("t");
+        drop(TextFTSIndex::with_spec(path.clone(), TokenizerSpec::Ngram(2)).unwrap());
+
+        let err = |r: Result<TextFTSIndex>| r.err().unwrap().to_string();
+        let said = err(TextFTSIndex::new(path.clone()));
+        assert!(said.contains("ngram(2)"), "{said}");
+        assert!(said.contains("auto"), "{said}");
+        let said = err(TextFTSIndex::with_spec(
+            path.clone(),
+            TokenizerSpec::Whitespace,
+        ));
+        assert!(said.contains("whitespace"), "{said}");
+
+        // Nothing was removed: the index is still the one it was.
+        assert_eq!(
+            TextFTSIndex::open(path).unwrap().tokenizer_spec(),
+            Some(TokenizerSpec::Ngram(2))
+        );
+    }
+
+    /// A rebuild starts over from empty and keeps the tokenizer; a new index
+    /// under the same name keeps nothing.
+    #[test]
+    fn reset_keeps_the_tokenizer_and_replace_sets_one() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("t");
+        let mut index = TextFTSIndex::with_spec(path.clone(), TokenizerSpec::Ngram(3)).unwrap();
+        index.insert(1, "机器人控制系统").unwrap();
+        index.flush().unwrap();
+        drop(index);
+
+        let index = TextFTSIndex::reset(path.clone()).unwrap();
+        assert_eq!(index.tokenizer_spec(), Some(TokenizerSpec::Ngram(3)));
+        assert_eq!(index.stats().total_docs, 0, "reset starts over from empty");
+        assert_eq!(index.search("机器").unwrap(), Vec::<DocumentId>::new());
+        drop(index);
+
+        let index = TextFTSIndex::replace(path.clone(), TokenizerSpec::Whitespace).unwrap();
+        assert_eq!(index.tokenizer_spec(), Some(TokenizerSpec::Whitespace));
+        assert_eq!(spec_file(&path), "whitespace");
+    }
+
+    /// A tokenizer a newer build wrote is not replaced by the default one:
+    /// that would change what `MATCH` means without anyone asking.
+    #[test]
+    fn a_tokenizer_this_build_does_not_have_leaves_the_index_alone() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("t");
+        drop(TextFTSIndex::with_spec(path.clone(), TokenizerSpec::Ngram(2)).unwrap());
+        std::fs::write(TextFTSIndex::tokenizer_file(&path), "jieba(1)").unwrap();
+
+        for said in [
+            TextFTSIndex::open(path.clone()).err().unwrap().to_string(),
+            TextFTSIndex::reset(path.clone()).err().unwrap().to_string(),
+        ] {
+            assert!(said.contains("jieba(1)"), "{said}");
+        }
+        assert_eq!(spec_file(&path), "jieba(1)", "nothing was removed");
+
+        assert_eq!(
+            TokenizerSpec::from_stored(" ngram(2)\n"),
+            Some(TokenizerSpec::Ngram(2))
+        );
+        for not_one in ["ngram(0)", "ngram(17)", "ngram", "ngram(x)", "", "auto_v1"] {
+            assert_eq!(TokenizerSpec::from_stored(not_one), None, "{not_one:?}");
+        }
+        let said = TokenizerSpec::parse("ngram", None)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            said.contains("Unknown tokenizer 'ngram' (whitespace | ngram(n))"),
+            "{said}"
+        );
     }
 
     /// 🔒 B2: pure-OR queries take the block-max WAND path. Differential:

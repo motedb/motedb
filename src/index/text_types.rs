@@ -40,6 +40,15 @@ pub trait Tokenizer: Send + Sync {
     /// Get tokenizer name
     fn name(&self) -> &str;
 
+    /// Which tokenizer this is, when it is one a later open can build again
+    /// from its name ([`TokenizerSpec`]). The built-in ones say so; a
+    /// tokenizer written by hand (or a built-in one with other settings)
+    /// says `None` — an index built with it cannot be reopened with the same
+    /// tokenizer, so none is claimed for it.
+    fn spec(&self) -> Option<TokenizerSpec> {
+        None
+    }
+
     /// 🚀 G1: buffer-tokenizing variant for bulk indexing — zero per-token
     /// allocations. Default implementation still calls `tokenize` but packs
     /// the owned tokens into ONE buffer (one alloc per doc instead of one
@@ -56,6 +65,61 @@ pub trait Tokenizer: Send + Sync {
         TokenizedText {
             buf: std::borrow::Cow::Owned(buf),
             ranges,
+        }
+    }
+}
+
+/// Which tokenizer an index tokenizes with. Part of the index's identity as
+/// much as its postings: it is stored beside them, and every later open and
+/// every rebuild tokenizes the same way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenizerSpec {
+    /// The default: CJK text with Jieba (with the `tokenizer-jieba`
+    /// feature), everything else the way [`WhitespaceTokenizer`] does it.
+    Auto,
+    /// Runs of letters and digits are tokens; everything else separates them.
+    Whitespace,
+    /// Overlapping `n`-grams, 1 ≤ n ≤ 16.
+    Ngram(usize),
+}
+
+impl TokenizerSpec {
+    /// The tokenizer `USING TOKENIZER name(arg)` names. `ngram` without an
+    /// `n` in 1..=16, and any other name, are errors.
+    pub fn parse(name: &str, arg: Option<usize>) -> Result<Self> {
+        match (name, arg) {
+            ("whitespace", _) => Ok(Self::Whitespace),
+            ("ngram", Some(n)) if (1..=16).contains(&n) => Ok(Self::Ngram(n)),
+            (other, _) => Err(StorageError::InvalidData(format!(
+                "Unknown tokenizer '{other}' (whitespace | ngram(n))"
+            ))),
+        }
+    }
+
+    /// The spec as it is written down ([`Self::to_string`]), if `text` is one.
+    pub fn from_stored(text: &str) -> Option<Self> {
+        let text = text.trim();
+        if text == "auto" {
+            return Some(Self::Auto);
+        }
+        if text == "whitespace" {
+            return Some(Self::Whitespace);
+        }
+        let n = text
+            .strip_prefix("ngram(")?
+            .strip_suffix(')')?
+            .parse::<usize>()
+            .ok()?;
+        Self::parse("ngram", Some(n)).ok()
+    }
+}
+
+impl std::fmt::Display for TokenizerSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Auto => f.write_str("auto"),
+            Self::Whitespace => f.write_str("whitespace"),
+            Self::Ngram(n) => write!(f, "ngram({n})"),
         }
     }
 }
@@ -133,6 +197,13 @@ impl Tokenizer for WhitespaceTokenizer {
 
     fn name(&self) -> &str {
         "whitespace"
+    }
+
+    fn spec(&self) -> Option<TokenizerSpec> {
+        // Only the settings `USING TOKENIZER whitespace` builds; with
+        // others the spec would not describe this tokenizer.
+        (!self.case_sensitive && self.min_len == 1 && self.max_len == 64)
+            .then_some(TokenizerSpec::Whitespace)
     }
 
     /// 🚀 G1: one lowercase per doc (borrowed when case-sensitive), then
@@ -222,6 +293,10 @@ impl Tokenizer for NgramTokenizer {
 
     fn name(&self) -> &str {
         "ngram"
+    }
+
+    fn spec(&self) -> Option<TokenizerSpec> {
+        (!self.case_sensitive).then_some(TokenizerSpec::Ngram(self.n))
     }
 }
 

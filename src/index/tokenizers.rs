@@ -60,8 +60,10 @@
 // 导出核心 trait 和数据结构
 pub use crate::index::text_types::{Position, Token, Tokenizer};
 
+use std::sync::Arc;
+
 // 导出内置分词器（零依赖，始终可用）
-pub use crate::index::text_types::{NgramTokenizer, WhitespaceTokenizer};
+pub use crate::index::text_types::{NgramTokenizer, TokenizerSpec, WhitespaceTokenizer};
 
 //=============================================================================
 // 🔴 round-23: 自动分词策略 — FTS 索引与 row-local MATCH 的统一默认
@@ -106,6 +108,23 @@ impl Tokenizer for AutoTokenizer {
 
     fn name(&self) -> &str {
         "auto"
+    }
+
+    fn spec(&self) -> Option<TokenizerSpec> {
+        Some(TokenizerSpec::Auto)
+    }
+}
+
+impl TokenizerSpec {
+    /// The tokenizer the spec names, and whether token positions mean
+    /// anything in it (they do not in n-grams: a phrase is not a run of
+    /// tokens there).
+    pub fn build(self) -> (Arc<dyn Tokenizer>, bool) {
+        match self {
+            Self::Auto => (Arc::new(AutoTokenizer), true),
+            Self::Whitespace => (Arc::new(WhitespaceTokenizer::default()), true),
+            Self::Ngram(n) => (Arc::new(NgramTokenizer::new(n)), false),
+        }
     }
 }
 

@@ -3968,6 +3968,26 @@ impl Database {
         self.inner.create_text_index(index_name)
     }
 
+    /// 创建全文索引并指定分词器，同 SQL 的 `CREATE TEXT INDEX … USING TOKENIZER …`
+    ///
+    /// `Some(("ngram".into(), Some(2)))` 是 `ngram(2)`，`Some(("whitespace".into(), None))`
+    /// 是 `whitespace`；`None` 与 [`Self::create_text_index`] 相同（默认分词器）。
+    /// 分词器随索引落盘：之后每次打开、每次重建都还是它。
+    ///
+    /// # Examples
+    /// ```ignore
+    /// // 中文按二元组切：MATCH 能按子串搜到
+    /// db.create_text_index_with_tokenizer("zh_content", Some(("ngram".into(), Some(2))))?;
+    /// ```
+    pub fn create_text_index_with_tokenizer(
+        &self,
+        index_name: &str,
+        tokenizer: Option<(String, Option<usize>)>,
+    ) -> Result<()> {
+        self.inner
+            .create_text_index_with_tokenizer(index_name, tokenizer)
+    }
+
     // ============================================================================
     // 6. 查询 API（使用索引）
     // ============================================================================

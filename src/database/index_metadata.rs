@@ -86,9 +86,15 @@ impl IndexMetadata {
                 indexes_dir.join(format!("column_{name}.idx.tmp")),
             ],
             IndexType::Vector => vec![indexes_dir.join(format!("vector_{name}"))],
+            // 🔴 0.18.8: 还有一份 —— 分词器（`{name}.tokenizer`, 见
+            // [`crate::index::text_fts::TextFTSIndex::tokenizer_file`]）。
             IndexType::Text => {
                 let base = indexes_dir.join(format!("text_{name}"));
-                vec![base.with_extension("fts.d"), base.with_extension("dict.d")]
+                vec![
+                    base.with_extension("fts.d"),
+                    base.with_extension("dict.d"),
+                    crate::index::text_fts::TextFTSIndex::tokenizer_file(&base),
+                ]
             }
             IndexType::Octree => vec![indexes_dir.join(format!("ioctree_{name}"))],
         }
@@ -659,6 +665,9 @@ mod tests {
             std::fs::create_dir_all(indexes.join(name)).unwrap();
         }
         std::fs::write(indexes.join("column_t.c.idx"), b"x").unwrap();
+        // 🔴 0.18.8: a text index's tokenizer, kept beside its directories —
+        // not an index of its own.
+        std::fs::write(indexes.join("articles_content.tokenizer"), b"auto").unwrap();
 
         let registry = IndexRegistry::new(db);
         let mut adopted = adopt_unregistered_indexes(&indexes, &registry, &tables);

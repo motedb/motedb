@@ -160,50 +160,47 @@ impl MoteDB {
     /// 目录里残留的旧文件先清掉: `TextFTSIndex` 打开的是"有就接着用"的倒排和词典。
     /// 0.18.6 及更早的 DROP INDEX 不删文件, 升级之后用原来的名字再建索引时, 新索引
     /// 会把上一次落盘的条目都带进来 —— 改过、删过的行照样搜得到。
+    ///
+    /// 🔴 0.18.8: 分词器随索引落盘（见 [`crate::index::text_fts::TextFTSIndex::with_spec`]）。
+    /// 此前它只在这一刻存在: 重开时索引按默认分词器加载, 查询和之后写进来的行按默认
+    /// 分词器切, `USING TOKENIZER ngram(2)` 的索引从第二次打开起漏行。
     pub(crate) fn new_text_index(
         &self,
         name: &str,
         tokenizer: Option<(String, Option<usize>)>,
     ) -> Result<()> {
-        use crate::index::tokenizers::{NgramTokenizer, WhitespaceTokenizer};
+        let spec = match tokenizer {
+            None => crate::index::text_types::TokenizerSpec::Auto,
+            Some((kind, arg)) => crate::index::text_types::TokenizerSpec::parse(&kind, arg)?,
+        };
+        // Leftovers of an earlier index under this name go first — whatever
+        // tokenizer they were built with.
+        self.start_text_index(name, |path| TextFTSIndex::replace(path, spec))
+    }
 
-        // 🎯 统一路径：{db}.mote/indexes/text_{name}/
+    /// 🔴 0.18.8: start the text index `name` over from empty with the tokenizer
+    /// it was built with, in place of the index in memory and on disk. The
+    /// caller refills it from the table: every rebuild of a text index goes
+    /// through here, and none of them can change its tokenizer.
+    pub(crate) fn reset_text_index(&self, name: &str) -> Result<()> {
+        self.start_text_index(name, TextFTSIndex::reset)
+    }
+
+    /// `{db}.mote/indexes/text_{name}`, empty, made by `start` — and nothing
+    /// else under that name: not in memory, not on disk.
+    fn start_text_index(
+        &self,
+        name: &str,
+        start: impl FnOnce(std::path::PathBuf) -> Result<TextFTSIndex>,
+    ) -> Result<()> {
+        // The map entry goes first: a loaded index holds open handles into
+        // its directories, and on Windows those cannot be removed meanwhile.
+        self.text_indexes.remove(name);
         let indexes_dir = self.path.join("indexes");
         std::fs::create_dir_all(&indexes_dir)?;
-        let index_path = indexes_dir.join(format!("text_{}", name));
-
-        let base = &index_path;
-        for dir in [base.with_extension("fts.d"), base.with_extension("dict.d")] {
-            match std::fs::remove_dir_all(&dir) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(StorageError::Io(e)),
-            }
-        }
-
-        let index = match tokenizer.as_ref().map(|(n, p)| (n.as_str(), *p)) {
-            None => TextFTSIndex::new(index_path)?,
-            Some(("whitespace", _)) => TextFTSIndex::with_config(
-                index_path,
-                std::sync::Arc::new(WhitespaceTokenizer::default()),
-                true,
-                32,
-            )?,
-            Some(("ngram", Some(n))) if (1..=16).contains(&n) => TextFTSIndex::with_config(
-                index_path,
-                std::sync::Arc::new(NgramTokenizer::new(n)),
-                false, // n-gram positions are not meaningful for phrases
-                32,
-            )?,
-            Some((other, _)) => {
-                return Err(StorageError::InvalidData(format!(
-                    "Unknown tokenizer '{other}' (whitespace | ngram(n))"
-                )));
-            }
-        };
-        let index_arc = Arc::new(RwLock::new(index));
+        let index = start(indexes_dir.join(format!("text_{name}")))?;
         self.text_indexes
-            .insert(name.to_string(), index_arc.clone());
+            .insert(name.to_string(), Arc::new(RwLock::new(index)));
 
         // ✅ P0 FIX: 只创建空索引，不在这里回填数据
         // 原因：
