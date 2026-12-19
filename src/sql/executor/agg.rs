@@ -2201,8 +2201,9 @@ impl QueryExecutor {
                     // 栅栏键 (每 fence_interval≈2048 行一个), 每 2048 行被当成同
                     // key, seen 集合把首行之外的行全部"去重"掉: 100K 行 GROUP BY
                     // 只剩 50 行 32 组 (静默错果, 对拍抓出)。必须先 load_full_keys。
-                    if need_dedup {
-                        let _ = seg.sst.load_full_keys();
+                    // 🔴 0.18.8: 键读不出来的段, 它的行不交出去
+                    if need_dedup && seg.sst.load_full_keys().is_err() {
+                        continue;
                     }
                     let ftext = match seg.read_text_cached(group_pos) {
                         Some(t) => t,

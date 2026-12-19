@@ -2483,6 +2483,9 @@ impl MoteDB {
                         row_counter.store(cnt, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
+                if let Some(store) = db.col_segment_stores.get(&table_name) {
+                    store.attach_row_counter(row_counter.clone());
+                }
                 db.table_row_count.insert(table_name.clone(), row_counter);
             } else if let Some(pk_col) = schema.primary_key() {
                 // 🚀 P0-1: ColSegmentStore 表（现代默认）的数据不在 LSM，PK cache
@@ -2502,6 +2505,7 @@ impl MoteDB {
                     if let Some(store) = db.col_segment_stores.get(&table_name) {
                         let cnt = store.count_live_rows() as u64;
                         row_counter.store(cnt, std::sync::atomic::Ordering::Relaxed);
+                        store.attach_row_counter(row_counter.clone());
                     }
                     db.table_row_count.insert(table_name.clone(), row_counter);
                 }
@@ -2527,8 +2531,12 @@ impl MoteDB {
             .insert(table_name.to_string(), pk_cache.clone());
 
         // Initialize row count counter
+        let row_counter = Arc::new(AtomicU64::new(0));
+        if let Some(store) = self.col_segment_stores.get(table_name) {
+            store.attach_row_counter(row_counter.clone());
+        }
         self.table_row_count
-            .insert(table_name.to_string(), Arc::new(AtomicU64::new(0)));
+            .insert(table_name.to_string(), row_counter);
 
         // Scan LSM for this table's data
         let table_prefix = self.compute_table_prefix(table_name);

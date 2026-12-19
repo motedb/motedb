@@ -604,6 +604,16 @@ impl Database {
         self.inner.doctor()
     }
 
+    /// [`Self::doctor`] with options: with `verify_segment_files` it also
+    /// reads every segment file and checks each block against its checksum
+    /// (0.18.8). Reads as many bytes as the tables hold.
+    pub fn doctor_with_options(
+        &self,
+        options: &crate::database::doctor::DoctorOptions,
+    ) -> crate::database::doctor::DoctorReport {
+        self.inner.doctor_with_options(options)
+    }
+
     pub fn checkpoint(&self) -> Result<()> {
         self.inner.checkpoint()
     }

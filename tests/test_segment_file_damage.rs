@@ -25,6 +25,9 @@ use motedb::database::doctor::{DoctorCheck, DoctorReport, DoctorStatus};
 use motedb::types::Value;
 use motedb::{DBConfig, Database};
 use std::path::{Path, PathBuf};
+
+#[path = "common/mod.rs"]
+mod common;
 use tempfile::TempDir;
 
 const HEADER_SIZE: usize = 144;
@@ -35,17 +38,8 @@ type Files = Vec<(PathBuf, Vec<u8>)>;
 
 /// 表的段文件, 按路径排序。
 fn segment_files(root: &Path, table: &str) -> Files {
-    let dir = root.join("columnar_ms").join(table);
-    let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .filter(|p| p.extension().is_some_and(|e| e == "sst"))
-        .collect();
-    paths.sort();
-    paths
-        .iter()
-        .map(|p| (p.clone(), std::fs::read(p).unwrap()))
-        .collect()
+    // 0.18.8 的写盘端给段文件带了校验和: 这里要改文件的字节, 先把文件改回 0.18.7 的样子。
+    common::segment_files_as_written_before_checksums(root, table)
 }
 
 /// 段文件里第 `col` 列的列索引项 `(offset, size)`。

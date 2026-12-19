@@ -177,7 +177,7 @@ impl MoteDB {
                 if let Some(ts_pos) = first_ts_col {
                     let col_def = &schema.columns[ts_pos];
                     if let Ok(seg) = col_sst.read_fixed_i64(col_def.position) {
-                        let _ = col_sst.load_full_keys();
+                        col_sst.load_full_keys()?;
                         for i in 0..col_sst.num_rows {
                             if col_sst.row_map.is_deleted(i) {
                                 continue;

@@ -42,8 +42,8 @@ fn run() -> Result<()> {
                 }
             }
         }
-        3 if args[1] == "doctor" => {
-            doctor_command(&args[2])?;
+        _ if args.len() >= 3 && args[1] == "doctor" => {
+            doctor_command(&args[2..])?;
         }
         _ if args.len() >= 4 && args[1] == "import" && args[2] == "mcap" => {
             import_mcap_command(&args[3..])?;
@@ -57,10 +57,14 @@ fn run() -> Result<()> {
     Ok(())
 }
 
-fn doctor_command(path: &str) -> Result<()> {
-    use motedb::database::doctor::DoctorStatus;
-    let db = MoteDB::open(path)?;
-    let report = db.doctor();
+/// `motedb doctor <path> [--verify-segments]`
+fn doctor_command(args: &[String]) -> Result<()> {
+    use motedb::database::doctor::{DoctorOptions, DoctorStatus};
+    let verify_segment_files = args[1..].iter().any(|a| a == "--verify-segments");
+    let db = MoteDB::open(&args[0])?;
+    let report = db.doctor_with_options(&DoctorOptions {
+        verify_segment_files,
+    });
     print!("{}", report.format_text());
     drop(db);
     match report.worst() {
@@ -138,6 +142,8 @@ MoteDB v{} - 高性能嵌入式数据库引擎
   motedb                启动交互式 SQL shell (默认数据库: ./motedb_data)
   motedb <db_path>      打开指定数据库
   motedb doctor <path>  运维自检（表布局/内存/索引覆盖/磁盘），退出码 0/1/2
+          [--verify-segments]  再把每个段文件逐块对一遍校验和（读整个文件; 0.18.8 之前写的
+                              文件没有校验和, 报为未核对）
   motedb import mcap <db> <file> [--include s] [--exclude s] [--prefix p]
                         导入 MCAP 机器人数据包（每 topic 一表，raw BLOB + 时间戳）
   motedb --version      显示版本信息

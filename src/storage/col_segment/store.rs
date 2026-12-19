@@ -740,6 +740,22 @@ pub struct ColSegmentStore {
     /// answer "is there one?" without the lock.
     unopenable_segments: Mutex<Vec<UnopenableSegment>>,
     damaged_segment_present: std::sync::atomic::AtomicBool,
+    /// 🔴 0.18.8: the process-wide damage count (`columnar::damage_epoch`) as
+    /// of the last look at the segments, and the highest count at which a
+    /// damaged segment of this table was noted — a statement compares the two
+    /// with the count it started at (see `MoteDB::damage_watch`).
+    damage_seen_epoch: std::sync::atomic::AtomicU64,
+    damage_noted_epoch: std::sync::atomic::AtomicU64,
+    /// The segment whose keys a read found damaged, with the count at which
+    /// it was noted.
+    unplaceable: Mutex<Option<(u64, UnopenableSegment)>>,
+    /// The damaged segment noted last, with the count at which it was noted
+    /// — what a statement names when it fails over damage found while it read.
+    last_damage: Mutex<Option<(u64, UnopenableSegment)>>,
+    /// The table's row counter as the database keeps it (`MoteDB`'s
+    /// `table_row_count`), when it has one: a segment taken out takes its
+    /// live rows out of the count.
+    row_counter: RwLock<Option<std::sync::Arc<std::sync::atomic::AtomicU64>>>,
     /// Whether a damaged segment refuses writes. Off only while the WAL
     /// replay at open applies records that were committed before.
     refuse_writes: std::sync::atomic::AtomicBool,
@@ -804,6 +820,20 @@ pub(crate) enum UnopenableKind {
     /// could not be opened: no new rows, no index built over it, no merge
     /// that forgets anything, until the file is restored.
     Corrupt,
+    /// 🔴 0.18.8: worse — what a read found damaged is the row map's keys. A
+    /// row whose key cannot be read cannot be told from any other, so nothing
+    /// is answered from that segment: it is dropped from the table's
+    /// segments, as if its file could not be opened, until the file is
+    /// restored. The rest of the table is read as before.
+    Unplaceable,
+}
+
+impl UnopenableKind {
+    /// The file is there and is not what was written, or cannot be opened:
+    /// the table takes no new rows and no merge forgets anything.
+    pub(crate) fn is_damage(self) -> bool {
+        matches!(self, Self::Damaged | Self::Corrupt | Self::Unplaceable)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -870,6 +900,11 @@ impl ColSegmentStore {
             gc_filter: parking_lot::RwLock::new(None),
             unopenable_segments: Mutex::new(Vec::new()),
             damaged_segment_present: std::sync::atomic::AtomicBool::new(false),
+            damage_seen_epoch: std::sync::atomic::AtomicU64::new(0),
+            damage_noted_epoch: std::sync::atomic::AtomicU64::new(0),
+            unplaceable: Mutex::new(None),
+            last_damage: Mutex::new(None),
+            row_counter: RwLock::new(None),
             refuse_writes: std::sync::atomic::AtomicBool::new(true),
         });
         // 🔥 Auto-recover segments from the manifest + directory scan.
@@ -902,8 +937,31 @@ impl ColSegmentStore {
             kind,
             reason: reason.to_owned(),
         });
-        if matches!(kind, UnopenableKind::Damaged | UnopenableKind::Corrupt) {
+        let now = crate::storage::lsm::columnar::damage_epoch();
+        if kind.is_damage() {
             self.damaged_segment_present.store(true, Ordering::Release);
+            self.damage_noted_epoch.fetch_max(now, Ordering::AcqRel);
+            let noted = UnopenableSegment {
+                id,
+                kind,
+                reason: reason.to_owned(),
+            };
+            let mut slot = self.last_damage.lock();
+            if slot.as_ref().is_none_or(|(at, _)| *at <= now) {
+                *slot = Some((now, noted));
+            }
+        }
+        if kind == UnopenableKind::Unplaceable {
+            let mut slot = self.unplaceable.lock();
+            let noted = UnopenableSegment {
+                id,
+                kind,
+                reason: reason.to_owned(),
+            };
+            match slot.as_mut() {
+                Some((at, _)) if *at >= now => {}
+                _ => *slot = Some((now, noted)),
+            }
         }
     }
 
@@ -912,18 +970,80 @@ impl ColSegmentStore {
     /// what was written (see [`UnopenableKind::Corrupt`]). The segment
     /// remembers that itself; this moves it to the list the write paths and
     /// `doctor()` look at. Cheap enough for every write: one atomic load per
-    /// loaded segment.
+    /// loaded segment. A segment whose row map's keys are damaged is taken
+    /// out of the table's segments (see [`UnopenableKind::Unplaceable`]).
     fn refresh_segment_damage(&self) {
+        let mut dropped = Vec::new();
         for seg in self.segs().iter() {
             if let Some(reason) = seg.sst.damage_reason() {
-                self.note_unopenable_segment(seg.id, UnopenableKind::Corrupt, reason);
+                let kind = if seg.sst.keys_damaged() {
+                    UnopenableKind::Unplaceable
+                } else {
+                    UnopenableKind::Corrupt
+                };
+                self.note_unopenable_segment(seg.id, kind, reason);
+                if kind == UnopenableKind::Unplaceable {
+                    dropped.push(seg.id);
+                }
             }
         }
+        for id in dropped {
+            self.drop_segment(id);
+        }
+    }
+
+    /// Take segment `id` out of the table's segments. Readers that already
+    /// hold a snapshot finish on it; every later one does not see it.
+    fn drop_segment(&self, id: u64) {
+        // `rcu` retries with the newer list if a flush or a merge replaced it
+        // in between; it returns the list that was in force.
+        let before = self.segments.rcu(|current| {
+            current
+                .iter()
+                .filter(|seg| seg.id != id)
+                .cloned()
+                .collect::<Vec<_>>()
+        });
+        let Some(dropped) = before.iter().find(|seg| seg.id == id) else {
+            return;
+        };
+        let live = (0..dropped.sst.num_rows)
+            .filter(|&i| !dropped.sst.row_map.is_deleted(i))
+            .count();
+        if let Some(counter) = self.row_counter.read().clone() {
+            let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                Some(count.saturating_sub(live as u64))
+            });
+        }
+    }
+
+    /// Let the store keep the database's row counter of its table honest
+    /// when it takes a damaged segment out (see `drop_segment`).
+    pub(crate) fn attach_row_counter(&self, counter: Arc<std::sync::atomic::AtomicU64>) {
+        *self.row_counter.write() = Some(counter);
+    }
+
+    /// The damaged segment noted last, if that happened after damage count
+    /// `since`: its id and why.
+    pub(crate) fn damage_since(&self, since: u64) -> Option<(u64, String)> {
+        let slot = self.last_damage.lock();
+        slot.as_ref()
+            .filter(|(at, _)| *at > since)
+            .map(|(_, s)| (s.id, s.reason.clone()))
+    }
+
+    /// The segment whose keys a read found damaged, if that happened after
+    /// damage count `since`: its id and why.
+    pub(crate) fn unplaceable_since(&self, since: u64) -> Option<(u64, String)> {
+        let slot = self.unplaceable.lock();
+        slot.as_ref()
+            .filter(|(at, _)| *at > since)
+            .map(|(_, s)| (s.id, s.reason.clone()))
     }
 
     /// The first segment of the table whose file is damaged — one that could
     /// not be opened, or one a read found to be not what was written.
-    fn first_damaged_segment(&self) -> Option<UnopenableSegment> {
+    pub(crate) fn first_damaged_segment(&self) -> Option<UnopenableSegment> {
         self.refresh_segment_damage();
         if !self.damaged_segment_present.load(Ordering::Acquire) {
             return None;
@@ -931,7 +1051,7 @@ impl ColSegmentStore {
         self.unopenable_segments
             .lock()
             .iter()
-            .find(|s| matches!(s.kind, UnopenableKind::Damaged | UnopenableKind::Corrupt))
+            .find(|s| s.kind.is_damage())
             .cloned()
     }
 
@@ -944,6 +1064,11 @@ impl ColSegmentStore {
             UnopenableKind::Corrupt => format!(
                 "segment {:010}.sst is damaged ({}); a merge would copy values that are \
                  not there to be read",
+                s.id, s.reason
+            ),
+            UnopenableKind::Unplaceable => format!(
+                "segment {:010}.sst is damaged ({}); rows whose keys cannot be read \
+                 cannot be merged",
                 s.id, s.reason
             ),
             _ => format!(
@@ -970,6 +1095,12 @@ impl ColSegmentStore {
             return Ok(());
         };
         Err(crate::StorageError::Corruption(match s.kind {
+            UnopenableKind::Unplaceable => format!(
+                "table '{}': segment {:010}.sst is damaged ({}) — its rows cannot be placed \
+                 and are not read; {} would write beside them; the table takes no new rows \
+                 until the file is restored or given up",
+                self.table_name, s.id, s.reason, what
+            ),
             UnopenableKind::Corrupt => format!(
                 "table '{}': segment {:010}.sst is damaged ({}) — {} would write over data \
                  that cannot be read; the table takes no new rows until the file is restored",
@@ -1847,7 +1978,9 @@ impl ColSegmentStore {
                 None
             };
             let n = seg.sst.num_rows;
-            let _ = seg.sst.load_full_keys();
+            if seg.sst.load_full_keys().is_err() {
+                continue; // 🔴 0.18.8: 键读不出来的段, 它的行不交出去
+            }
 
             // Pre-decode filter column (once per segment).
             let (fcol_fixed, fcol_text) = Self::scan_filter_columns(seg, filter_col);
@@ -1868,7 +2001,7 @@ impl ColSegmentStore {
                     .iter()
                     .map(|&pc| {
                         if pc < seg.sst.column_tags.len() && seg.sst.column_tags[pc].is_fixed() {
-                            seg.sst.read_fixed_i64(pc).ok()
+                            seg.sst.read_fixed_i64_lenient(pc).ok()
                         } else {
                             None
                         }
@@ -2160,7 +2293,7 @@ impl ColSegmentStore {
     ) {
         let fcol_fixed = filter_col.and_then(|fc| {
             if fc < seg.sst.column_tags.len() && seg.sst.column_tags[fc].is_fixed() {
-                seg.sst.read_fixed_i64(fc).ok()
+                seg.sst.read_fixed_i64_lenient(fc).ok()
             } else {
                 None
             }
@@ -2442,7 +2575,9 @@ impl ColSegmentStore {
             std::collections::HashSet::new()
         };
         for (sidx, seg) in segs.iter().enumerate().rev() {
-            let _ = seg.sst.load_full_keys();
+            if seg.sst.load_full_keys().is_err() {
+                continue; // 🔴 0.18.8: 键读不出来的段, 它的行不交出去
+            }
             let ftext = match seg.read_text_cached(filter_col) {
                 Some(t) => t,
                 None => continue,
@@ -2680,7 +2815,9 @@ impl ColSegmentStore {
     pub(crate) fn key_ranges_disjoint(&self, segs: &[Arc<Segment>]) -> bool {
         let _ = self;
         for seg in segs {
-            let _ = seg.sst.load_full_keys();
+            if seg.sst.load_full_keys().is_err() {
+                continue; // 🔴 0.18.8: 键读不出来的段, 它的行不交出去
+            }
         }
         segs.windows(2).all(|w| {
             let (a, b) = (&w[0].sst, &w[1].sst);
@@ -2864,7 +3001,9 @@ impl ColSegmentStore {
                 Some(p)
             };
             let n = seg.sst.num_rows;
-            let _ = seg.sst.load_full_keys();
+            if seg.sst.load_full_keys().is_err() {
+                continue; // 🔴 0.18.8: 键读不出来的段, 它的行不交出去
+            }
 
             // Filter column: read text segment once, predicate gets &str directly.
             let ftext = seg.sst.read_text(filter_col).ok();
@@ -2875,7 +3014,7 @@ impl ColSegmentStore {
                 .iter()
                 .map(|&pc| {
                     if pc < seg.sst.column_tags.len() && seg.sst.column_tags[pc].is_fixed() {
-                        seg.sst.read_fixed_i64(pc).ok()
+                        seg.sst.read_fixed_i64_lenient(pc).ok()
                     } else {
                         None
                     }
@@ -3081,7 +3220,7 @@ impl ColSegmentStore {
             self.select_doc_order_positions(&segs, limit, &mut |s, i| {
                 let seg = &segs[s];
                 if cur.as_ref().is_none_or(|(cs, _)| *cs != s) {
-                    cur = Some((s, seg.sst.read_fixed_i64(filter_col).ok()));
+                    cur = Some((s, seg.sst.read_fixed_i64_lenient(filter_col).ok()));
                 }
                 if seg.sst.row_map.is_deleted(i) {
                     return false;
@@ -3117,10 +3256,12 @@ impl ColSegmentStore {
                 Some(p)
             };
             let n = seg.sst.num_rows;
-            let _ = seg.sst.load_full_keys();
+            if seg.sst.load_full_keys().is_err() {
+                continue; // 🔴 0.18.8: 键读不出来的段, 它的行不交出去
+            }
 
             // Filter column: read fixed segment once, predicate gets i64 directly.
-            let fcol_fixed = seg.sst.read_fixed_i64(filter_col).ok();
+            let fcol_fixed = seg.sst.read_fixed_i64_lenient(filter_col).ok();
             // Boolean columns store 1 byte/row — get_i64 would slice 8 bytes and
             // panic. Read via get_bool and widen to 0/1 instead.
             let filter_is_bool = matches!(col_types.get(filter_col), Some(ColumnType::Boolean));
@@ -3130,7 +3271,7 @@ impl ColSegmentStore {
                 .iter()
                 .map(|&pc| {
                     if pc < seg.sst.column_tags.len() && seg.sst.column_tags[pc].is_fixed() {
-                        seg.sst.read_fixed_i64(pc).ok()
+                        seg.sst.read_fixed_i64_lenient(pc).ok()
                     } else {
                         None
                     }
@@ -3304,7 +3445,7 @@ impl ColSegmentStore {
             .iter()
             .map(|&pc| {
                 if pc < seg.sst.column_tags.len() && seg.sst.column_tags[pc].is_fixed() {
-                    seg.sst.read_fixed_i64(pc).ok()
+                    seg.sst.read_fixed_i64_lenient(pc).ok()
                 } else {
                     None
                 }
@@ -3472,8 +3613,10 @@ impl ColSegmentStore {
         let mut heap: BinaryHeap<(OrdF64, u64)> = BinaryHeap::with_capacity(k + 1);
         for seg in segs.iter().rev() {
             let n = seg.sst.num_rows;
-            let _ = seg.sst.load_full_keys();
-            let fseg = match seg.sst.read_fixed_i64(sort_col) {
+            if seg.sst.load_full_keys().is_err() {
+                continue; // 🔴 0.18.8: 键读不出来的段, 它的行不交出去
+            }
+            let fseg = match seg.sst.read_fixed_i64_lenient(sort_col) {
                 Ok(f) => f,
                 Err(_) => continue,
             };
@@ -3524,7 +3667,27 @@ impl ColSegmentStore {
     /// Snapshot of active segments (oldest→newest). Callers iterate directly
     /// for single-column reads (e.g. CREATE INDEX) without full-row decode.
     pub fn segments_snapshot(&self) -> Vec<Arc<Segment>> {
+        // 🔴 0.18.8: one atomic load. Only when some segment file was found
+        // damaged anywhere since the last look (rare, and then it stays rare)
+        // are this table's segments looked at — a segment a read found
+        // damaged is noted, and one whose keys are damaged is dropped.
+        let epoch = crate::storage::lsm::columnar::damage_epoch();
+        if epoch != self.damage_seen_epoch.load(Ordering::Acquire) {
+            self.refresh_segment_damage();
+            self.damage_seen_epoch.store(epoch, Ordering::Release);
+        }
         self.segs().iter().cloned().collect()
+    }
+
+    /// 🔴 0.18.8: [`Self::segments_snapshot`] without the snapshot — bring
+    /// the table's damage bookkeeping up to date. A statement calls it after
+    /// reading (see `MoteDB::damage_found_since`).
+    pub(crate) fn refresh_damage(&self) {
+        let epoch = crate::storage::lsm::columnar::damage_epoch();
+        if epoch != self.damage_seen_epoch.load(Ordering::Acquire) {
+            self.refresh_segment_damage();
+            self.damage_seen_epoch.store(epoch, Ordering::Release);
+        }
     }
 
     /// Release mmap pages + clear col caches to reduce RSS after queries.
@@ -3916,8 +4079,9 @@ impl ColSegmentStore {
             // 🔑 Only load full keys when dedup is needed (multi-segment).
             // On the fast path (single segment), keys aren't accessed, so
             // skip the 16MB allocation + disk read.
-            if need_dedup {
-                let _ = seg.sst.load_full_keys();
+            // 🔴 0.18.8: 键读不出来的段, 它的行不交出去
+            if need_dedup && seg.sst.load_full_keys().is_err() {
+                continue;
             }
             if filter_col >= seg.sst.column_tags.len() {
                 continue;
@@ -4058,8 +4222,9 @@ impl ColSegmentStore {
         for seg in segs.iter().rev() {
             let n = seg.sst.num_rows;
             // 🔑 Only load full keys when dedup is needed (multi-segment).
-            if need_dedup {
-                let _ = seg.sst.load_full_keys();
+            // 🔴 0.18.8: 键读不出来的段, 它的行不交出去
+            if need_dedup && seg.sst.load_full_keys().is_err() {
+                continue;
             }
             if agg_col >= seg.sst.column_tags.len() {
                 continue;
@@ -4376,8 +4541,9 @@ impl ColSegmentStore {
 
         for seg in segs.iter().rev() {
             let n = seg.sst.num_rows;
-            if need_dedup {
-                let _ = seg.sst.load_full_keys();
+            // 🔴 0.18.8: 键读不出来的段, 它的行不交出去
+            if need_dedup && seg.sst.load_full_keys().is_err() {
+                continue;
             }
             // Decode each DISTINCT predicate column once per segment.
             let mut preds: Vec<(
@@ -4585,7 +4751,9 @@ impl ColSegmentStore {
         };
         // Newest-version-wins: iterate segments newest→oldest.
         for seg in segs.iter().rev() {
-            let _ = seg.sst.load_full_keys();
+            if seg.sst.load_full_keys().is_err() {
+                continue; // 🔴 0.18.8: 键读不出来的段, 它的行不交出去
+            }
             for i in (0..seg.sst.num_rows).rev() {
                 let key = seg.sst.row_map.key(i);
                 if liveness.contains_key(&key) {
@@ -4618,9 +4786,11 @@ impl ColSegmentStore {
         let mut sum = 0.0f64;
         for seg in segs.iter().rev() {
             let n = seg.sst.num_rows;
-            let _ = seg.sst.load_full_keys();
+            if seg.sst.load_full_keys().is_err() {
+                continue; // 🔴 0.18.8: 键读不出来的段, 它的行不交出去
+            }
             let ftext = seg.sst.read_text(filter_col).ok();
-            let fsum = seg.sst.read_fixed_i64(sum_col).ok();
+            let fsum = seg.sst.read_fixed_i64_lenient(sum_col).ok();
             if let Some(tseg) = ftext.as_ref() {
                 for i in 0..n {
                     let key = seg.sst.row_map.key(i);
@@ -4667,9 +4837,11 @@ impl ColSegmentStore {
         let mut max = f64::NEG_INFINITY;
         for seg in segs.iter().rev() {
             let n = seg.sst.num_rows;
-            let _ = seg.sst.load_full_keys();
+            if seg.sst.load_full_keys().is_err() {
+                continue; // 🔴 0.18.8: 键读不出来的段, 它的行不交出去
+            }
             let ftext = seg.sst.read_text(filter_col).ok();
-            let fagg = seg.sst.read_fixed_i64(agg_col).ok();
+            let fagg = seg.sst.read_fixed_i64_lenient(agg_col).ok();
             if let Some(tseg) = ftext.as_ref() {
                 for i in 0..n {
                     let key = seg.sst.row_map.key(i);
@@ -4737,9 +4909,11 @@ impl ColSegmentStore {
         let mut max_f = f64::NEG_INFINITY;
         for seg in segs.iter().rev() {
             let n = seg.sst.num_rows;
-            let _ = seg.sst.load_full_keys();
+            if seg.sst.load_full_keys().is_err() {
+                continue; // 🔴 0.18.8: 键读不出来的段, 它的行不交出去
+            }
             let ftext = seg.sst.read_text(filter_col).ok();
-            let fagg = seg.sst.read_fixed_i64(agg_col).ok();
+            let fagg = seg.sst.read_fixed_i64_lenient(agg_col).ok();
             if let Some(tseg) = ftext.as_ref() {
                 for i in 0..n {
                     let key = seg.sst.row_map.key(i);
@@ -4850,7 +5024,7 @@ impl ColSegmentStore {
                 }
                 let tag = seg.sst.column_tags.get(ci).copied();
                 if matches!(tag, Some(t) if t.is_fixed()) {
-                    if let Ok(f) = seg.sst.read_fixed_i64(ci) {
+                    if let Ok(f) = seg.sst.read_fixed_i64_lenient(ci) {
                         pre_fixed.insert(key, f);
                     }
                 } else if matches!(
@@ -5122,8 +5296,9 @@ impl ColSegmentStore {
             let n = seg.sst.num_rows;
             // 🔑 Only load full keys for dedup (multi-segment). Single-segment
             // top-K doesn't need keys — saves 16MB allocation.
-            if dedup.is_some() {
-                let _ = seg.sst.load_full_keys();
+            // 🔴 0.18.8: 键读不出来的段, 它的行不交出去
+            if dedup.is_some() && seg.sst.load_full_keys().is_err() {
+                continue;
             }
             let has_deletions = seg.sst.row_map.has_any_deleted();
             // Read via the decoder matching the column's stored type. Reading a
@@ -5201,7 +5376,7 @@ impl ColSegmentStore {
                         push_capped(&mut heap, ord_key, sidx, i);
                     }
                 }
-            } else if let Ok(fseg) = seg.sst.read_fixed_i64(order_col) {
+            } else if let Ok(fseg) = seg.sst.read_fixed_i64_lenient(order_col) {
                 let has_nulls = fseg.has_nulls();
                 // 🚀 Fast path: no nulls/deletions/dedup — select_nth_unstable.
                 if !has_nulls && !has_deletions && dedup.is_none() && n > k * 4 {
@@ -5377,8 +5552,9 @@ impl ColSegmentStore {
         // Newest-first: the first version of a key seen is its live one.
         for s in (0..segs.len()).rev() {
             let seg = &segs[s];
-            if may_overlap {
-                let _ = seg.sst.load_full_keys();
+            // 🔴 0.18.8: 键读不出来的段, 它的行不交出去
+            if may_overlap && seg.sst.load_full_keys().is_err() {
+                continue;
             }
             let Ok(text) = seg.sst.read_text(col) else {
                 continue;
@@ -5440,7 +5616,9 @@ impl ColSegmentStore {
         'outer: for seg in segs.iter().rev() {
             let n = seg.sst.num_rows;
             let has_deletions = seg.sst.row_map.has_any_deleted();
-            let _ = seg.sst.load_full_keys();
+            if seg.sst.load_full_keys().is_err() {
+                continue; // 🔴 0.18.8: 键读不出来的段, 它的行不交出去
+            }
             if let Ok(tseg) = seg.sst.read_text(col) {
                 for i in 0..n {
                     let key = seg.sst.row_map.key(i);
@@ -5475,7 +5653,7 @@ impl ColSegmentStore {
                         }
                     }
                 }
-            } else if let Ok(fseg) = seg.sst.read_fixed_i64(col) {
+            } else if let Ok(fseg) = seg.sst.read_fixed_i64_lenient(col) {
                 for i in 0..n {
                     let key = seg.sst.row_map.key(i);
                     if let Some(ref mut s) = dedup {
@@ -5619,9 +5797,11 @@ impl ColSegmentStore {
         };
         for seg in segs.iter().rev() {
             let n = seg.sst.num_rows;
-            let _ = seg.sst.load_full_keys();
+            if seg.sst.load_full_keys().is_err() {
+                continue; // 🔴 0.18.8: 键读不出来的段, 它的行不交出去
+            }
             let gtext = seg.sst.read_text(group_col).ok();
-            let afix = seg.sst.read_fixed_i64(agg_col).ok();
+            let afix = seg.sst.read_fixed_i64_lenient(agg_col).ok();
             let has_deletions = seg.sst.row_map.has_any_deleted();
             if let Some(tseg) = gtext.as_ref() {
                 let has_nulls = tseg.has_any_null();
@@ -5678,9 +5858,11 @@ impl ColSegmentStore {
         };
         for seg in segs.iter().rev() {
             let n = seg.sst.num_rows;
-            let _ = seg.sst.load_full_keys();
-            let gfix = seg.sst.read_fixed_i64(group_col).ok();
-            let afix = seg.sst.read_fixed_i64(agg_col).ok();
+            if seg.sst.load_full_keys().is_err() {
+                continue; // 🔴 0.18.8: 键读不出来的段, 它的行不交出去
+            }
+            let gfix = seg.sst.read_fixed_i64_lenient(group_col).ok();
+            let afix = seg.sst.read_fixed_i64_lenient(agg_col).ok();
             if let Some(gseg) = gfix.as_ref() {
                 for i in 0..n {
                     let key = seg.sst.row_map.key(i);
@@ -6236,7 +6418,7 @@ impl ColSegmentStore {
         // text/vector pre-decodes — peaking at 3.5GB on a 500MB table and
         // 7.1GB on a 1.5GB one (D1 P0).
         for seg in &old_segs {
-            let _ = seg.sst.load_full_keys();
+            seg.sst.load_full_keys()?;
             let _ = seg.sst.load_all_timestamps();
         }
 

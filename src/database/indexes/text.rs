@@ -297,7 +297,7 @@ impl MoteDB {
 
         let mut batch: Vec<(RowId, String)> = Vec::with_capacity(10000);
         let mut total = 0usize;
-        let _ = col_sst.load_full_keys();
+        col_sst.load_full_keys()?;
         for i in 0..col_sst.num_rows {
             if col_sst.row_map.is_deleted(i) {
                 continue;

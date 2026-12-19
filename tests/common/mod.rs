@@ -22,6 +22,63 @@ use motedb::{DBConfig, Database, QueryResult};
 use std::time::Instant;
 use tempfile::TempDir;
 
+// ─── Segment files as 0.18.7 wrote them ────────────────────────────────
+
+/// 🔴 0.18.8 起段文件带校验和尾表: 每 4 KiB 一个 xxh3-64, 存在行号表和页脚之间, 头部字节
+/// 142 是 1。改段文件字节的用例测的是读路径遇到坏字节怎么办 —— 带校验和的文件一改就整段
+/// 打不开（见 `test_segment_checksums.rs`）, 测不到那些路径。这个函数把一个 0.18.8 写出来的
+/// 段文件改回 0.18.7 写出来的样子: 去掉尾表、清掉标记。
+pub fn as_written_before_checksums(mut bytes: Vec<u8>) -> Vec<u8> {
+    const HEADER_SIZE: usize = 144;
+    const FOOTER_SIZE: usize = 20;
+    assert!(bytes.len() > HEADER_SIZE + FOOTER_SIZE);
+    if bytes[142] == 0 {
+        return bytes; // 已经是 0.18.7 的样子（同一个用例里第二次取）
+    }
+    assert_eq!(
+        bytes[142], 1,
+        "no writer puts this in the header's byte 142"
+    );
+    let rows = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    let footer_at = bytes.len() - FOOTER_SIZE;
+    let row_map_offset =
+        u64::from_le_bytes(bytes[footer_at + 8..footer_at + 16].try_into().unwrap()) as usize;
+    let row_map_len = rows * 16 + rows.div_ceil(8);
+    let data_end = row_map_offset + row_map_len;
+    let blocks = data_end.div_ceil(4096);
+    assert_eq!(
+        bytes.len(),
+        data_end + blocks * 8 + FOOTER_SIZE,
+        "not the layout a checksum trailer gives"
+    );
+    bytes.drain(data_end..data_end + blocks * 8);
+    bytes[142] = 0;
+    bytes
+}
+
+/// 表的段文件（`columnar_ms/<table>/*.sst`）, 按路径排序; 每个先改回 0.18.7 的样子并写回去,
+/// 返回改写后的字节。调用方接着改它想改的字节。
+pub fn segment_files_as_written_before_checksums(
+    root: &std::path::Path,
+    table: &str,
+) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    let dir = root.join("columnar_ms").join(table);
+    let mut paths: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "sst"))
+        .collect();
+    paths.sort();
+    paths
+        .iter()
+        .map(|p| {
+            let bytes = as_written_before_checksums(std::fs::read(p).unwrap());
+            std::fs::write(p, &bytes).unwrap();
+            (p.clone(), bytes)
+        })
+        .collect()
+}
+
 // ─── Database Setup ─────────────────────────────────────────────────────
 
 /// Create a temporary database with edge config (jemalloc, no result limit).

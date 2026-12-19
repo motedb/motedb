@@ -329,12 +329,12 @@ impl Segment {
         let n = self.row_count;
         match ct {
             ColumnType::Integer | ColumnType::Timestamp | ColumnType::Date => {
-                let seg = self.sst.read_fixed_i64(col_idx).ok()?;
+                let seg = self.sst.read_fixed_i64_lenient(col_idx).ok()?;
                 let valid = ValidityBitmap::from_null_bytes(seg.null_bitmap_bytes(), n);
                 Some(ColumnVector::from_i64_slice(seg.raw_i64_slice(), valid))
             }
             ColumnType::Float => {
-                let seg = self.sst.read_fixed_i64(col_idx).ok()?;
+                let seg = self.sst.read_fixed_i64_lenient(col_idx).ok()?;
                 let valid = ValidityBitmap::from_null_bytes(seg.null_bitmap_bytes(), n);
                 Some(ColumnVector::from_f64_slice(
                     seg.raw_f64_typed_slice(),
@@ -342,7 +342,7 @@ impl Segment {
                 ))
             }
             ColumnType::Boolean => {
-                let seg = self.sst.read_fixed_i64(col_idx).ok()?;
+                let seg = self.sst.read_fixed_i64_lenient(col_idx).ok()?;
                 let valid = ValidityBitmap::from_null_bytes(seg.null_bitmap_bytes(), n);
                 let bytes = seg.raw_f64_slice(); // 即 data 字节（Bool 1B/行）
                 let mut bits = vec![0u64; n.div_ceil(64)];
@@ -428,7 +428,10 @@ impl Segment {
                 return Some(std::sync::Arc::clone(f));
             }
         }
-        let seg = std::sync::Arc::new(self.sst.read_fixed_i64(col_idx).ok()?);
+        // 0.18.8: the lenient form — a block that is not what was written takes
+        // the rows in it, not the whole column. A caller that copies values
+        // onward asks `CachedCol::is_unreadable` before it trusts a NULL.
+        let seg = std::sync::Arc::new(self.sst.read_fixed_i64_lenient(col_idx).ok()?);
         self.col_cache
             .lock()
             .insert(col_idx, CachedCol::Fixed(std::sync::Arc::clone(&seg)));
@@ -569,7 +572,7 @@ impl Segment {
         ci: usize,
         ct: &crate::types::ColumnType,
     ) -> crate::types::Value {
-        self.try_read_column_at_idx(idx, ci, ct)
+        self.read_column_at_idx_with(idx, ci, ct, false)
             .unwrap_or(crate::types::Value::Null)
     }
 
@@ -581,6 +584,24 @@ impl Segment {
         idx: usize,
         ci: usize,
         ct: &crate::types::ColumnType,
+    ) -> crate::Result<crate::types::Value> {
+        self.read_column_at_idx_with(idx, ci, ct, true)
+    }
+
+    /// Both forms of the single-column read. They differ in a fixed-width
+    /// column that is not stored plain (point reads cannot read it by
+    /// offset): it is decoded whole, the lenient way — 🔴 0.18.8, a block
+    /// that is not what was written takes the rows whose bytes lie in it,
+    /// not the whole column. The lenient read hands those rows out as NULL;
+    /// the strict one refuses them. (Until now the lenient read stood on the
+    /// strict decode, so such a column read NULL for every row until a scan
+    /// had put the lenient decode in the cache.)
+    fn read_column_at_idx_with(
+        &self,
+        idx: usize,
+        ci: usize,
+        ct: &crate::types::ColumnType,
+        strict: bool,
     ) -> crate::Result<crate::types::Value> {
         use crate::types::Value;
         let unreadable = |what: &str| {
@@ -598,20 +619,19 @@ impl Segment {
                 Ok(None) => return Ok(Value::Null),
                 Err(_) => {} // compressed segment — cached full-column decode
             }
-            {
-                let mut cache = self.col_cache.lock();
-                if let Some(cached) = cache.get(ci) {
-                    return Ok(decode_cached_value(cached, idx, ct));
-                }
+            let Some(seg) = self.read_fixed_cached_arc(ci) else {
+                let why = self
+                    .sst
+                    .damage_reason()
+                    .unwrap_or("its bytes cannot be decoded")
+                    .to_string();
+                return Err(unreadable(&why));
+            };
+            if strict && seg.is_unreadable(idx) {
+                return Err(unreadable("its bytes are not what was written"));
             }
-            let seg = self
-                .sst
-                .read_fixed_i64(ci)
-                .map_err(|e| unreadable(&e.to_string()))?;
-            let cached = CachedCol::Fixed(std::sync::Arc::new(seg));
-            let v = decode_cached_value(&cached, idx, ct);
-            self.col_cache.lock().insert(ci, cached);
-            return Ok(v);
+            let cached = CachedCol::Fixed(seg);
+            return Ok(decode_cached_value(&cached, idx, ct));
         }
 
         if matches!(tag, Some(ColumnTypeTag::Text)) {
@@ -760,7 +780,7 @@ impl Segment {
                         continue;
                     }
                 }
-                if let Ok(seg) = self.sst.read_fixed_i64(ci) {
+                if let Ok(seg) = self.sst.read_fixed_i64_lenient(ci) {
                     let cached = CachedCol::Fixed(std::sync::Arc::new(seg));
                     row.push(decode_cached_value(&cached, idx, ct));
                     self.col_cache.lock().insert(ci, cached);
@@ -886,7 +906,7 @@ impl Segment {
                 // after a flush / reopen then looked up that row's geometry
                 // instead: `WHERE id = 2` returned row 1's point, and an
                 // UPDATE of any other column wrote that point back for good.
-                let _ = self.sst.load_full_keys();
+                self.sst.load_full_keys()?;
                 let row_id = (self.sst.row_map.key(row_idx) & 0xFFFF_FFFF) as crate::types::RowId;
                 // 🔴 0.18.7: 二分。这一列按行序存（`read_spatial` 逐行 push, 跳过 NULL
                 // 与墓碑）; 段里的行按 key 升序, 同一张表的 key 高 32 位相同 ⇒ row_id
@@ -989,8 +1009,14 @@ impl Segment {
             return Err(unreadable("its offsets do not line up with its bytes"));
         }
 
-        if head.is_null(row_idx) {
-            return Ok(None); // NULL
+        match head.null_at(row_idx) {
+            None => {
+                return Err(unreadable(
+                    "the null bit of the row is not what was written",
+                ))
+            }
+            Some(true) => return Ok(None), // NULL
+            Some(false) => {}
         }
 
         // Read the offset pair for this row (start, end) — 8 bytes.
@@ -1120,6 +1146,30 @@ fn push_fixed_value(row: &mut Vec<crate::types::Value>, v: i64, ct: &crate::type
         }
         ColumnType::Date => row.push(Value::Date(crate::types::Date::from_days(v as i32))),
         _ => row.push(Value::Null),
+    }
+}
+
+impl CachedCol {
+    /// 0.18.8: this row of the decoded column cannot be read — it is NULL in
+    /// the column, and a caller that copies values onward refuses it.
+    pub(crate) fn is_unreadable(&self, idx: usize) -> bool {
+        match self {
+            CachedCol::Fixed(f) => f.is_unreadable(idx),
+            CachedCol::Text(t) => t.is_unreadable(idx),
+            _ => false,
+        }
+    }
+
+    fn unreadable_why(&self) -> String {
+        match self {
+            CachedCol::Fixed(_) => "its bytes are not what was written".to_string(),
+            CachedCol::Text(_) => {
+                "its offsets do not line up with its bytes, or its bytes are not what was \
+                 written"
+                    .to_string()
+            }
+            _ => "it cannot be read as written".to_string(),
+        }
     }
 }
 
@@ -1326,13 +1376,11 @@ impl OwnedRowReader {
                 // The cached handles only exist for columns that decoded; a
                 // text column that decoded may still hold unreadable rows.
                 Some(Some(cached)) => {
-                    if let CachedCol::Text(text) = cached {
-                        if text.is_unreadable(idx) {
-                            return Err(unreadable(
-                                ci,
-                                "its offsets do not line up with their bytes",
-                            ));
-                        }
+                    // 0.18.8: the cache holds the lenient form — text rows
+                    // whose offsets do not line up, rows whose bytes are not
+                    // what was written.
+                    if cached.is_unreadable(idx) {
+                        return Err(unreadable(ci, &cached.unreadable_why()));
                     }
                     row.push(decode_cached_value(cached, idx, ct));
                 }

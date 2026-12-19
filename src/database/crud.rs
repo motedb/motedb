@@ -2075,6 +2075,15 @@ impl MoteDB {
             let _ = store.prepare_for_query();
             let segs = store.segments_snapshot();
             let cursor = crate::storage::col_segment::KeyOrderCursor::new(&segs);
+            // 🔴 0.18.8: 建游标时各段的键已经读了一遍。键读不出来的段放不回它的行 ——
+            // 这份快照是坏段被摘掉之前取的, 在这里就报错, 不按行号表的估计值交出行。
+            if let Some(seg) = segs.iter().find(|seg| seg.sst.keys_damaged()) {
+                return Err(StorageError::Corruption(format!(
+                    "segment {:010}.sst is damaged ({}): its rows cannot be placed",
+                    seg.id,
+                    seg.sst.damage_reason().unwrap_or_default()
+                )));
+            }
             let n = segs.len();
             return Ok(TableRowStreamingIterator {
                 inner: TableRowStreamingInner::ColSegment(Box::new(ColSegmentScan {
@@ -2088,7 +2097,7 @@ impl MoteDB {
             });
         }
         if let Some(col_sst) = self.columnar_sstables.get(table_name).as_deref() {
-            let _ = col_sst.load_full_keys();
+            col_sst.load_full_keys()?;
             let num_cols = col_types.len();
             let mut segments: Vec<ColumnarSegment> = Vec::with_capacity(num_cols);
             for col_idx in 0..num_cols {
@@ -2134,46 +2143,70 @@ impl MoteDB {
         })
     }
 
-    /// 🔴 0.18.8: 这个库里已知损坏的段文件 —— 打不开的, 和读出来不是写下去的那些 ——
-    /// `(表名, 段号)` 升序。把读到的行往下写、而取行走的是只读路径的语句（`INSERT …
-    /// SELECT` 的 SELECT、UPDATE 按行号取回旧行）在读之前取一份, 读完用
-    /// [`Self::damage_found_since`] 问一句: 读的过程中才发现的损坏, 取行处不报错, 值是
-    /// NULL —— 不问的话这个 NULL 就以旧值的样子写下去了。
-    pub(crate) fn damage_snapshot(&self) -> Vec<(String, u64)> {
-        use crate::storage::col_segment::UnopenableKind;
-        let mut out: Vec<(String, u64)> = Vec::new();
-        for entry in self.col_segment_stores.iter() {
-            let (table, store) = entry.pair();
-            out.extend(
-                store
-                    .unopenable_segments()
-                    .into_iter()
-                    .filter(|s| matches!(s.kind, UnopenableKind::Damaged | UnopenableKind::Corrupt))
-                    .map(|s| (table.clone(), s.id)),
-            );
-        }
-        out.sort_unstable();
-        out
+    /// 🔴 0.18.8: the process-wide count of segment files found damaged, as
+    /// of now. A statement that reads rows it hands on — `INSERT … SELECT`'s
+    /// SELECT, an UPDATE fetching old rows by row id, any statement over a
+    /// table whose rows may have lost their keys — takes one before it reads
+    /// and asks [`Self::damage_found_since`] after.
+    pub(crate) fn damage_watch(&self) -> u64 {
+        crate::storage::lsm::columnar::damage_epoch()
     }
 
-    /// 读之前取的快照与现在的差: 这期间新发现损坏的段。有就报错 —— 说出段文件和原因,
-    /// `what` 是这条语句要做的事。此时这条语句还没有写任何东西。
-    pub(crate) fn damage_found_since(&self, before: &[(String, u64)], what: &str) -> Result<()> {
-        use crate::storage::col_segment::UnopenableKind;
+    /// 🔴 0.18.8: a table of this database with a segment file that is not
+    /// read as it was written — one that cannot be opened, or one a read found
+    /// damaged — with the first such segment's id and why. Such a table hands
+    /// out NULL for the values it cannot read, and keeps doing so; a statement
+    /// that cannot tell which tables it read (`INSERT … SELECT`) must not
+    /// write those on.
+    pub(crate) fn damaged_table(&self) -> Option<(String, u64, String)> {
         for entry in self.col_segment_stores.iter() {
             let (table, store) = entry.pair();
-            for s in store.unopenable_segments() {
-                if !matches!(s.kind, UnopenableKind::Damaged | UnopenableKind::Corrupt) {
-                    continue;
-                }
-                if before.binary_search(&(table.clone(), s.id)).is_ok() {
-                    continue;
-                }
+            store.refresh_damage();
+            if let Some(s) = store.first_damaged_segment() {
+                return Some((table.clone(), s.id, s.reason));
+            }
+        }
+        None
+    }
+
+    /// A segment file was found damaged while the statement read (after
+    /// `watch` was taken), and it is one of this database's: the read paths
+    /// hand such values out as NULL, so `what` must not go on with them. The
+    /// common case — nothing found — is one atomic load per table.
+    pub(crate) fn damage_found_since(&self, watch: u64, what: &str) -> Result<()> {
+        if self.damage_watch() == watch {
+            return Ok(());
+        }
+        for entry in self.col_segment_stores.iter() {
+            let (table, store) = entry.pair();
+            store.refresh_damage();
+            if let Some((id, reason)) = store.damage_since(watch) {
                 return Err(StorageError::Corruption(format!(
-                    "{what} read a value that cannot be read: segment {:010}.sst of table '{}' \
-                     is damaged ({}) — writing it on would put a NULL in place of real data; \
-                     nothing was written",
-                    s.id, table, s.reason
+                    "{what} read a value that cannot be read — segment {id:010}.sst of table \
+                     '{table}' is damaged ({reason}); writing it on would put a NULL in place \
+                     of real data; nothing was written"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Like [`Self::damage_found_since`], for the worse kind: a segment whose
+    /// row map's keys are damaged is dropped from its table, and a statement
+    /// that was reading when that happened may have walked rows it could not
+    /// place. It fails instead of answering.
+    pub(crate) fn rows_unplaceable_since(&self, watch: u64, what: &str) -> Result<()> {
+        if self.damage_watch() == watch {
+            return Ok(());
+        }
+        for entry in self.col_segment_stores.iter() {
+            let (table, store) = entry.pair();
+            store.refresh_damage();
+            if let Some((id, reason)) = store.unplaceable_since(watch) {
+                return Err(StorageError::Corruption(format!(
+                    "{what} was reading table '{table}' when segment {id:010}.sst turned out \
+                     to be damaged ({reason}); its rows cannot be placed and are not read from \
+                     now on — nothing was written"
                 )));
             }
         }
@@ -2523,6 +2556,15 @@ impl MoteDB {
                 .map(|mb| mb.saturating_mul(1024 * 1024))
                 .unwrap_or(crate::storage::col_segment::DEFAULT_VECTOR_COL_CACHE_BUDGET_BYTES),
         );
+        // 🔴 0.18.8: the table's row counter, if it has one by now, follows a
+        // damaged segment out of the table (see `ColSegmentStore::drop_segment`).
+        let counter = self
+            .table_row_count
+            .get(table_name)
+            .map(|c| std::sync::Arc::clone(c.value()));
+        if let Some(counter) = counter {
+            store.attach_row_counter(counter);
+        }
         // Race-safe publish: winner inserts, loser reuses the winner's store.
         use dashmap::mapref::entry::Entry;
         let store = match self.col_segment_stores.entry(table_name.to_string()) {
@@ -2755,7 +2797,9 @@ impl MoteDB {
             // shorter). Indexing directly would panic; reading via read_text/
             // read_fixed would OOB column_index. Emit an all-NULL segment.
             let seg = match col_sst.column_tags.get(col_idx) {
-                Some(t) if t.is_fixed() => ColumnarSegment::Fixed(col_sst.read_fixed_i64(col_idx)?),
+                Some(t) if t.is_fixed() => {
+                    ColumnarSegment::Fixed(col_sst.read_fixed_i64_lenient(col_idx)?)
+                }
                 Some(_) => ColumnarSegment::Text(col_sst.read_text(col_idx)?),
                 None => ColumnarSegment::null_for(col_sst.num_rows),
             };
@@ -2922,7 +2966,7 @@ impl MoteDB {
         use std::collections::BinaryHeap;
 
         if col_sst.column_tags[sort_col].is_fixed() {
-            let seg = col_sst.read_fixed_i64(sort_col)?;
+            let seg = col_sst.read_fixed_i64_lenient(sort_col)?;
             if ascending {
                 let mut heap: BinaryHeap<(OrderedF64, usize)> = BinaryHeap::with_capacity(k + 1);
                 for i in 0..col_sst.num_rows {
@@ -4933,7 +4977,7 @@ fn build_column_segment(
     num_rows: usize,
 ) -> Result<ColumnarSegment> {
     use crate::storage::lsm::columnar::ColumnTypeTag;
-    let _ = col_sst.load_full_keys();
+    col_sst.load_full_keys()?;
     let tag = col_sst.column_tags.get(col_idx);
     match tag {
         Some(ColumnTypeTag::Vector) => {
@@ -4961,7 +5005,9 @@ fn build_column_segment(
         None => Ok(ColumnarSegment::null_for(num_rows)),
         // Fallback for fixed-width tags (Integer/Float/Bool/Timestamp). These
         // share the read_fixed_i64 reader; build_row reinterprets by col_type.
-        Some(_) => Ok(ColumnarSegment::Fixed(col_sst.read_fixed_i64(col_idx)?)),
+        Some(_) => Ok(ColumnarSegment::Fixed(
+            col_sst.read_fixed_i64_lenient(col_idx)?,
+        )),
     }
 }
 

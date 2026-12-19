@@ -797,7 +797,7 @@ impl MoteDB {
             // dropped immediately. (Holding it across the backfill blocked
             // every writer on this shard.)
             let num_rows = builder.num_rows;
-            let _ = builder.load_full_keys();
+            builder.load_full_keys()?;
             let read = ColumnRead::open(&builder, col_position, col_type, "the columnar SSTable")?;
             let mut count = 0u64;
             for i in 0..num_rows {

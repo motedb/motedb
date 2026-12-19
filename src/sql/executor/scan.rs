@@ -1,6 +1,15 @@
 //! 全表扫描簇：streaming 全扫 / col-segment 扫描 / 事务合并 / 投影扫描。
 use super::*;
 
+/// A column that cannot be read, as the zero-materialization results carry
+/// their columns: `rows` NULLs, in the column's place. 🔴 0.18.8: such a
+/// column used to be left out of `segments` altogether, and every column
+/// after it came out under the name before it — `SELECT id, s, n` over a
+/// table whose `s` could not be decoded gave rows `[id, n]`.
+fn unreadable_column(rows: usize) -> ColumnarSeg {
+    ColumnarSeg::Text(crate::storage::lsm::columnar::TextSegment::all_null(rows))
+}
+
 impl QueryExecutor {
     /// 🔥 全表扫描流式（现有实现）
     pub(super) fn execute_full_scan_streaming(
@@ -96,7 +105,7 @@ impl QueryExecutor {
                 let mut ok = true;
                 for ci in 0..col_types.len() {
                     if col_sst.column_tags[ci].is_fixed() {
-                        match col_sst.read_fixed_i64(ci) {
+                        match col_sst.read_fixed_i64_lenient(ci) {
                             Ok(seg) => segments.push(ColumnarSeg::Fixed(
                                 seg,
                                 col_types.get(ci).cloned().unwrap_or(ColumnType::Integer),
@@ -240,7 +249,7 @@ impl QueryExecutor {
                                     Vec::with_capacity(col_types.len());
                                 for ci in 0..col_types.len() {
                                     if col_sst.column_tags[ci].is_fixed() {
-                                        if let Ok(seg) = col_sst.read_fixed_i64(ci) {
+                                        if let Ok(seg) = col_sst.read_fixed_i64_lenient(ci) {
                                             segments.push(ColumnarSeg::Fixed(
                                                 seg,
                                                 col_types
@@ -248,6 +257,8 @@ impl QueryExecutor {
                                                     .cloned()
                                                     .unwrap_or(ColumnType::Integer),
                                             ));
+                                        } else {
+                                            segments.push(unreadable_column(col_sst.num_rows));
                                         }
                                     } else if let Ok(seg) = col_sst.read_text(ci) {
                                         segments.push(text_or_blob_seg(
@@ -255,6 +266,8 @@ impl QueryExecutor {
                                             ci,
                                             seg,
                                         ));
+                                    } else {
+                                        segments.push(unreadable_column(col_sst.num_rows));
                                     }
                                 }
                                 return Ok(StreamingQueryResult::SelectColumnar {
@@ -296,47 +309,48 @@ impl QueryExecutor {
                                         })
                                         .collect();
                                     // Decode the filter column once, find matching row indices.
-                                    let matches: Vec<usize> =
-                                        if col_sst.column_tags[filter_pos].is_fixed() {
-                                            let seg = col_sst.read_fixed_i64(filter_pos).ok();
-                                            let mut m = Vec::new();
-                                            if let Some(ref seg) = seg {
-                                                for i in 0..col_sst.num_rows {
-                                                    if col_sst.row_map.is_deleted(i) {
-                                                        continue;
-                                                    }
-                                                    if let Some(v) = seg.get_i64(i) {
-                                                        if set.contains(&Value::Integer(v)) {
-                                                            m.push(i);
-                                                        }
+                                    let matches: Vec<usize> = if col_sst.column_tags[filter_pos]
+                                        .is_fixed()
+                                    {
+                                        let seg = col_sst.read_fixed_i64_lenient(filter_pos).ok();
+                                        let mut m = Vec::new();
+                                        if let Some(ref seg) = seg {
+                                            for i in 0..col_sst.num_rows {
+                                                if col_sst.row_map.is_deleted(i) {
+                                                    continue;
+                                                }
+                                                if let Some(v) = seg.get_i64(i) {
+                                                    if set.contains(&Value::Integer(v)) {
+                                                        m.push(i);
                                                     }
                                                 }
                                             }
-                                            m
-                                        } else {
-                                            let seg = col_sst.read_text(filter_pos).ok();
-                                            let mut m = Vec::new();
-                                            if let Some(ref seg) = seg {
-                                                for i in 0..col_sst.num_rows {
-                                                    if col_sst.row_map.is_deleted(i) {
-                                                        continue;
-                                                    }
-                                                    if let Some(s) = seg.get_str(i) {
-                                                        if set.contains(&Value::Text(
-                                                            s.to_string().into(),
-                                                        )) {
-                                                            m.push(i);
-                                                        }
+                                        }
+                                        m
+                                    } else {
+                                        let seg = col_sst.read_text(filter_pos).ok();
+                                        let mut m = Vec::new();
+                                        if let Some(ref seg) = seg {
+                                            for i in 0..col_sst.num_rows {
+                                                if col_sst.row_map.is_deleted(i) {
+                                                    continue;
+                                                }
+                                                if let Some(s) = seg.get_str(i) {
+                                                    if set.contains(&Value::Text(
+                                                        s.to_string().into(),
+                                                    )) {
+                                                        m.push(i);
                                                     }
                                                 }
                                             }
-                                            m
-                                        };
+                                        }
+                                        m
+                                    };
                                     let mut segments: Vec<ColumnarSeg> =
                                         Vec::with_capacity(col_types.len());
                                     for ci in 0..col_types.len() {
                                         if col_sst.column_tags[ci].is_fixed() {
-                                            if let Ok(seg) = col_sst.read_fixed_i64(ci) {
+                                            if let Ok(seg) = col_sst.read_fixed_i64_lenient(ci) {
                                                 segments.push(ColumnarSeg::Fixed(
                                                     seg,
                                                     col_types
@@ -344,6 +358,8 @@ impl QueryExecutor {
                                                         .cloned()
                                                         .unwrap_or(ColumnType::Integer),
                                                 ));
+                                            } else {
+                                                segments.push(unreadable_column(col_sst.num_rows));
                                             }
                                         } else if let Ok(seg) = col_sst.read_text(ci) {
                                             segments.push(text_or_blob_seg(
@@ -351,6 +367,8 @@ impl QueryExecutor {
                                                 ci,
                                                 seg,
                                             ));
+                                        } else {
+                                            segments.push(unreadable_column(col_sst.num_rows));
                                         }
                                     }
                                     return Ok(StreamingQueryResult::SelectColumnar {
@@ -387,13 +405,19 @@ impl QueryExecutor {
                                                 Vec::with_capacity(col_types.len());
                                             for ci in 0..col_types.len() {
                                                 if col_sst.column_tags[ci].is_fixed() {
-                                                    if let Ok(seg) = col_sst.read_fixed_i64(ci) {
+                                                    if let Ok(seg) =
+                                                        col_sst.read_fixed_i64_lenient(ci)
+                                                    {
                                                         segments.push(ColumnarSeg::Fixed(
                                                             seg,
                                                             col_types
                                                                 .get(ci)
                                                                 .cloned()
                                                                 .unwrap_or(ColumnType::Integer),
+                                                        ));
+                                                    } else {
+                                                        segments.push(unreadable_column(
+                                                            col_sst.num_rows,
                                                         ));
                                                     }
                                                 } else if let Ok(seg) = col_sst.read_text(ci) {
@@ -402,6 +426,9 @@ impl QueryExecutor {
                                                         ci,
                                                         seg,
                                                     ));
+                                                } else {
+                                                    segments
+                                                        .push(unreadable_column(col_sst.num_rows));
                                                 }
                                             }
                                             return Ok(StreamingQueryResult::SelectColumnar {
@@ -1146,7 +1173,7 @@ impl QueryExecutor {
                     let mut col_segs: Vec<ColumnarSeg> = Vec::with_capacity(out_positions.len());
                     for &pc in &out_positions {
                         if pc < sst.column_tags.len() && sst.column_tags[pc].is_fixed() {
-                            if let Ok(f) = sst.read_fixed_i64(pc) {
+                            if let Ok(f) = sst.read_fixed_i64_lenient(pc) {
                                 col_segs.push(ColumnarSeg::Fixed(
                                     f,
                                     schema
@@ -1155,10 +1182,14 @@ impl QueryExecutor {
                                         .cloned()
                                         .unwrap_or(ColumnType::Integer),
                                 ));
+                            } else {
+                                col_segs.push(unreadable_column(sst.num_rows));
                             }
                         } else if pc < sst.column_tags.len() {
                             if let Ok(t) = sst.read_text(pc) {
                                 col_segs.push(text_or_blob_seg(&sst.column_tags, pc, t));
+                            } else {
+                                col_segs.push(unreadable_column(sst.num_rows));
                             }
                         }
                     }
@@ -1378,7 +1409,7 @@ impl QueryExecutor {
                                                         // never returned an embedding.
                                                         Col::PerRow
                                                     } else {
-                                                        match seg.sst.read_fixed_i64(pc) {
+                                                        match seg.sst.read_fixed_i64_lenient(pc) {
                                                             Ok(f) => Col::Fixed(f),
                                                             Err(_) => Col::None,
                                                         }
@@ -1595,7 +1626,8 @@ impl QueryExecutor {
                                     let seg0_tags = &segs[0].sst.column_tags;
                                     for &pc in &out_positions {
                                         if pc < seg0_tags.len() && seg0_tags[pc].is_fixed() {
-                                            if let Ok(seg) = segs[0].sst.read_fixed_i64(pc) {
+                                            if let Ok(seg) = segs[0].sst.read_fixed_i64_lenient(pc)
+                                            {
                                                 col_segs.push(ColumnarSeg::Fixed(
                                                     seg,
                                                     col_types
@@ -1603,9 +1635,14 @@ impl QueryExecutor {
                                                         .cloned()
                                                         .unwrap_or(ColumnType::Integer),
                                                 ));
+                                            } else {
+                                                col_segs
+                                                    .push(unreadable_column(segs[0].sst.num_rows));
                                             }
                                         } else if let Ok(t) = segs[0].sst.read_text(pc) {
                                             col_segs.push(text_or_blob_seg(seg0_tags, pc, t));
+                                        } else {
+                                            col_segs.push(unreadable_column(segs[0].sst.num_rows));
                                         }
                                     }
                                     return Ok(StreamingQueryResult::SelectColumnar {
@@ -1657,7 +1694,7 @@ impl QueryExecutor {
                                             < seg.sst.column_tags.len()
                                             && seg.sst.column_tags[pc].is_fixed()
                                         {
-                                            match seg.sst.read_fixed_i64(pc) {
+                                            match seg.sst.read_fixed_i64_lenient(pc) {
                                                 Ok(f) => match col_types.get(pc) {
                                                     Some(ColumnType::Float) => {
                                                         (0..seg.sst.num_rows)
@@ -1798,7 +1835,9 @@ impl QueryExecutor {
                                         let seg0_tags = &segs[0].sst.column_tags;
                                         for &pc in &out_positions {
                                             if pc < seg0_tags.len() && seg0_tags[pc].is_fixed() {
-                                                if let Ok(seg) = segs[0].sst.read_fixed_i64(pc) {
+                                                if let Ok(seg) =
+                                                    segs[0].sst.read_fixed_i64_lenient(pc)
+                                                {
                                                     col_segs.push(ColumnarSeg::Fixed(
                                                         seg,
                                                         col_types
@@ -1806,9 +1845,16 @@ impl QueryExecutor {
                                                             .cloned()
                                                             .unwrap_or(ColumnType::Integer),
                                                     ));
+                                                } else {
+                                                    col_segs.push(unreadable_column(
+                                                        segs[0].sst.num_rows,
+                                                    ));
                                                 }
                                             } else if let Ok(t) = segs[0].sst.read_text(pc) {
                                                 col_segs.push(text_or_blob_seg(seg0_tags, pc, t));
+                                            } else {
+                                                col_segs
+                                                    .push(unreadable_column(segs[0].sst.num_rows));
                                             }
                                         }
                                         return Ok(StreamingQueryResult::SelectColumnar {
@@ -2774,7 +2820,7 @@ impl QueryExecutor {
                                             Some(ColumnType::Tensor(_) | ColumnType::Spatial) => {
                                                 Col::Var
                                             }
-                                            _ => match seg.sst.read_fixed_i64(pc) {
+                                            _ => match seg.sst.read_fixed_i64_lenient(pc) {
                                                 Ok(f) => Col::Fixed(f),
                                                 Err(_) => Col::None,
                                             },
@@ -2870,7 +2916,7 @@ impl QueryExecutor {
                                                     Some(
                                                         ColumnType::Tensor(_) | ColumnType::Spatial,
                                                     ) => Col::Var,
-                                                    _ => match seg.sst.read_fixed_i64(pc) {
+                                                    _ => match seg.sst.read_fixed_i64_lenient(pc) {
                                                         Ok(f) => Col::Fixed(f),
                                                         Err(_) => Col::None,
                                                     },
@@ -3116,22 +3162,24 @@ fn decode_segment_column(
                 .collect(),
             Err(_) => all_none(),
         },
-        Some(ct) if seg.sst.column_tags[pc].is_fixed() => match seg.sst.read_fixed_i64(pc) {
-            Ok(f) => (0..n)
-                .map(|i| match ct {
-                    ColumnType::Float => f.get_f64(i).map(Value::Float),
-                    ColumnType::Boolean => f.get_bool(i).map(Value::Bool),
-                    ColumnType::Timestamp => f
-                        .get_i64(i)
-                        .map(|m| Value::Timestamp(crate::types::Timestamp::from_micros(m))),
-                    ColumnType::Date => f
-                        .get_i64(i)
-                        .map(|d| Value::Date(crate::types::Date::from_days(d as i32))),
-                    _ => f.get_i64(i).map(Value::Integer),
-                })
-                .collect(),
-            Err(_) => all_none(),
-        },
+        Some(ct) if seg.sst.column_tags[pc].is_fixed() => {
+            match seg.sst.read_fixed_i64_lenient(pc) {
+                Ok(f) => (0..n)
+                    .map(|i| match ct {
+                        ColumnType::Float => f.get_f64(i).map(Value::Float),
+                        ColumnType::Boolean => f.get_bool(i).map(Value::Bool),
+                        ColumnType::Timestamp => f
+                            .get_i64(i)
+                            .map(|m| Value::Timestamp(crate::types::Timestamp::from_micros(m))),
+                        ColumnType::Date => f
+                            .get_i64(i)
+                            .map(|d| Value::Date(crate::types::Date::from_days(d as i32))),
+                        _ => f.get_i64(i).map(Value::Integer),
+                    })
+                    .collect(),
+                Err(_) => all_none(),
+            }
+        }
         _ => all_none(),
     }
 }

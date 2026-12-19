@@ -53,6 +53,7 @@ memmap2 = "0.9"
 # Compression (used by: LSM engine, sstable, memtable, txn)
 snap = "1.1"  # Snappy compression (fast, moderate ratio)
 zstd = "0.14" # Zstandard compression (better ratio, fast decompression)
+xxhash-rust = { version = "0.8", default-features = false, features = ["xxh3"] } # xxh3-64: segment file checksums (0.18.8)
 
 # CRC32 for data integrity (used by: manifest, checksum, WAL)
 crc32fast = "1.4"
@@ -124,6 +125,8 @@ tikv-jemalloc-ctl = { version = "0.5", optional = true }
 tikv-jemallocator = { version = "0.5", optional = true, features = ["background_threads", "unprefixed_malloc_on_supported_platforms"] }
 
 [dev-dependencies]
+# 段文件校验和尾表里的 xxh3-64 —— test_segment_checksums 自己算一遍, 把格式钉住
+xxhash-rust = { version = "0.8", default-features = false, features = ["xxh3"] }
 # Benchmarking
 criterion = { version = "0.5", features = ["html_reports"] }
 

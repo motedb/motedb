@@ -2314,6 +2314,13 @@ impl QueryExecutor {
     }
 
     pub fn execute(&self, stmt: Statement) -> Result<QueryResult> {
+        let watch = self.db.damage_watch();
+        let result = self.execute_stmt(stmt)?;
+        self.db.rows_unplaceable_since(watch, "the statement")?;
+        Ok(result)
+    }
+
+    fn execute_stmt(&self, stmt: Statement) -> Result<QueryResult> {
         if self.db.read_only && Self::statement_requires_write(&stmt) {
             return Err(crate::MoteDBError::InvalidArgument(
                 "database is opened read-only — writes are disabled".into(),
@@ -3418,6 +3425,16 @@ impl QueryExecutor {
     }
 
     pub fn execute_streaming_ref(&self, stmt: &Statement) -> Result<StreamingQueryResult> {
+        // 🔴 0.18.8: 一条语句读的过程中如果有段被发现"行号表的键坏了", 它可能走过了放不回去
+        // 的行 —— 报错, 不拿这样的结果作数（那种段随即从表里摘掉, 之后的语句看不到它）。
+        // 常态是每张表一次原子读。
+        let watch = self.db.damage_watch();
+        let result = self.execute_streaming_ref_inner(stmt)?;
+        self.db.rows_unplaceable_since(watch, "the statement")?;
+        Ok(result)
+    }
+
+    fn execute_streaming_ref_inner(&self, stmt: &Statement) -> Result<StreamingQueryResult> {
         // 🔑 容器模式: prepared-statement entry (execute_prepared*) — same
         // write gate as execute()/execute_streaming().
         if self.db.read_only && Self::statement_requires_write(stmt) {
@@ -9559,7 +9576,7 @@ impl QueryExecutor {
         // previously skipped (return Ok(None)) forcing all integer GROUP BY
         // through the slow materialized path.
         if col_sst.column_tags[group_pos].is_fixed() {
-            let group_fseg = col_sst.read_fixed_i64(group_pos)?;
+            let group_fseg = col_sst.read_fixed_i64_lenient(group_pos)?;
             // Pre-decode agg columns
             let mut agg_segs: Vec<crate::storage::lsm::columnar::FixedSegment> = Vec::new();
             let mut agg_is_int: Vec<bool> = Vec::with_capacity(agg_cols.len());
@@ -9567,7 +9584,7 @@ impl QueryExecutor {
                 if a.col_pos < col_sst.column_tags.len()
                     && col_sst.column_tags[a.col_pos].is_fixed()
                 {
-                    agg_segs.push(col_sst.read_fixed_i64(a.col_pos)?);
+                    agg_segs.push(col_sst.read_fixed_i64_lenient(a.col_pos)?);
                     agg_is_int.push(matches!(
                         col_sst.column_tags[a.col_pos],
                         crate::storage::lsm::columnar::ColumnTypeTag::Integer
@@ -9645,7 +9662,7 @@ impl QueryExecutor {
         let mut agg_is_int: Vec<bool> = Vec::with_capacity(agg_cols.len());
         for a in &agg_cols {
             if col_sst.column_tags[a.col_pos].is_fixed() {
-                agg_segs.push(col_sst.read_fixed_i64(a.col_pos)?);
+                agg_segs.push(col_sst.read_fixed_i64_lenient(a.col_pos)?);
                 agg_is_int.push(matches!(
                     col_types.get(a.col_pos),
                     Some(crate::types::ColumnType::Integer)
@@ -10037,7 +10054,7 @@ impl QueryExecutor {
             (Value::Integer(iv), true)
                 if matches!(filter_type, Some(crate::types::ColumnType::Integer)) =>
             {
-                let seg = col_sst.read_fixed_i64(filter_pos)?;
+                let seg = col_sst.read_fixed_i64_lenient(filter_pos)?;
                 for i in 0..num_rows {
                     if !col_sst.row_map.is_deleted(i) && seg.get_i64(i) == Some(*iv) {
                         match_indices.push(i);
@@ -10047,7 +10064,7 @@ impl QueryExecutor {
             (Value::Float(fv), true)
                 if matches!(filter_type, Some(crate::types::ColumnType::Float)) =>
             {
-                let seg = col_sst.read_fixed_i64(filter_pos)?;
+                let seg = col_sst.read_fixed_i64_lenient(filter_pos)?;
                 for i in 0..num_rows {
                     if !col_sst.row_map.is_deleted(i) && seg.get_f64(i) == Some(*fv) {
                         match_indices.push(i);
@@ -10094,7 +10111,7 @@ impl QueryExecutor {
             };
             let is_fixed = col_sst.column_tags[agg_pos].is_fixed();
             if is_fixed {
-                let seg = col_sst.read_fixed_i64(agg_pos)?;
+                let seg = col_sst.read_fixed_i64_lenient(agg_pos)?;
                 // 🔑 Decode by column type, NOT always f64. Integer
                 // columns store i64; reading them as f64 reinterprets
                 // the bits (Integer(5) → f64::from_bits(5) ≈ 0),
@@ -10698,7 +10715,7 @@ impl QueryExecutor {
         if self.db.columnar_sstables.contains_key(table) {
             let col_sst = self.db.columnar_sstables.get(table).unwrap();
             if col_sst.column_tags[col_pos].is_fixed() {
-                let seg = col_sst.read_fixed_i64(col_pos).ok();
+                let seg = col_sst.read_fixed_i64_lenient(col_pos).ok();
                 if let Some(seg) = seg {
                     let mut seen = std::collections::HashSet::new();
                     let mut vals = Vec::new();
@@ -22120,10 +22137,19 @@ impl QueryExecutor {
                             .into(),
                     ));
                 }
-                // 🔴 0.18.8: SELECT 是只读路径, 读不出来的值给的是 NULL。行先物化、后插入,
-                // 所以读之前取一份"已知损坏的段", 读完对一下: 读的过程中才发现损坏的段,
-                // 这条语句报错, 不把 NULL 当成读到的值插进表里。
-                let damage_before = self.db.damage_snapshot();
+                // 🔴 0.18.8: SELECT 是只读路径, 读不出来的值给的是 NULL。行先物化、后插入。
+                // 库里有哪张表带着读不出来（或读出来不是写下去的那样）的段, 这条语句就不做:
+                // 它分不清自己读了哪些表, 而那样的表交出来的 NULL 与真 NULL 没有区别。
+                // 读的过程中才发现损坏的段, 同样报错。
+                if let Some((table, id, reason)) = self.db.damaged_table() {
+                    return Err(MoteDBError::Corruption(format!(
+                        "INSERT … SELECT writes on the values it reads, and table '{table}' has \
+                         a damaged segment, {id:010}.sst — it cannot be read as written \
+                         ({reason}): the values it cannot read are handed out as NULL. Restore \
+                         the file or give the segment up first; nothing was inserted"
+                    )));
+                }
+                let damage_before = self.db.damage_watch();
                 let rows = match self.execute_select_internal(sel)? {
                     QueryResult::Select { rows, .. } => rows,
                     _ => {
@@ -22133,7 +22159,7 @@ impl QueryExecutor {
                     }
                 };
                 self.db
-                    .damage_found_since(&damage_before, "INSERT … SELECT")?;
+                    .damage_found_since(damage_before, "INSERT … SELECT")?;
                 Some(rows)
             }
             None => None,
@@ -22758,7 +22784,9 @@ impl QueryExecutor {
                 continue;
             }
             let has_del = seg.sst.row_map.has_any_deleted();
-            let _ = seg.sst.load_full_keys();
+            if seg.sst.load_full_keys().is_err() {
+                return None; // 🔴 0.18.8: 这一段的键读不出来, 这条快路径不作数
+            }
             // Decode each referenced column once per segment.
             let mut cols: Vec<(usize, ColScanCol)> = Vec::with_capacity(positions.len());
             for &pos in &positions {
@@ -23125,9 +23153,9 @@ impl QueryExecutor {
                         // 🔴 0.18.8: 按行号取回旧行是只读路径, 读不出来的值给的是 NULL; 读完对
                         // 一下读的过程中有没有段被发现损坏（同 `INSERT … SELECT`）。走扫描
                         // 的那一支用的是严格读, 那里读不出来就是错误。
-                        let damage_before = self.db.damage_snapshot();
+                        let damage_before = self.db.damage_watch();
                         let fetched = self.db.get_table_rows_batch(&stmt.table, &ids)?;
-                        self.db.damage_found_since(&damage_before, "UPDATE")?;
+                        self.db.damage_found_since(damage_before, "UPDATE")?;
                         Box::new(
                             fetched
                                 .into_iter()
@@ -28055,7 +28083,7 @@ impl QueryExecutor {
             // so row_map.key(i) returns accurate values for small segments.
             for seg in &segs {
                 if !seg.sst.row_map.has_full_keys_loaded() {
-                    let _ = seg.sst.load_full_keys();
+                    seg.sst.load_full_keys()?;
                 }
             }
             // 🔴 0.18.7: 向量列的字节与它的维数对不上（或读不出来）时, 下面的计划只是

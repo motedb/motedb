@@ -22,13 +22,14 @@
 //! ## File Format
 //!
 //! ```text
-//! [Header: 32 bytes]
-//!   magic: u32 = 0x434D5442 ("BTMC" — Columnar MoTeDB)
-//!   version: u32 = 1
-//!   num_rows: u32
-//!   num_columns: u16
-//!   column_types: [u8; 16]  (type tag per column, max 16 columns)
-//!   reserved: [u8; 6]
+//! [Header: 144 bytes]
+//!    magic: u32 = 0x434D5442
+//!    version: u32 = 2
+//!    num_rows: u32
+//!    num_columns: u16
+//!    column_tags: [u8; 128]  (type tag per column, at most 128 columns)
+//!    byte 142: 1 = the file carries a checksum trailer (0.18.8 on; was reserved)
+//!    byte 143: reserved
 //!
 //! [Column Index: (offset: u64, size: u64) × num_columns]
 //!
@@ -37,16 +38,23 @@
 //! ...
 //!
 //! [Row Map Segment]
-//!   keys: u64 × num_rows
-//!   timestamps: u64 × num_rows
-//!   deleted: u8 × ceil(num_rows/8)
+//!    keys: u64 × num_rows
+//!    timestamps: u64 × num_rows
+//!    deleted: u8 × ceil(num_rows/8)
 //!
-//! [Footer: 16 bytes]
-//!   column_index_offset: u64
-//!   row_map_offset: u64
-//!   _padding: [u8; 4]  (alignment to keep magic at end)
-//!   magic: u32 = 0x434D5442
+//! [Checksum Trailer: u64 × ceil(end of row map / 4096)]     (0.18.8 on)
+//!    one xxh3-64 per 4 KiB block of everything before it, seeded with the
+//!    block's number — see [`CHECKSUM_BLOCK`]
+//!
+//! [Footer: 20 bytes]
+//!    column_index_offset: u64
+//!    row_map_offset: u64
+//!    magic: u32 = 0x434D5442
 //! ```
+//!
+//! Every segment starts with a flag byte that says how its payload is stored
+//! (`0` plain, `1` Snappy, `2` one zstd frame, `3` paged zstd, `4..=6` encodings
+//! no writer emits); the layouts below are those of the payload.
 //!
 //! ## Column Segment Format
 //!
@@ -75,6 +83,7 @@ use crate::{Result, StorageError};
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 #[allow(unused_imports)]
@@ -162,6 +171,19 @@ const COLUMNAR_MAGIC: u32 = 0x434D5442; // "BTMC"
 const COLUMNAR_VERSION: u32 = 2; // v2: MAX_COLUMNS 16 → 128, header grew to 144 bytes
 const HEADER_SIZE: usize = 144; // 14 (fixed prefix) + 128 (column_tags) + 2 (reserved)
 const FOOTER_SIZE: usize = 20;
+/// 🔴 0.18.8: a segment file carries one checksum per [`CHECKSUM_BLOCK`] bytes
+/// of everything before the trailer — xxh3-64, seeded with the block's index,
+/// so a block cannot stand in for another — stored as `[u64 × blocks]`
+/// between the row map and the footer. 8 bytes per 4 KiB: 0.2% of the file.
+/// Byte [`HEADER_CHECKSUMMED`] of the header says the file has one. Files
+/// written before 0.18.8 have none: they are read as they were then, and
+/// `doctor()` names them — nothing checks that they are what was written.
+pub const CHECKSUM_BLOCK: usize = 4096;
+/// The payload bytes one page of a paged zstd column (flag 3) holds: every
+/// page but the last decompresses to exactly this many.
+const PAGED_PAGE_TARGET: usize = 8 * 1024;
+/// Where the header says "this file has a checksum trailer" (was: reserved).
+const HEADER_CHECKSUMMED: usize = 142;
 /// Maximum number of columns supported by the columnar SSTable format.
 /// The on-disk header reserves a fixed-width slot per column, so this is a
 /// hard format limit. CREATE TABLE rejects tables exceeding it.
@@ -256,6 +278,8 @@ pub(crate) struct ColumnarHeader {
     num_rows: u32,
     num_columns: u16,
     column_tags: [u8; MAX_COLUMNS],
+    /// The file carries a checksum trailer (see [`CHECKSUM_BLOCK`]).
+    checksummed: bool,
 }
 
 impl ColumnarHeader {
@@ -266,7 +290,8 @@ impl ColumnarHeader {
         buf[8..12].copy_from_slice(&self.num_rows.to_le_bytes());
         buf[12..14].copy_from_slice(&self.num_columns.to_le_bytes());
         buf[14..14 + MAX_COLUMNS].copy_from_slice(&self.column_tags);
-        // bytes 142-143: reserved
+        buf[HEADER_CHECKSUMMED] = self.checksummed as u8;
+        // byte 143: reserved
         buf
     }
 
@@ -294,10 +319,21 @@ impl ColumnarHeader {
         let num_columns = u16::from_le_bytes([data[12], data[13]]);
         let mut column_tags = [0u8; MAX_COLUMNS];
         column_tags.copy_from_slice(&data[14..14 + MAX_COLUMNS]);
+        let checksummed = match data[HEADER_CHECKSUMMED] {
+            0 => false,
+            1 => true,
+            other => {
+                return Err(StorageError::InvalidData(format!(
+                    "the segment header's byte {HEADER_CHECKSUMMED} holds {other}; no writer puts \
+                     that there"
+                )))
+            }
+        };
         Ok(Self {
             num_rows,
             num_columns,
             column_tags,
+            checksummed,
         })
     }
 }
@@ -680,12 +716,46 @@ pub struct FixedSegment {
     elem_size: usize,
     #[allow(dead_code)]
     tag: ColumnTypeTag,
+    /// 0.18.8: rows whose bytes are not what was written (a block whose
+    /// checksum does not match), and so read as NULL. `None` when every row's
+    /// are. Kept apart from the null bitmap: a caller that copies values
+    /// onward must refuse these rows, not write NULL over them — see
+    /// [`Self::is_unreadable`].
+    unreadable: Option<Box<[u8]>>,
 }
 
 impl FixedSegment {
     /// Heap bytes held by the decoded buffers (for cache budget accounting).
     pub(crate) fn heap_bytes(&self) -> usize {
-        self.null_bitmap.heap_bytes() + self.data.heap_bytes() + std::mem::size_of::<Self>()
+        self.null_bitmap.heap_bytes()
+            + self.data.heap_bytes()
+            + self.unreadable.as_ref().map_or(0, |b| b.len())
+            + std::mem::size_of::<Self>()
+    }
+
+    /// 0.18.8: this row's bytes are not what was written, so its value cannot
+    /// be read (`is_null` is true for it). A caller that copies values onward
+    /// refuses such a row instead of writing NULL.
+    #[inline]
+    pub fn is_unreadable(&self, row_idx: usize) -> bool {
+        self.unreadable
+            .as_ref()
+            .is_some_and(|b| (b[row_idx / 8] >> (row_idx % 8)) & 1 != 0)
+    }
+
+    /// 0.18.8: how many rows of the column cannot be read (see
+    /// [`Self::is_unreadable`]).
+    pub fn unreadable_rows(&self) -> usize {
+        self.unreadable
+            .as_ref()
+            .map_or(0, |b| b.iter().map(|byte| byte.count_ones() as usize).sum())
+    }
+
+    /// Mark `rows` (one bit per row) unreadable; their null bits are set
+    /// already, this is what tells "cannot be read" from NULL.
+    fn with_unreadable(mut self, rows: Box<[u8]>) -> Self {
+        self.unreadable = Some(rows);
+        self
     }
 
     #[allow(dead_code)]
@@ -707,6 +777,7 @@ impl FixedSegment {
             data: SegData::Owned(data[null_bytes..null_bytes + data_size].to_vec()),
             elem_size,
             tag,
+            unreadable: None,
         })
     }
 
@@ -747,6 +818,7 @@ impl FixedSegment {
             data: SegData::Owned(data_vec),
             elem_size,
             tag,
+            unreadable: None,
         })
     }
 
@@ -953,14 +1025,8 @@ impl TextLayout {
 /// row's bytes, an empty string where the offsets ran backwards, or — on the
 /// raw-offset scan paths — panicked on a slice.
 ///
-/// Returns one bit per row; `None` when every row lines up.
-fn unreadable_text_rows(offsets: &[u8], num_rows: usize, strings_len: usize) -> Option<Box<[u8]>> {
-    let mut suspect = suspect_text_entries(offsets, num_rows, strings_len);
-    finish_text_rows(&mut suspect, None, num_rows)
-}
-
-/// The per-entry half of [`unreadable_text_rows`]: `suspect[i]` for entries
-/// `0..=num_rows`.
+/// Returns `suspect[i]` for entries `0..=num_rows`; the callers turn that
+/// into unreadable rows ([`finish_text_rows`]).
 fn suspect_text_entries(offsets: &[u8], num_rows: usize, strings_len: usize) -> Vec<bool> {
     let entry = |i: usize| {
         let at = i * 4;
@@ -1010,7 +1076,9 @@ fn finish_text_rows(
     }
     let mut bitmap = vec![0u8; num_rows.div_ceil(8)];
     for row in 0..num_rows {
-        if suspect[row] || suspect[row + 1] || bad.is_some_and(|bad| bad.contains(&row)) {
+        // `bad` is sorted (it is built row by row).
+        let own = bad.is_some_and(|bad| bad.binary_search(&row).is_ok());
+        if own || suspect[row] || suspect[row + 1] {
             bitmap[row / 8] |= 1 << (row % 8);
         }
     }
@@ -1036,6 +1104,7 @@ fn suspect_utf8_entries(
     offsets: &[u8],
     num_rows: usize,
     suspect: &mut [bool],
+    already: &[usize],
 ) -> Option<Vec<usize>> {
     let entry = |i: usize| {
         let at = i * 4;
@@ -1079,6 +1148,11 @@ fn suspect_utf8_entries(
         if a > b {
             continue; // already suspect
         }
+        // 0.18.8: a row whose bytes are not what was written is unreadable
+        // whatever its bytes say — and they do not bear on its neighbours.
+        if already.binary_search(&row).is_ok() {
+            continue;
+        }
         // The first span that ends after `a`; it meets [a, b) when it starts
         // before `b`.
         let first = spans.partition_point(|&(_, end)| end <= a);
@@ -1107,6 +1181,21 @@ fn suspect_utf8_entries(
 }
 
 impl TextSegment {
+    /// 🔴 0.18.8: a column of `num_rows` NULLs — what stands in for a column
+    /// that cannot be read where a result is built column by column, so that
+    /// the columns after it keep their place.
+    pub(crate) fn all_null(num_rows: usize) -> Self {
+        Self {
+            num_rows,
+            null_bitmap: SegData::Owned(vec![0xFF; num_rows.div_ceil(8)]),
+            offsets_data: SegData::Owned(Vec::new()),
+            string_data: SegData::Owned(Vec::new()),
+            trust_utf8: true,
+            offsets_start: 0,
+            unreadable: None,
+        }
+    }
+
     /// Heap bytes held by the decoded buffers (for cache budget accounting).
     pub(crate) fn heap_bytes(&self) -> usize {
         self.null_bitmap.heap_bytes()
@@ -1138,36 +1227,110 @@ impl TextSegment {
             data[null_bytes + offsets_size..].to_vec(),
             num_rows,
             TextCheck::Utf8,
+            &[],
+            Vec::new(),
         )
     }
 
-    /// Zero-copy constructor from an owned Vec. Avoids 3× `.to_vec()` by
-    /// using drain() to split the buffer in-place (no reallocation).
-    /// null_bitmap (~250KB) is cloned; offsets + string_data are moved.
+    /// Zero-copy constructor from an owned Vec: avoids 3× `.to_vec()` by
+    /// splitting the buffer in place (no reallocation). The null bitmap
+    /// (~250KB for 2M rows) is cloned; offsets and string bytes are moved.
     ///
     /// `check` says what kind of column the bytes come from, and so what is
     /// checked here (see [`TextCheck`]).
-    pub(crate) fn from_owned(mut data: Vec<u8>, num_rows: usize, check: TextCheck) -> Result<Self> {
+    /// [`Self::from_owned_in_parts`]: `bad` lists, into the payload, the
+    /// ranges that are not what was written (see
+    /// `ColumnarSSTable::read_column_in_parts`). A row whose null
+    /// bit, one of its two offsets or any of its bytes lies in such a range
+    /// cannot be read; every other row reads as written.
+    pub(crate) fn from_owned_in_parts(
+        data: Vec<u8>,
+        num_rows: usize,
+        check: TextCheck,
+        bad: &[(usize, usize)],
+    ) -> Result<Self> {
         let null_bytes = num_rows.div_ceil(8);
         let offsets_size = (num_rows + 1) * 4;
         if data.len() < null_bytes + offsets_size {
             return Err(StorageError::InvalidData("Text segment too short".into()));
         }
-        // Extract null_bitmap (small — clone is cheap).
-        let null_bitmap = data[..null_bytes].to_vec();
+        if bad.is_empty() {
+            return Self::from_owned_in_parts_of(
+                data,
+                num_rows,
+                check,
+                null_bytes,
+                offsets_size,
+                &[],
+                Vec::new(),
+            );
+        }
+        if check == TextCheck::Nothing {
+            return Err(StorageError::InvalidData(format!(
+                "a column with {} byte range(s) that are not what was written cannot be read in \
+                 the text layout",
+                bad.len()
+            )));
+        }
+        // Rows unreadable on their own account: a null bit that is unknown,
+        // or string bytes in such a range.
+        let mut own: Vec<usize> = Vec::new();
+        let entry = |bytes: &[u8], i: usize| {
+            u32::from_le_bytes(
+                bytes[i * 4..i * 4 + 4]
+                    .try_into()
+                    .expect("a whole u32 per entry"),
+            ) as usize
+        };
+        let offsets = &data[null_bytes..null_bytes + offsets_size];
+        let strings_len = data.len() - null_bytes - offsets_size;
+        let strings_start = null_bytes + offsets_size;
+        for row in 0..num_rows {
+            let unknown_null = meets_any(bad, row / 8, 1);
+            let (a, b) = (entry(offsets, row), entry(offsets, row + 1));
+            let bytes_not_written =
+                a <= b && b <= strings_len && meets_any(bad, strings_start + a, b - a);
+            if unknown_null || bytes_not_written {
+                own.push(row);
+            }
+        }
+        let mut suspect: Vec<usize> = (0..=num_rows)
+            .filter(|&i| meets_any(bad, null_bytes + i * 4, 4))
+            .collect();
+        suspect.sort_unstable();
+        Self::from_owned_in_parts_of(
+            data,
+            num_rows,
+            check,
+            null_bytes,
+            offsets_size,
+            &suspect,
+            own,
+        )
+    }
+
+    /// [`Self::from_owned_in_parts`], once the layout's sizes are known:
+    /// `not_written` lists offset entries that are not what was written,
+    /// `own` the rows that cannot be read on their own account (both sorted).
+    #[allow(clippy::too_many_arguments)]
+    fn from_owned_in_parts_of(
+        mut data: Vec<u8>,
+        num_rows: usize,
+        check: TextCheck,
+        null_bytes: usize,
+        offsets_size: usize,
+        suspect: &[usize],
+        own: Vec<usize>,
+    ) -> Result<Self> {
+        let mut null_bitmap = data[..null_bytes].to_vec();
+        for &row in &own {
+            null_bitmap[row / 8] |= 1 << (row % 8);
+        }
         data.drain(..null_bytes);
-        // Now data = [offsets | strings]. Split offsets from strings.
-        // drain() on the front doesn't realloc for Vec (it shifts elements).
-        // But we can't drain the middle without shifting. Instead, use split_off.
-        // Actually drain(..offsets_size) shifts the string data to front — O(N) copy.
-        // Better: take ownership of offsets via drain, which shifts strings down.
-        // For large string_data this is a shift, not a new allocation, so it's
-        // still better than 3 full clones.
-        // Alternative: store as (offsets_with_data, split_point). Keep simple.
         let offsets = data[..offsets_size].to_vec();
         data.drain(..offsets_size);
         data.shrink_to_fit();
-        Self::build(null_bitmap, offsets, data, num_rows, check)
+        Self::build(null_bitmap, offsets, data, num_rows, check, suspect, own)
     }
 
     /// Put the three parts together and check the offset table (see
@@ -1175,33 +1338,49 @@ impl TextSegment {
     /// NULL and are counted in `unreadable`; anything wrong turns the UTF-8
     /// shortcut off, so a value that is not UTF-8 reads as NULL instead of
     /// being handed out as a `&str`.
+    #[allow(clippy::too_many_arguments)]
     fn build(
         mut null_bitmap: Vec<u8>,
         offsets: Vec<u8>,
         strings: Vec<u8>,
         num_rows: usize,
         check: TextCheck,
+        not_written: &[usize],
+        mut own: Vec<usize>,
     ) -> Result<Self> {
         let check_utf8 = check == TextCheck::Utf8;
         let mut suspect = if check == TextCheck::Nothing {
             Vec::new()
         } else {
-            suspect_text_entries(&offsets, num_rows, strings.len())
+            let mut suspect = suspect_text_entries(&offsets, num_rows, strings.len());
+            // Offset entries that are not what was written (sorted).
+            for &i in not_written {
+                if i < suspect.len() {
+                    suspect[i] = true;
+                }
+            }
+            suspect
         };
-        let bad = if check_utf8 {
-            suspect_utf8_entries(&strings, &offsets, num_rows, &mut suspect)
+        let mut bad: Vec<usize> = if check_utf8 {
+            let mut found = suspect_utf8_entries(&strings, &offsets, num_rows, &mut suspect, &own)
+                .unwrap_or_default();
+            found.sort_unstable();
+            found
         } else {
-            None
+            Vec::new()
         };
-        let unreadable = if check == TextCheck::Nothing {
+        let mut unreadable = if check == TextCheck::Nothing {
             None
         } else {
-            finish_text_rows(&mut suspect, bad.as_deref(), num_rows)
+            bad.append(&mut own);
+            bad.sort_unstable();
+            bad.dedup();
+            finish_text_rows(&mut suspect, Some(&bad), num_rows)
         };
         let clean = unreadable.is_none();
-        if let Some(bitmap) = &unreadable {
+        if let Some(bitmap) = &mut unreadable {
             // Same layout as the null bitmap: one bit per row.
-            for (null_byte, &bits) in null_bitmap.iter_mut().zip(bitmap) {
+            for (null_byte, &bits) in null_bitmap.iter_mut().zip(bitmap.iter()) {
                 *null_byte |= bits;
             }
         }
@@ -1210,7 +1389,7 @@ impl TextSegment {
             null_bitmap: SegData::Owned(null_bitmap),
             offsets_data: SegData::Owned(offsets),
             string_data: SegData::Owned(strings),
-            trust_utf8: check_utf8 && clean && bad.is_none(),
+            trust_utf8: check_utf8 && clean && bad.is_empty(),
             offsets_start: 0,
             unreadable,
         })
@@ -1880,14 +2059,297 @@ pub struct ColumnarSSTable {
     /// the null bit, the value — and the first two are the same bytes for
     /// every row. Kept per column actually read by a point query: a null
     /// bitmap is one bit per row, 1/64 of the column's values.
-    column_heads: parking_lot::Mutex<Vec<Option<Arc<Vec<u8>>>>>,
+    column_heads: parking_lot::Mutex<Vec<Option<Arc<KeptHead>>>>,
     /// 🚀 0.18.8: the checked offset table of each TEXT / BLOB column, filled
     /// by the first read that needs it (see `text_layout`). One bit per row.
     text_layouts: parking_lot::Mutex<Vec<Option<Arc<TextLayout>>>>,
-    /// 🔴 0.18.8: why the file is not what it was written as, set by the first
-    /// read that found it (see [`Self::note_damage`]). Read by the store at
-    /// every write: from then on the table takes no new rows.
-    damage: std::sync::OnceLock<String>,
+    /// 🔴 0.18.8: the file's checksum trailer, and which blocks were verified
+    /// in this process. `None` for a file written before 0.18.8.
+    checksums: Option<Checksums>,
+    /// 🔴 0.18.8: why a read found the file damaged, by kind (see
+    /// [`DamageKind`] and [`Self::note_damage`]). Read by the store at every
+    /// write and at every segment snapshot: from then on the table takes no
+    /// new rows, and a segment whose keys are damaged is dropped.
+    damage_keys: std::sync::OnceLock<String>,
+    damage_other: std::sync::OnceLock<String>,
+}
+
+/// 🔴 0.18.8: how a read found a segment file damaged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DamageKind {
+    /// The keys of the row map. A row whose key cannot be read cannot be told
+    /// from any other, so nothing may be answered from that segment: the
+    /// store drops it, as if its file could not be opened, until the file is
+    /// restored.
+    Keys,
+    /// Anything else — a column's bytes, the timestamps. The values affected
+    /// read as NULL (an error where they would be written on) and the table
+    /// takes no new rows; the rest of the segment is served.
+    Other,
+}
+
+/// Process-wide count of segment files found damaged. The store looks at its
+/// segments again whenever it moved (see `ColSegmentStore::segments_snapshot`),
+/// and a statement that was reading while it moved fails instead of answering
+/// from rows it could not place.
+static DAMAGE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn damage_epoch() -> u64 {
+    DAMAGE_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// The checksum trailer of one segment file and what was verified in this
+/// process. Per block: 0 not looked at, 1 what was written, 2 not.
+struct Checksums {
+    stored: Box<[u8]>,
+    /// Where the checksummed data ends and the trailer starts.
+    data_end: usize,
+    /// 0 = not checked, 1 = what was written, 2 = not. One atomic byte per
+    /// block, not a lock: a point read of a lazily loaded file looks here for
+    /// every value it reads.
+    states: Vec<std::sync::atomic::AtomicU8>,
+    /// The blocks found not to be what was written, as found.
+    bad: parking_lot::RwLock<Vec<BadBlock>>,
+}
+
+/// A block that is not what was written.
+#[derive(Clone)]
+struct BadBlock {
+    block: usize,
+    start: usize,
+    end: usize,
+    computed: u64,
+    stored: u64,
+}
+
+impl BadBlock {
+    fn describe(&self) -> String {
+        format!(
+            "block {} (bytes {}..{}) is not what was written: its checksum is {:016x}, the \
+             file's trailer says {:016x}",
+            self.block, self.start, self.end, self.computed, self.stored
+        )
+    }
+}
+
+impl Checksums {
+    fn block_count(&self) -> usize {
+        self.stored.len() / 8
+    }
+
+    /// What was found when block `block` was checked (it was, and it was bad).
+    fn known_bad(&self, block: usize) -> BadBlock {
+        self.bad
+            .read()
+            .iter()
+            .find(|b| b.block == block)
+            .cloned()
+            .expect("a block marked bad is remembered with what was found")
+    }
+
+    fn block_range(&self, block: usize) -> (usize, usize) {
+        (
+            block * CHECKSUM_BLOCK,
+            ((block + 1) * CHECKSUM_BLOCK).min(self.data_end),
+        )
+    }
+
+    /// Verify every block that meets `start..end` and was not verified yet.
+    /// `Err` names the first bad one. Blocks come from the loaded file, or
+    /// from `file`; with neither at hand nothing is verified, and the read
+    /// that asked reports why.
+    fn verify(
+        &self,
+        file: Option<&File>,
+        file_data: &[u8],
+        start: usize,
+        end: usize,
+    ) -> std::result::Result<(), BadBlock> {
+        // The common case first, in the caller: every block of a small read
+        // was checked before. A point read of a lazily loaded file comes here
+        // for every value.
+        if self.all_good(start, end) {
+            return Ok(());
+        }
+        self.check(None, file, file_data, start, end, true)
+    }
+
+    /// Whether every block that meets `start..end` was checked already and
+    /// is what was written.
+    #[inline]
+    fn all_good(&self, start: usize, end: usize) -> bool {
+        let end = end.min(self.data_end);
+        if start >= end {
+            return true;
+        }
+        let (first, last) = (start / CHECKSUM_BLOCK, (end - 1) / CHECKSUM_BLOCK);
+        self.states[first..=last]
+            .iter()
+            .all(|state| state.load(Ordering::Acquire) == 1)
+    }
+
+    /// [`Self::verify`] without stopping at the first bad block, over a
+    /// range whose bytes the caller has read already: `held` is the file
+    /// from `held_start` on, and a block that lies whole in it is checked
+    /// from it — no second read of the same bytes. Every block of
+    /// `start..end` is checked and every bad one is remembered, so that
+    /// [`Self::bad_ranges`] can tell which rows of a column are affected and
+    /// which are not. `Err` still names the first.
+    fn verify_held_through(
+        &self,
+        held: &[u8],
+        held_start: usize,
+        file: Option<&File>,
+        start: usize,
+        end: usize,
+    ) -> std::result::Result<(), BadBlock> {
+        self.check(Some((held, held_start)), file, &[], start, end, false)
+    }
+
+    /// Whether any block that meets `start..end` was never checked.
+    fn unchecked_in(&self, start: usize, end: usize) -> bool {
+        if start >= end.min(self.data_end) {
+            return false;
+        }
+        let (first, last) = (start / CHECKSUM_BLOCK, (end - 1) / CHECKSUM_BLOCK);
+        self.states[first..=last]
+            .iter()
+            .any(|state| state.load(Ordering::Acquire) == 0)
+    }
+
+    /// The byte ranges, in file order, of the blocks that meet `start..end`
+    /// and are known not to be what was written.
+    fn bad_ranges(&self, start: usize, end: usize) -> Vec<(usize, usize)> {
+        let (first, last) = (start / CHECKSUM_BLOCK, (end - 1) / CHECKSUM_BLOCK);
+        (first..=last)
+            .filter(|&block| self.states[block].load(Ordering::Acquire) == 2)
+            .map(|block| {
+                let (block_start, block_end) = self.block_range(block);
+                (block_start.max(start), block_end.min(end))
+            })
+            .collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check(
+        &self,
+        held: Option<(&[u8], usize)>,
+        file: Option<&File>,
+        file_data: &[u8],
+        start: usize,
+        end: usize,
+        stop_early: bool,
+    ) -> std::result::Result<(), BadBlock> {
+        let end = end.min(self.data_end);
+        if start >= end {
+            return Ok(());
+        }
+        let (first, last) = (start / CHECKSUM_BLOCK, (end - 1) / CHECKSUM_BLOCK);
+        // Nothing to read: every block was checked before. No allocation on
+        // this path — a point read of a lazily loaded file comes here for
+        // every value.
+        {
+            let known = &self.states[first..=last];
+            if known.iter().all(|state| state.load(Ordering::Acquire) == 1) {
+                return Ok(());
+            }
+            if !known.iter().any(|state| state.load(Ordering::Acquire) == 0) {
+                return match (first..=last)
+                    .find(|&block| self.states[block].load(Ordering::Acquire) == 2)
+                {
+                    Some(block) => Err(self.known_bad(block)),
+                    None => Ok(()),
+                };
+            }
+        }
+        let known: Vec<u8> = self.states[first..=last]
+            .iter()
+            .map(|state| state.load(Ordering::Acquire))
+            .collect();
+        let mut buf = vec![0u8; CHECKSUM_BLOCK];
+        let mut verified: Vec<(usize, u8)> = Vec::new();
+        let mut bad: Option<BadBlock> = None;
+        let mut found: Vec<BadBlock> = Vec::new();
+        // (With nothing to read the bytes from, what was checked so far is
+        // kept and the rest is left unchecked — `unchecked_in` says so.)
+        for (i, state) in known.into_iter().enumerate() {
+            let block = first + i;
+            if state == 2 {
+                // Known to be bad: say so again, with what was found then.
+                if bad.is_none() {
+                    bad = Some(self.known_bad(block));
+                }
+                if stop_early {
+                    break;
+                }
+                continue;
+            }
+            let state = match state {
+                0 => {
+                    let (block_start, block_end) = self.block_range(block);
+                    // Whole in the bytes at hand (the range read may end
+                    // inside this block: then it is read from the file).
+                    let in_held = held.and_then(|(held, held_start)| {
+                        let from = held.get(block_start.checked_sub(held_start)?..)?;
+                        from.get(..block_end - block_start)
+                    });
+                    let bytes: &[u8] = if let Some(bytes) = in_held {
+                        bytes
+                    } else if !file_data.is_empty() {
+                        &file_data[block_start..block_end]
+                    } else {
+                        let Some(file) = file else {
+                            break;
+                        };
+                        let len = block_end - block_start;
+                        if read_exact_at(file, &mut buf[..len], block_start as u64).is_err() {
+                            break;
+                        }
+                        &buf[..len]
+                    };
+                    let computed = xxhash_rust::xxh3::xxh3_64_with_seed(bytes, block as u64);
+                    let stored = u64::from_le_bytes(
+                        self.stored[block * 8..block * 8 + 8]
+                            .try_into()
+                            .expect("a whole u64 per block"),
+                    );
+                    if computed == stored {
+                        1
+                    } else {
+                        found.push(BadBlock {
+                            block,
+                            start: block_start,
+                            end: block_end,
+                            computed,
+                            stored,
+                        });
+                        2
+                    }
+                }
+                state => state,
+            };
+            verified.push((block, state));
+            if !found.is_empty() && stop_early {
+                break;
+            }
+        }
+        // What was found goes down before a block says it is bad: a reader
+        // that sees the state asks for the finding.
+        self.bad.write().extend(found.iter().cloned());
+        for (block, state) in verified {
+            // Only a block still unchecked: another reader may have got
+            // there first, with the same answer.
+            let _ =
+                self.states[block].compare_exchange(0, state, Ordering::AcqRel, Ordering::Acquire);
+        }
+        if !found.is_empty() && bad.is_none() {
+            bad = found.first().cloned();
+        }
+        match bad {
+            Some(bad) => Err(bad),
+            None => Ok(()),
+        }
+    }
 }
 
 /// The flag byte and null bitmap of one column, as a point reader needs them:
@@ -1895,7 +2357,28 @@ pub struct ColumnarSSTable {
 /// the flag; for a vector column the dimension follows the bitmap.
 pub(crate) enum ColumnHead<'a> {
     Loaded(&'a [u8]),
-    Kept(Arc<Vec<u8>>),
+    Kept(Arc<KeptHead>),
+}
+
+/// A column head read from a lazily loaded file, with the ranges of it (into
+/// `bytes`) that were found not to be what was written. 🔴 0.18.8: the null
+/// bit of a row inside such a range is unknown — the row cannot be read,
+/// and the rows outside it are not affected.
+pub(crate) struct KeptHead {
+    bytes: Vec<u8>,
+    bad: Vec<(usize, usize)>,
+}
+
+/// Whether the byte range `at..at+len` meets any of `ranges`.
+#[inline]
+fn meets_any(ranges: &[(usize, usize)], at: usize, len: usize) -> bool {
+    let end = at + len;
+    // The ranges are sorted and do not overlap: the first that ends after
+    // `at` is the only one that can meet it.
+    ranges
+        .iter()
+        .find(|&&(_, range_end)| range_end > at)
+        .is_some_and(|&(range_start, _)| range_start < end)
 }
 
 impl ColumnHead<'_> {
@@ -1903,7 +2386,7 @@ impl ColumnHead<'_> {
     fn as_bytes(&self) -> &[u8] {
         match self {
             Self::Loaded(bytes) => bytes,
-            Self::Kept(bytes) => bytes,
+            Self::Kept(kept) => &kept.bytes,
         }
     }
 
@@ -1915,6 +2398,22 @@ impl ColumnHead<'_> {
     #[inline]
     pub(crate) fn is_null(&self, row_idx: usize) -> bool {
         (self.as_bytes()[1 + row_idx / 8] >> (row_idx % 8)) & 1 != 0
+    }
+
+    /// Whether row `row_idx` is NULL — `None` when its null bit is not what
+    /// was written, and so the row cannot be read.
+    #[inline]
+    pub(crate) fn null_at(&self, row_idx: usize) -> Option<bool> {
+        match self {
+            Self::Loaded(_) => Some(self.is_null(row_idx)),
+            Self::Kept(kept) => {
+                if meets_any(&kept.bad, 1 + row_idx / 8, 1) {
+                    None
+                } else {
+                    Some(self.is_null(row_idx))
+                }
+            }
+        }
     }
 }
 
@@ -1951,6 +2450,16 @@ impl KeyBlockCache {
         *slot = (block_start, data);
         self.next = (self.next + 1) % 4;
     }
+}
+
+/// What a bad block comes to at open: the file is not opened.
+fn unopened(bad: &BadBlock) -> StorageError {
+    StorageError::InvalidData(format!("{} — the file is not opened", bad.describe()))
+}
+
+fn verify_at_open(cs: &Checksums, file: &File, start: usize, end: usize) -> Result<()> {
+    cs.verify(Some(file), &[], start, end)
+        .map_err(|bad| unopened(&bad))
 }
 
 impl ColumnarSSTable {
@@ -2121,6 +2630,59 @@ impl ColumnarSSTable {
             )));
         }
 
+        // 🔴 0.18.8: the checksum trailer follows the row map. Its length
+        // follows from where the row map ends, so the file's length is tied
+        // to the header's row count and the footer's row map offset: a file
+        // that is not as long as its own header and footer say is not
+        // opened. A file that says it has no trailer has to end right after
+        // its row map — the flag byte lost in a file that has one turns the
+        // trailer into unexplained bytes, not into an unchecked file.
+        let row_map_end = row_map_offset + row_map_len;
+        let checksums = if header.checksummed {
+            let block_count = (row_map_end as usize).div_ceil(CHECKSUM_BLOCK);
+            let expected = row_map_end as usize + block_count * 8 + FOOTER_SIZE;
+            if file_len as usize != expected {
+                return Err(StorageError::InvalidData(format!(
+                    "the file is {file_len} bytes; with a checksum trailer for the {} bytes \
+                     before it and its footer it is {expected} bytes",
+                    row_map_end
+                )));
+            }
+            let mut stored = vec![0u8; block_count * 8];
+            file.seek(SeekFrom::Start(row_map_end))?;
+            file.read_exact(&mut stored)?;
+            Some(Checksums {
+                stored: stored.into_boxed_slice(),
+                data_end: row_map_end as usize,
+                states: (0..block_count)
+                    .map(|_| std::sync::atomic::AtomicU8::new(0))
+                    .collect(),
+                bad: parking_lot::RwLock::new(Vec::new()),
+            })
+        } else {
+            if row_map_end != body_end {
+                return Err(StorageError::InvalidData(format!(
+                    "the file is {file_len} bytes and its row map ends at byte {row_map_end}: \
+                     a file without a checksum trailer ends right after its row map"
+                )));
+            }
+            None
+        };
+        if !file_data.is_empty() {
+            // A file loaded whole is checked whole, here: a block that is not
+            // what was written keeps the file from opening at all.
+            if let Some(cs) = &checksums {
+                if let Err(bad) = cs.verify(None, &file_data, 0, cs.data_end) {
+                    return Err(unopened(&bad));
+                }
+            }
+        } else if let Some(cs) = &checksums {
+            // A lazily loaded file is checked as it is read; what open()
+            // itself reads is checked here.
+            let ci_end = column_index_end as usize;
+            verify_at_open(cs, &file, 0, ci_end)?;
+        }
+
         // Read column index.
         let ci_size = num_columns * COLUMN_INDEX_ENTRY_SIZE;
         let ci_start = HEADER_SIZE;
@@ -2191,6 +2753,14 @@ impl ColumnarSSTable {
                 deleted_len,
             )
         } else {
+            if let Some(cs) = &checksums {
+                verify_at_open(
+                    cs,
+                    &file,
+                    deleted_file_offset as usize,
+                    deleted_file_offset as usize + deleted_len,
+                )?;
+            }
             let mut del_raw = vec![0u8; deleted_len];
             file.seek(SeekFrom::Start(deleted_file_offset))?;
             file.read_exact(&mut del_raw)?;
@@ -2226,6 +2796,9 @@ impl ColumnarSSTable {
             let mut buf = [0u8; 8];
             for i in (0..num_rows).step_by(interval) {
                 let off = row_map_offset + (i * 8) as u64;
+                if let Some(cs) = &checksums {
+                    verify_at_open(cs, &file, off as usize, off as usize + 8)?;
+                }
                 file.seek(SeekFrom::Start(off))?;
                 file.read_exact(&mut buf)?;
                 fence_keys.push(u64::from_le_bytes(buf));
@@ -2274,7 +2847,9 @@ impl ColumnarSSTable {
             key_block_cache: parking_lot::Mutex::new(KeyBlockCache::new()),
             column_heads: parking_lot::Mutex::new(vec![None; num_columns]),
             text_layouts: parking_lot::Mutex::new(vec![None; num_columns]),
-            damage: std::sync::OnceLock::new(),
+            checksums,
+            damage_keys: std::sync::OnceLock::new(),
+            damage_other: std::sync::OnceLock::new(),
         })
     }
 
@@ -2356,6 +2931,21 @@ impl ColumnarSSTable {
         if !ok {
             return Ok(());
         }
+        // 🔴 0.18.8: a file is only ever resident with every block verified —
+        // the reads that slice `file_data` directly rely on it. One bad block
+        // keeps it on the lazily checked path.
+        if let Some(cs) = &self.checksums {
+            if let Err(bad) = cs.verify(None, &buf, 0, cs.data_end) {
+                let what = bad.describe();
+                let kind = if bad.start >= self.row_map.keys_file_offset as usize {
+                    DamageKind::Keys
+                } else {
+                    DamageKind::Other
+                };
+                self.note_damage(kind, what.clone());
+                return Err(StorageError::Corruption(what));
+            }
+        }
         // 🔴 原子发布（同 `load_full_keys`）: 同时走到这里的几个线程只有一份被发布, 其余的
         // `set` 返回 Err, 自己那份随返回值丢掉 —— 没有读者见过它。此前是 `unsafe` 指针写的
         // "再查一次、然后写": 两次之间没有原子性, 两个线程同时写入时后写的先 drop 掉先写
@@ -2403,8 +2993,17 @@ impl ColumnarSSTable {
     /// Returns Some(row_idx) if found, None if not.
     /// This is the O(1)-memory point query path — no full keys loaded.
     pub fn find_row_by_key(&self, key: u64) -> Option<usize> {
+        self.try_find_row_by_key(key).unwrap_or(None)
+    }
+
+    /// [`Self::find_row_by_key`] for a caller that must not take "the key
+    /// block cannot be read" for "no such row" — a primary-key check before
+    /// an INSERT above all. 🔴 0.18.8.
+    pub fn try_find_row_by_key(&self, key: u64) -> Result<Option<usize>> {
         // Step 1: fence binary search (in-memory, O(log N/FENCE)).
-        let (block_start, block_end) = self.row_map.find_fence_range(key)?;
+        let Some((block_start, block_end)) = self.row_map.find_fence_range(key) else {
+            return Ok(None);
+        };
         let block_len = block_end - block_start;
 
         // Step 2 + 3: fetch the key block, then binary-search it.
@@ -2418,7 +3017,12 @@ impl ColumnarSSTable {
         // into the cache, then search the same buffer (one read, zero copies).
         let cache = self.key_block_cache.lock();
         if let Some(buf) = cache.get(block_start) {
-            return Self::binary_search_key_block(buf, block_start, block_len, key);
+            return Ok(Self::binary_search_key_block(
+                buf,
+                block_start,
+                block_len,
+                key,
+            ));
         }
         drop(cache);
 
@@ -2430,25 +3034,28 @@ impl ColumnarSSTable {
             let offset = self.row_map.keys_file_offset as usize + block_start * 8;
             let end = offset + block_len * 8;
             if end <= self.file_data.len() {
-                return Self::binary_search_key_block(
+                return Ok(Self::binary_search_key_block(
                     &self.file_data[offset..end],
                     block_start,
                     block_len,
                     key,
-                );
+                ));
             }
         }
 
         // Non-mmap path: read into a Vec, cache, then search.
         let mut buf = vec![0u8; block_len * 8];
         let offset = self.row_map.keys_file_offset as usize + block_start * 8;
-        if self.read_raw(offset, &mut buf).is_err() {
-            return None;
-        }
+        self.read_raw(offset, &mut buf)?;
         // Insert into cache (moved — no clone), then search. The cache holds
         // a clone so our local `buf` stays valid for the search below.
         self.key_block_cache.lock().put(block_start, buf.clone());
-        Self::binary_search_key_block(&buf, block_start, block_len, key)
+        Ok(Self::binary_search_key_block(
+            &buf,
+            block_start,
+            block_len,
+            key,
+        ))
     }
 
     /// Binary search a sorted key block for `key`. Each key is 8 bytes LE.
@@ -2583,6 +3190,78 @@ impl ColumnarSSTable {
         Ok(result)
     }
 
+    /// [`Self::decompress_paged`] for a reader that takes what it can: `bad`
+    /// lists, into `data`, the ranges that are not what was written. A page
+    /// whose bytes lie in such a range is not decoded — what it would hold is
+    /// not to be known — and its stretch of the payload comes back in the
+    /// second element; every other page decodes as usual. The page table
+    /// itself in such a range is another matter: nothing says then where the
+    /// pages are. Nor does anything say how long the last page is, except
+    /// `expected_len` — the length the column's rows need.
+    fn decompress_paged_in_parts(
+        data: &[u8],
+        bad: &[(usize, usize)],
+        expected_len: Option<usize>,
+    ) -> Result<(Vec<u8>, Vec<(usize, usize)>)> {
+        let short = || {
+            StorageError::InvalidData(format!(
+                "it is a paged block of {} bytes, fewer than its page table needs",
+                data.len()
+            ))
+        };
+        let count = data.get(1..5).ok_or_else(short)?;
+        let page_count = u32::from_le_bytes([count[0], count[1], count[2], count[3]]) as usize;
+        let sizes_end = 5 + page_count * 4;
+        let sizes = data.get(5..sizes_end).ok_or_else(short)?;
+        if bad.iter().any(|&(a, b)| a < sizes_end && b > 0) {
+            return Err(StorageError::Corruption(
+                "its page table is not what was written".into(),
+            ));
+        }
+        let mut result = Vec::new();
+        let mut not_written = Vec::new();
+        let mut offset = sizes_end;
+        for (page_no, size) in sizes.chunks_exact(4).enumerate() {
+            let psize = u32::from_le_bytes([size[0], size[1], size[2], size[3]]) as usize;
+            let page = data.get(offset..offset + psize).ok_or_else(short)?;
+            if bad.iter().any(|&(a, b)| a < offset + psize && b > offset) {
+                // Every page but the last holds the writer's page size; what
+                // is left of the column is the last one's.
+                let len = if page_no + 1 < page_count {
+                    PAGED_PAGE_TARGET
+                } else {
+                    match expected_len {
+                        Some(total) if total > result.len() => total - result.len(),
+                        _ => {
+                            return Err(StorageError::Corruption(
+                                "its last page is not what was written, and nothing says how \
+                                 long it is"
+                                    .into(),
+                            ))
+                        }
+                    }
+                };
+                not_written.push((result.len(), result.len() + len));
+                result.resize(result.len() + len, 0);
+            } else {
+                let decompressed = zstd::decode_all(page).map_err(|e| {
+                    StorageError::Corruption(format!(
+                        "it is a paged zstd block but page {page_no} does not decode: {e}"
+                    ))
+                })?;
+                if page_no + 1 < page_count && decompressed.len() != PAGED_PAGE_TARGET {
+                    return Err(StorageError::Corruption(format!(
+                        "its pages are not {PAGED_PAGE_TARGET} bytes each, so the length of a \
+                         page that is not what was written is not to be known"
+                    )));
+                }
+                result.extend_from_slice(&decompressed);
+            }
+            offset += psize;
+        }
+        Ok((result, not_written))
+    }
+
     /// The flag byte and null bitmap of column `col_idx` (and, for a vector
     /// column, its dimension), inside the column's own entry. From the loaded
     /// file, or read once and kept — see `column_heads`.
@@ -2614,18 +3293,39 @@ impl ColumnarSSTable {
         }
         // Read without the lock: a concurrent reader of the same column does
         // the same read once; whoever is second keeps the first one's bytes.
-        let mut buf = vec![0u8; len];
-        self.read_raw(seg_start, &mut buf)
+        // 🔴 0.18.8: checked block by block. A bad block takes the rows whose
+        // null bits lie in it, not the whole column; the flag byte is another
+        // matter — nothing says what the column is when it is not what was
+        // written.
+        let (buf, mut bad) = self
+            .read_raw_partial(seg_start, len)
             .map_err(|_| self.column_too_short(col_idx))?;
-        if buf[0] != 0 {
-            // Compressed: the point readers do not read this column by offset,
-            // so there is nothing to keep.
-            return Ok(ColumnHead::Kept(Arc::new(buf)));
+        // (The ranges are clipped to the column's entry, so the one holding
+        // the flag byte starts exactly there.)
+        if bad.iter().any(|&(range_start, _)| range_start == seg_start) {
+            return Err(StorageError::Corruption(format!(
+                "column {col_idx}: the byte that says how it is stored is not what was written"
+            )));
+        }
+        let compressed = buf[0] != 0;
+        for (start, end) in bad.iter_mut() {
+            *start -= seg_start;
+            *end -= seg_start;
+        }
+        if compressed {
+            // Compressed: the point readers do not read this column by
+            // offset, so there is nothing to keep.
+            return Ok(ColumnHead::Kept(Arc::new(KeptHead { bytes: buf, bad })));
         }
         let mut heads = self.column_heads.lock();
         let kept = match heads.get_mut(col_idx) {
-            Some(slot) => slot.get_or_insert(Arc::new(buf)).clone(),
-            None => Arc::new(buf),
+            Some(slot) => slot
+                .get_or_insert(Arc::new(KeptHead {
+                    bytes: buf,
+                    bad: bad.clone(),
+                }))
+                .clone(),
+            None => Arc::new(KeptHead { bytes: buf, bad }),
         };
         Ok(ColumnHead::Kept(kept))
     }
@@ -2637,13 +3337,59 @@ impl ColumnarSSTable {
     /// refuses, so nothing is written over data that cannot be read. Stays
     /// for the life of this handle; restoring the file and reopening is what
     /// clears it.
-    pub(crate) fn note_damage(&self, what: impl Into<String>) {
-        let _ = self.damage.set(what.into());
+    pub(crate) fn note_damage(&self, kind: DamageKind, what: impl Into<String>) {
+        let slot = match kind {
+            DamageKind::Keys => &self.damage_keys,
+            DamageKind::Other => &self.damage_other,
+        };
+        if slot.set(what.into()).is_ok() {
+            DAMAGE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
     }
 
-    /// 0.18.8: why a read found this file damaged, if one did.
+    /// 0.18.8: why a read found this file damaged, if one did — the row map's
+    /// keys first, they are the worse of the two.
     pub fn damage_reason(&self) -> Option<&str> {
-        self.damage.get().map(String::as_str)
+        self.damage_keys
+            .get()
+            .or_else(|| self.damage_other.get())
+            .map(String::as_str)
+    }
+
+    /// 0.18.8: a read found the row map's keys damaged: nothing can be
+    /// answered from this segment (see [`DamageKind::Keys`]).
+    pub fn keys_damaged(&self) -> bool {
+        self.damage_keys.get().is_some()
+    }
+
+    /// 0.18.8: whether the file carries a checksum trailer. A file written
+    /// before 0.18.8 does not: nothing checks that it is what was written.
+    pub fn has_checksums(&self) -> bool {
+        self.checksums.is_some()
+    }
+
+    /// 0.18.8: check every block of the file against its checksum — what
+    /// `doctor()` does when asked to, since it reads the whole file. A file
+    /// without a trailer returns `Ok(0)`. A block that is not what was
+    /// written is noted like one a read finds (the table takes no new rows;
+    /// one whose keys are damaged is dropped) and named in the error.
+    pub fn verify_checksums(&self) -> Result<usize> {
+        let Some(cs) = &self.checksums else {
+            return Ok(0);
+        };
+        match cs.verify(self.file.as_deref(), &self.file_data, 0, cs.data_end) {
+            Ok(()) => Ok(cs.block_count()),
+            Err(bad) => {
+                let what = bad.describe();
+                let kind = if bad.start >= self.row_map.keys_file_offset as usize {
+                    DamageKind::Keys
+                } else {
+                    DamageKind::Other
+                };
+                self.note_damage(kind, what.clone());
+                Err(StorageError::Corruption(what))
+            }
+        }
     }
 
     /// Bytes held by the kept column heads (see `column_heads`). Counted with
@@ -2653,7 +3399,7 @@ impl ColumnarSSTable {
             .lock()
             .iter()
             .flatten()
-            .map(|head| head.len())
+            .map(|head| head.bytes.len() + head.bad.len() * 16)
             .sum()
     }
 
@@ -2719,8 +3465,11 @@ impl ColumnarSSTable {
             return Err(self.column_too_short(col_idx));
         }
 
-        if head.is_null(row_idx) {
-            return Ok(None); // NULL
+        match head.null_at(row_idx) {
+            // 0.18.8: a null bit that is not what was written cannot say NULL.
+            None => return Err(self.cell_not_written(col_idx, row_idx, "its null bit")),
+            Some(true) => return Ok(None), // NULL
+            Some(false) => {}
         }
 
         // Read the value (elem_size bytes for Bool, 8 for Integer/Float/Timestamp).
@@ -2747,6 +3496,13 @@ impl ColumnarSSTable {
         Ok(Some(val))
     }
 
+    /// The error for a cell whose bytes are not what was written.
+    fn cell_not_written(&self, col_idx: usize, row_idx: usize, what: &str) -> StorageError {
+        StorageError::Corruption(format!(
+            "column {col_idx}, row {row_idx}: {what} is not what was written"
+        ))
+    }
+
     /// The error for a column whose entry cannot hold what the segment's rows
     /// need. The bytes after the entry belong to the next column.
     fn column_too_short(&self, col_idx: usize) -> StorageError {
@@ -2759,8 +3515,99 @@ impl ColumnarSSTable {
 
     /// Read raw bytes from the file at an absolute offset. Uses the cached file
     /// handle (no File::open per call).
+    /// 🔴 0.18.8: check that the blocks a read of `len` bytes at `offset`
+    /// is about to use are what was written — each block once per process.
+    /// A block that is not is remembered with the damage it does: the row
+    /// map's keys are the worse kind (see [`DamageKind`]) — and the read
+    /// fails. Files written before 0.18.8 have no trailer: nothing to check.
+    fn verify(&self, offset: usize, len: usize) -> Result<()> {
+        let Some(cs) = &self.checksums else {
+            return Ok(());
+        };
+        match cs.verify(self.file.as_deref(), &self.file_data, offset, offset + len) {
+            Ok(()) => Ok(()),
+            Err(bad) => {
+                self.note_bad(&bad, offset);
+                Err(StorageError::Corruption(bad.describe()))
+            }
+        }
+    }
+
+    /// 🔴 0.18.8: [`Self::read_raw`] for a reader that can do something with
+    /// the parts of a range that are what was written — a whole-column read
+    /// of an uncompressed column. Every block of `offset..offset+len` is
+    /// checked, none stops the rest; the bytes come back with the ranges
+    /// among them (absolute, in file order) that are not what was written,
+    /// and the first of those is noted as damage. A file that is resident or
+    /// carries no trailer has no such ranges.
+    pub(crate) fn read_raw_partial(
+        &self,
+        offset: usize,
+        len: usize,
+    ) -> Result<(Vec<u8>, Vec<(usize, usize)>)> {
+        let outside =
+            || StorageError::InvalidData(format!("read_raw out of bounds: {offset}+{len}"));
+        if !self.file_data.is_empty() {
+            let end = offset.checked_add(len).ok_or_else(outside)?;
+            let bytes = self
+                .file_data
+                .get(offset..end)
+                .ok_or_else(outside)?
+                .to_vec();
+            return Ok((bytes, Vec::new()));
+        }
+        let mut buf = vec![0u8; len];
+        let opened;
+        let file: &File = match self.file.as_deref() {
+            Some(file) => file,
+            None => {
+                opened = std::fs::File::open(&self.path)?;
+                &opened
+            }
+        };
+        read_exact_at(file, &mut buf, offset as u64)?;
+        let bad = match &self.checksums {
+            Some(cs) => match cs.verify_held_through(
+                &buf,
+                offset,
+                self.file.as_deref(),
+                offset,
+                offset + len,
+            ) {
+                Ok(()) if !cs.unchecked_in(offset, offset + len) => Vec::new(),
+                Ok(()) => {
+                    // Checked as far as the bytes could be read — no further.
+                    return Err(StorageError::InvalidData(format!(
+                        "bytes {offset}..{} could not all be checked against their checksums",
+                        offset + len
+                    )));
+                }
+                Err(first) => {
+                    self.note_bad(&first, offset);
+                    cs.bad_ranges(offset, offset + len)
+                }
+            },
+            None => Vec::new(),
+        };
+        Ok((buf, bad))
+    }
+
+    /// Note a block that is not what was written: the row map's keys are the
+    /// worse kind (see [`DamageKind`]).
+    fn note_bad(&self, bad: &BadBlock, offset: usize) {
+        let kind = if offset >= self.row_map.keys_file_offset as usize {
+            DamageKind::Keys
+        } else {
+            DamageKind::Other
+        };
+        let what = bad.describe();
+        self.note_damage(kind, what.clone());
+    }
+
     pub(crate) fn read_raw(&self, offset: usize, buf: &mut [u8]) -> Result<()> {
         if !self.file_data.is_empty() {
+            // Verified whole before it was loaded (see `open` and
+            // `ensure_file_data_loaded`).
             let end = offset + buf.len();
             if end <= self.file_data.len() {
                 buf.copy_from_slice(&self.file_data[offset..end]);
@@ -2768,6 +3615,7 @@ impl ColumnarSSTable {
             }
             return Err(StorageError::InvalidData("read_raw out of bounds".into()));
         }
+        self.verify(offset, buf.len())?;
         if let Some(ref cached) = self.file {
             read_exact_at(cached, buf, offset as u64)?;
             Ok(())
@@ -2825,8 +3673,10 @@ impl ColumnarSSTable {
                 "compressed segment — use full-column decode".into(),
             ));
         }
-        if head.is_null(row_idx) {
-            return Ok(None);
+        match head.null_at(row_idx) {
+            None => return Err(self.cell_not_written(col_idx, row_idx, "its null bit")),
+            Some(true) => return Ok(None),
+            Some(false) => {}
         }
         let bytes = head.as_bytes();
         let dim = u16::from_le_bytes([bytes[1 + null_bytes], bytes[2 + null_bytes]]) as usize;
@@ -2867,6 +3717,11 @@ impl ColumnarSSTable {
         if head.flag() != 0 {
             return None;
         }
+        // 0.18.8: with null bits that are not what was written, the count is
+        // not to be had.
+        if matches!(&head, ColumnHead::Kept(kept) if !kept.bad.is_empty()) {
+            return None;
+        }
         let nulls = &head.as_bytes()[1..];
         let deleted = self.row_map.deleted_bitmap.as_deref();
         let full_bytes = self.num_rows / 8;
@@ -2899,6 +3754,10 @@ impl ColumnarSSTable {
         }
     }
 
+    /// A whole fixed-width column. One block of it that is not what was
+    /// written makes the whole column an error — the form for a caller that
+    /// copies the values onward; [`Self::read_fixed_i64_lenient`] is the one
+    /// that keeps the rows that can be read.
     pub fn read_fixed_i64(&self, col_idx: usize) -> Result<FixedSegment> {
         let tag = self.column_tags[col_idx];
         if !tag.is_fixed() {
@@ -2916,6 +3775,136 @@ impl ColumnarSSTable {
         FixedSegment::from_owned(raw, self.num_rows, tag)
     }
 
+    /// [`Self::read_fixed_i64`] for a reader that only hands values out: 🔴
+    /// 0.18.8, a block of the column that is not what was written takes the
+    /// rows whose null bit or value lies in it, and no others — the same rows
+    /// a point read cannot read. They are NULL in the result and say so
+    /// through [`FixedSegment::is_unreadable`]; a caller that copies values
+    /// onward refuses them (see `Segment::try_read_column_at_idx`). A paged
+    /// column (flag 3) is taken apart page by page — the rows whose bytes a
+    /// damaged page holds. One stored as a single compressed block cannot be
+    /// decoded in part: with such a block it is an error, as it is for
+    /// `read_fixed_i64`.
+    pub(crate) fn read_fixed_i64_lenient(&self, col_idx: usize) -> Result<FixedSegment> {
+        let tag = self.column_tags[col_idx];
+        if !tag.is_fixed() {
+            return Err(StorageError::InvalidData(
+                "Column is not fixed-width".into(),
+            ));
+        }
+        let entry = &self.column_index[col_idx];
+        let start = entry.offset as usize;
+        let end = start + entry.size as usize;
+        let (mut raw, bad) = match self.read_column_in_parts(start, end, col_idx)? {
+            Some(parts) => parts,
+            None => (self.read_segment_payload_owned(start, end)?, Vec::new()),
+        };
+        if bad.is_empty() {
+            return FixedSegment::from_owned(raw, self.num_rows, tag);
+        }
+        let null_bytes = self.num_rows.div_ceil(8);
+        let elem_size = tag.fixed_size();
+        if raw.len() < null_bytes {
+            // Too short for its rows: that is the error to give.
+            return FixedSegment::from_owned(raw, self.num_rows, tag);
+        }
+        let mut marks = vec![0u8; null_bytes];
+        let mut marked = false;
+        for row in 0..self.num_rows {
+            let value_at = null_bytes + row * elem_size;
+            if meets_any(&bad, row / 8, 1) || meets_any(&bad, value_at, elem_size) {
+                marks[row / 8] |= 1 << (row % 8);
+                marked = true;
+            }
+        }
+        for (null_byte, &bits) in raw[..null_bytes].iter_mut().zip(marks.iter()) {
+            *null_byte |= bits;
+        }
+        let seg = FixedSegment::from_owned(raw, self.num_rows, tag)?;
+        Ok(if marked {
+            seg.with_unreadable(marks.into_boxed_slice())
+        } else {
+            seg
+        })
+    }
+
+    /// A column's payload — after the flag byte, decoded — for a reader that
+    /// takes what it can: with the ranges of it that are not what was
+    /// written (into the payload, in file order). `Ok(None)` when there is
+    /// nothing to take apart: the file is resident (checked whole before it
+    /// was loaded) or carries no trailer; the caller reads the column the
+    /// ordinary way. A plain column is taken apart block by block, a paged
+    /// one (flag 3) page by page. A column stored as one compressed block
+    /// cannot be: with such a range it is an error, as is any column whose
+    /// flag byte or page table is in one.
+    fn read_column_in_parts(
+        &self,
+        start: usize,
+        end: usize,
+        col_idx: usize,
+    ) -> Result<Option<(Vec<u8>, Vec<(usize, usize)>)>> {
+        if !self.file_data.is_empty() || self.checksums.is_none() {
+            return Ok(None);
+        }
+        if start > end {
+            return Err(StorageError::InvalidData(format!(
+                "column bytes {start}..{end} are not a range"
+            )));
+        }
+        let (bytes, bad) = self.read_raw_partial(start, end - start)?;
+        if bad.is_empty() {
+            return Ok(Some((
+                self.decompress_payload(&bytes)?.into_owned(),
+                Vec::new(),
+            )));
+        }
+        let Some(&flag) = bytes.first() else {
+            return Err(StorageError::InvalidData("Empty segment".into()));
+        };
+        if bad.iter().any(|&(range_start, _)| range_start == start) {
+            return Err(StorageError::Corruption(format!(
+                "column {col_idx} cannot be decoded: the byte that says how it is stored is \
+                 not what was written"
+            )));
+        }
+        let in_column = |(a, b): (usize, usize)| (a - start, b - start);
+        match flag {
+            0 => {
+                let payload = bytes[1..].to_vec();
+                let bad = bad
+                    .iter()
+                    .map(|&(a, b)| (a - start - 1, b - start - 1))
+                    .collect();
+                Ok(Some((payload, bad)))
+            }
+            3 => {
+                // What the rows of a fixed-width column need; it is what
+                // says how long a last page is when its bytes are gone.
+                let expected_len = self
+                    .column_tags
+                    .get(col_idx)
+                    .filter(|tag| tag.is_fixed())
+                    .map(|tag| self.num_rows.div_ceil(8) + self.num_rows * tag.fixed_size());
+                let in_column: Vec<(usize, usize)> = bad.iter().copied().map(in_column).collect();
+                let (payload, not_written) = Self::decompress_paged_in_parts(
+                    &bytes,
+                    &in_column,
+                    expected_len,
+                )
+                .map_err(|what| {
+                    StorageError::Corruption(format!("column {col_idx} cannot be decoded: {what}"))
+                })?;
+                Ok(Some((payload, not_written)))
+            }
+            _ => Err(StorageError::Corruption(format!(
+                "column {col_idx} cannot be decoded: {} of its blocks {} not what was written, \
+                 and the column is stored as one compressed block",
+                bad.len(),
+                if bad.len() == 1 { "is" } else { "are" }
+            ))),
+        }
+    }
+
     pub fn read_fixed_f64(&self, col_idx: usize) -> Result<FixedSegment> {
         self.read_fixed_i64(col_idx)
     }
@@ -2924,7 +3913,12 @@ impl ColumnarSSTable {
         let entry = &self.column_index[col_idx];
         let start = entry.offset as usize;
         let end = start + entry.size as usize;
-        let raw = self.read_segment_payload_owned(start, end)?;
+        // 🔴 0.18.8: 块一块一块地核 —— 坏块里的空值位、偏移项、字符串字节只带走用到
+        // 它们的行, 其余的行照常读; 同一行点读也是读不出来。
+        let (raw, bad) = match self.read_column_in_parts(start, end, col_idx)? {
+            Some(parts) => parts,
+            None => (self.read_segment_payload_owned(start, end)?, Vec::new()),
+        };
         // 🔴 BLOB 列与 TEXT 同一个布局，字节却是任意的: "builder 已经校验过 UTF-8"
         // 的捷径对它不成立 —— get_str() 会把一段不是 UTF-8 的字节当成 `&str` 交给
         // 调用方（未定义行为）。凡是经由文本访问器读 BLOB 列的路径都踩在这上面
@@ -2935,14 +3929,17 @@ impl ColumnarSSTable {
             Some(ColumnTypeTag::Blob) => TextCheck::Offsets,
             _ => TextCheck::Nothing,
         };
-        let seg = TextSegment::from_owned(raw, self.num_rows, check)?;
+        let seg = TextSegment::from_owned_in_parts(raw, self.num_rows, check, &bad)?;
         let unreadable = seg.unreadable_rows();
         if unreadable > 0 {
-            self.note_damage(format!(
-                "column {col_idx} holds text values whose offsets do not line up with their \
+            self.note_damage(
+                DamageKind::Other,
+                format!(
+                    "column {col_idx} holds text values whose offsets do not line up with their \
                  bytes ({unreadable} of {} rows cannot be read)",
-                self.num_rows
-            ));
+                    self.num_rows
+                ),
+            );
         }
         Ok(seg)
     }
@@ -2995,18 +3992,29 @@ impl ColumnarSSTable {
         if end > seg_end {
             return Err(self.column_too_short(col_idx));
         }
-        let bytes = self.read_bytes_at(offsets, (self.num_rows + 1) * 4)?;
-        let unreadable = unreadable_text_rows(&bytes, self.num_rows, seg_end - end);
+        // 🔴 0.18.8: 块一块一块地核。坏块里的偏移项说不出它那一行的字节在哪里 —— 用它的
+        // 行读不出来; 其余的项照常逐项核对。
+        let (bytes, bad) = self.read_raw_partial(offsets, (self.num_rows + 1) * 4)?;
+        let mut suspect = suspect_text_entries(&bytes, self.num_rows, seg_end - end);
+        for i in 0..=self.num_rows {
+            if meets_any(&bad, offsets + i * 4, 4) {
+                suspect[i] = true;
+            }
+        }
+        let unreadable = finish_text_rows(&mut suspect, None, self.num_rows);
         if let Some(bitmap) = &unreadable {
-            self.note_damage(format!(
-                "column {col_idx} holds text values whose offsets do not line up with their \
+            self.note_damage(
+                DamageKind::Other,
+                format!(
+                    "column {col_idx} holds text values whose offsets do not line up with their \
                  bytes ({} of {} rows cannot be read)",
-                bitmap
-                    .iter()
-                    .map(|byte| byte.count_ones() as usize)
-                    .sum::<usize>(),
-                self.num_rows
-            ));
+                    bitmap
+                        .iter()
+                        .map(|byte| byte.count_ones() as usize)
+                        .sum::<usize>(),
+                    self.num_rows
+                ),
+            );
         }
         let layout = Arc::new(TextLayout { unreadable });
         // Read without the lock: a concurrent reader of the same column does
@@ -3086,8 +4094,10 @@ impl ColumnarSSTable {
         if null_off >= seg_end {
             return Err(self.column_too_short(col_idx));
         }
-        if head.is_null(row_idx) {
-            return Ok(None); // NULL
+        match head.null_at(row_idx) {
+            None => return Err(self.cell_not_written(col_idx, row_idx, "its null bit")),
+            Some(true) => return Ok(None), // NULL
+            Some(false) => {}
         }
 
         // Read offset pair (8 bytes).
@@ -3193,6 +4203,7 @@ impl ColumnarSSTable {
         if !self.file_data.is_empty() {
             return self.file_data.get(start..end).map(<[u8]>::to_vec);
         }
+        self.verify(start, end - start).ok()?;
         if let Some(ref mmap) = self.mmap {
             return (end <= mmap.len()).then(|| mmap[start..end].to_vec());
         }
@@ -3278,7 +4289,7 @@ impl ColumnarSSTable {
         }
         let mut result = Vec::new();
         let mut pos = null_bytes;
-        let _ = self.load_full_keys();
+        self.load_full_keys()?;
         for i in 0..self.num_rows {
             let Some((len, width)) = Self::spatial_prefix_read(data, pos) else {
                 return Err(StorageError::InvalidData(format!(
@@ -3322,7 +4333,7 @@ impl ColumnarSSTable {
         let mut row = Vec::with_capacity(col_types.len());
         for ci in 0..col_types.len() {
             if self.column_tags[ci].is_fixed() {
-                if let Ok(seg) = self.read_fixed_i64(ci) {
+                if let Ok(seg) = self.read_fixed_i64_lenient(ci) {
                     match &col_types[ci] {
                         crate::types::ColumnType::Integer => row.push(
                             seg.get_i64(idx)
@@ -3457,7 +4468,7 @@ impl ColumnarSSTable {
         let data_start = null_bytes + 2;
         let n = ((data.len() - data_start) / stride).min(self.num_rows);
         let mut result = Vec::with_capacity(n);
-        let _ = self.load_full_keys();
+        self.load_full_keys()?;
         for i in 0..n {
             if (data[i / 8] >> (i % 8)) & 1 != 0 {
                 continue;
@@ -4843,7 +5854,7 @@ impl ColumnarSSTableBuilder {
                     // Fallback: 分页 zstd（flag=3）
                     // 🚀 分页压缩（flag=3）：Fixed 列按 ~8KB 切 page，每页独立 zstd。
                     // 点读只需解压 1 个 page（~8KB → ~10µs）而非整列（~16MB → ~10ms）。
-                    let page_target = 8 * 1024;
+                    let page_target = PAGED_PAGE_TARGET;
                     let mut pages: Vec<Vec<u8>> = Vec::new();
                     let mut off = 0;
                     while off < seg.len() {
@@ -4915,7 +5926,9 @@ impl ColumnarSSTableBuilder {
         let row_map_offset = current_offset;
 
         // Pre-compute total size and allocate buffer
-        let total_size = row_map_offset as usize + row_map.len() + FOOTER_SIZE;
+        let data_end = row_map_offset as usize + row_map.len();
+        let block_count = data_end.div_ceil(CHECKSUM_BLOCK);
+        let total_size = data_end + block_count * 8 + FOOTER_SIZE;
         let mut buf = Vec::with_capacity(total_size);
 
         // Header
@@ -4927,6 +5940,7 @@ impl ColumnarSSTableBuilder {
             num_rows: num_rows as u32,
             num_columns: num_cols as u16,
             column_tags: header_tags,
+            checksummed: true,
         };
         buf.extend_from_slice(&header.serialize());
 
@@ -4943,6 +5957,18 @@ impl ColumnarSSTableBuilder {
 
         // Row map
         buf.extend_from_slice(&row_map);
+
+        // 🔴 0.18.8: checksum trailer — one xxh3-64 per 4 KiB block of
+        // everything above, seeded with the block's index (see
+        // `CHECKSUM_BLOCK`). The footer and the trailer itself are tied to
+        // the rest by the file's length and by the header, which is block 0.
+        debug_assert_eq!(buf.len(), data_end);
+        for block in 0..block_count {
+            let start = block * CHECKSUM_BLOCK;
+            let end = (start + CHECKSUM_BLOCK).min(data_end);
+            let sum = xxhash_rust::xxh3::xxh3_64_with_seed(&buf[start..end], block as u64);
+            buf.extend_from_slice(&sum.to_le_bytes());
+        }
 
         // Footer
         let mut footer = [0u8; FOOTER_SIZE];
@@ -5446,7 +6472,7 @@ mod text_offset_tests {
         rows: usize,
         check: TextCheck,
     ) -> (Vec<usize>, Vec<Option<Vec<u8>>>) {
-        let seg = TextSegment::from_owned(payload, rows, check).unwrap();
+        let seg = TextSegment::from_owned_in_parts(payload, rows, check, &[]).unwrap();
         let unreadable = (0..rows).filter(|&i| seg.is_unreadable(i)).collect();
         let values = (0..rows)
             .map(|i| seg.get_bytes(i).map(<[u8]>::to_vec))
@@ -5511,13 +6537,14 @@ mod text_offset_tests {
         let mut payload = text_payload(&values);
         // 第 1 项从 2 挪到 1: "é" 的第二个字节上。
         set_entry(&mut payload, 3, 1, 1);
-        let seg = TextSegment::from_owned(payload, 3, TextCheck::Utf8).unwrap();
+        let seg = TextSegment::from_owned_in_parts(payload, 3, TextCheck::Utf8, &[]).unwrap();
         assert!(seg.is_unreadable(0) && seg.is_unreadable(1) && !seg.is_unreadable(2));
         assert_eq!(seg.get_str(0), None);
         assert_eq!(seg.get_str(1), None);
         assert_eq!(seg.get_str(2), Some("cc"));
         // 没动过的表: 三个值都在。
-        let seg = TextSegment::from_owned(text_payload(&values), 3, TextCheck::Utf8).unwrap();
+        let seg = TextSegment::from_owned_in_parts(text_payload(&values), 3, TextCheck::Utf8, &[])
+            .unwrap();
         assert_eq!(seg.get_str(0), Some("\u{e9}"));
         assert_eq!(seg.unreadable_rows(), 0);
     }
@@ -5545,7 +6572,7 @@ mod text_offset_tests {
             ]
         );
         assert!(
-            !TextSegment::from_owned(payload.clone(), 4, TextCheck::Utf8)
+            !TextSegment::from_owned_in_parts(payload.clone(), 4, TextCheck::Utf8, &[])
                 .unwrap()
                 .trust_utf8
         );
@@ -5566,11 +6593,12 @@ mod text_offset_tests {
             bytes.extend_from_slice(&v.to_le_bytes());
         }
         bytes.extend_from_slice(b"wxyz");
-        let seg = TextSegment::from_owned(bytes.clone(), 4, TextCheck::Nothing).unwrap();
+        let seg =
+            TextSegment::from_owned_in_parts(bytes.clone(), 4, TextCheck::Nothing, &[]).unwrap();
         assert_eq!(seg.unreadable_rows(), 0);
         assert!(!seg.trust_utf8);
         // 同样的字节当成 BLOB 列: 四行都读不出来。
-        let seg = TextSegment::from_owned(bytes, 4, TextCheck::Offsets).unwrap();
+        let seg = TextSegment::from_owned_in_parts(bytes, 4, TextCheck::Offsets, &[]).unwrap();
         assert_eq!(seg.unreadable_rows(), 4);
     }
 

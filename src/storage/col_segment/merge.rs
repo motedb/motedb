@@ -46,8 +46,8 @@ impl SegmentCursor {
         let n = seg.sst.num_rows;
         // Load timestamps from disk (lazy — only during merge/compaction).
         let _ = seg.sst.load_all_timestamps();
-        // Load full keys array (lazy — sparse fence index only by default).
-        let _ = seg.sst.load_full_keys();
+        // The keys are loaded (MergeCursor::new saw to it; a segment whose
+        // keys cannot be read gets no cursor).
         // Snapshot row_map into owned vectors (avoids repeated method calls).
         let mut row_map_keys = Vec::with_capacity(n);
         let mut row_map_ts = Vec::with_capacity(n);
@@ -196,8 +196,11 @@ pub struct MergeCursor {
 
 impl MergeCursor {
     pub fn new(segments: &[Arc<Segment>], col_types: &[ColumnType]) -> Self {
+        // 🔴 0.18.8: 键读不出来的段（校验和不符）不建游标 —— 它的行放不回去, 交出去的
+        // 行号是行号表的估计值。表随即把这一段摘掉; 发现它的那条语句报错。
         let cursors: Vec<SegmentCursor> = segments
             .iter()
+            .filter(|s| s.sst.load_full_keys().is_ok())
             .map(|s| SegmentCursor::new(s, col_types.to_vec()))
             .collect();
         let mut heap = BinaryHeap::with_capacity(cursors.len());

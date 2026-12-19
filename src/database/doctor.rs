@@ -16,6 +16,17 @@ pub enum DoctorStatus {
     Fail,
 }
 
+/// What [`crate::MoteDB::doctor_with_options`] does beyond [`crate::MoteDB::doctor`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DoctorOptions {
+    /// 🔴 0.18.8: read every segment file of every table and check each block
+    /// against its checksum — the checks a read makes when it gets there,
+    /// made for the whole file at once. Reads as many bytes as the tables
+    /// hold; a file written before 0.18.8 has no checksums and is reported as
+    /// unchecked. Without it, only what a read already found is reported.
+    pub verify_segment_files: bool,
+}
+
 impl DoctorStatus {
     pub fn label(&self) -> &'static str {
         match self {
@@ -100,6 +111,11 @@ impl MoteDB {
     /// Run all health checks and return a structured report. Read-only:
     /// no locks held beyond momentary cache reads; safe on a live database.
     pub fn doctor(&self) -> DoctorReport {
+        self.doctor_with_options(&DoctorOptions::default())
+    }
+
+    /// [`Self::doctor`] with options — see [`DoctorOptions`].
+    pub fn doctor_with_options(&self, options: &DoctorOptions) -> DoctorReport {
         let mut checks: Vec<DoctorCheck> = Vec::new();
 
         // ── Per-table layout: rows, segments, write buffer, col-cache ──
@@ -107,6 +123,19 @@ impl MoteDB {
         let mut total_rows = 0usize;
         for e in self.col_segment_stores.iter() {
             let (table, store) = (e.key(), e.value());
+            // 🔴 0.18.8: with `verify_segment_files` every block of every file is
+            // checked now; what that finds is handled like what a read finds.
+            let mut not_what_was_written: Vec<(u64, String)> = Vec::new();
+            if options.verify_segment_files {
+                for seg in store.segments_snapshot().iter() {
+                    if let Err(e) = seg.sst.verify_checksums() {
+                        not_what_was_written.push((seg.id, e.to_string()));
+                    }
+                }
+            }
+            // Notes the damage a read found since the last look, and takes
+            // unplaceable segments out — so the snapshot comes after it.
+            let unopenable = store.unopenable_segments();
             let segs = store.segments_snapshot();
             let rows: usize = segs.iter().map(|s| s.sst.num_rows).sum();
             let buffered = store.buffered_row_count();
@@ -127,16 +156,78 @@ impl MoteDB {
                     DoctorStatus::Pass
                 },
                 detail: format!(
-                    "storage_records={} (physical, pre-compaction) segments={} write_buffer={} unflushed rows",
+                    "storage_records={} (physical, pre-compaction) segments={} write_buffer={} \
+                     unflushed rows checksummed={} unchecked={}",
                     rows,
                     segs.len(),
-                    buffered
+                    buffered,
+                    segs.iter().filter(|s| s.sst.has_checksums()).count(),
+                    segs.iter().filter(|s| !s.sst.has_checksums()).count()
                 ),
             });
 
+            if options.verify_segment_files {
+                let unchecked: Vec<String> = segs
+                    .iter()
+                    .filter(|s| !s.sst.has_checksums())
+                    .map(|s| format!("{:010}.sst", s.id))
+                    .collect();
+                // A file that could not be opened was checked as far as it
+                // could be — it is not intact either.
+                for s in unopenable.iter().filter(|s| s.kind.is_damage()) {
+                    if !not_what_was_written.iter().any(|(id, _)| *id == s.id) {
+                        not_what_was_written.push((s.id, s.reason.clone()));
+                    }
+                }
+                not_what_was_written.sort_by_key(|(id, _)| *id);
+                let mut detail = format!(
+                    "{} segment file(s) checked block by block against their checksums",
+                    segs.len() - unchecked.len()
+                );
+                let status = if !not_what_was_written.is_empty() {
+                    let list: Vec<String> = not_what_was_written
+                        .iter()
+                        .map(|(id, why)| format!("{id:010}.sst ({why})"))
+                        .collect();
+                    detail.push_str(&format!(
+                        "; {} {} not what was written: {} — handled like damage a read finds \
+                         (see table.{table}.segments)",
+                        not_what_was_written.len(),
+                        if not_what_was_written.len() == 1 {
+                            "is"
+                        } else {
+                            "are"
+                        },
+                        list.join("; ")
+                    ));
+                    DoctorStatus::Fail
+                } else if unchecked.is_empty() {
+                    DoctorStatus::Pass
+                } else {
+                    detail.push_str(&format!(
+                        "; {} {} written before 0.18.8 and carry no checksums, so nothing can \
+                         say whether {} what was written: {} — checkpoint and VACUUM rewrite \
+                         them with checksums as they are merged",
+                        unchecked.len(),
+                        if unchecked.len() == 1 { "was" } else { "were" },
+                        if unchecked.len() == 1 {
+                            "it is"
+                        } else {
+                            "they are"
+                        },
+                        unchecked.join(", ")
+                    ));
+                    DoctorStatus::Warn
+                };
+                checks.push(DoctorCheck {
+                    name: format!("table.{table}.checksums"),
+                    status,
+                    detail,
+                });
+            }
+
             // 🔴 0.18.7: a segment file that could not be opened at recovery is
             // in none of the numbers above — its rows are simply not there.
-            let unopenable = store.unopenable_segments();
             if !unopenable.is_empty() {
                 let damaged: Vec<&_> = unopenable
                     .iter()
@@ -152,8 +243,42 @@ impl MoteDB {
                     .iter()
                     .filter(|s| s.kind == UnopenableKind::Corrupt)
                     .collect();
+                // … and the worst of it: the row map's keys.
+                let unplaceable: Vec<&_> = unopenable
+                    .iter()
+                    .filter(|s| s.kind == UnopenableKind::Unplaceable)
+                    .collect();
                 let mut detail = String::new();
+                if !unplaceable.is_empty() {
+                    let list: Vec<String> = unplaceable
+                        .iter()
+                        .map(|s| format!("{:010}.sst ({})", s.id, s.reason))
+                        .collect();
+                    detail.push_str(&format!(
+                        "{} segment file(s) {} damaged where the row map keeps its keys: {}. \
+                         {} rows cannot be placed, so {} not read and no index answers from \
+                         {}; the table takes no new rows and VACUUM fails until the file is \
+                         restored or given up",
+                        unplaceable.len(),
+                        if unplaceable.len() == 1 { "is" } else { "are" },
+                        list.join("; "),
+                        if unplaceable.len() == 1 {
+                            "Its"
+                        } else {
+                            "Their"
+                        },
+                        if unplaceable.len() == 1 {
+                            "it is"
+                        } else {
+                            "they are"
+                        },
+                        if unplaceable.len() == 1 { "it" } else { "them" }
+                    ));
+                }
                 if !corrupt.is_empty() {
+                    if !detail.is_empty() {
+                        detail.push_str(" — ");
+                    }
                     let list: Vec<String> = corrupt
                         .iter()
                         .map(|s| format!("{:010}.sst ({})", s.id, s.reason))
