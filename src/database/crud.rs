@@ -23,6 +23,66 @@ fn deserialize_row(data: &[u8], col_types: &[ColumnType]) -> crate::Result<Row> 
     row_format::decode(data, col_types)
 }
 
+/// 🔴 0.18.8: a primary key an insert reserved while it is in flight.
+///
+/// The reservation is what stops a concurrent insert of the same key (an
+/// atomic check-and-insert in the PK cache). An insert that then fails — a
+/// row that does not validate, a table that refuses the row because one of
+/// its segments cannot be read from — used to leave it behind: the next
+/// insert of that key was told "Duplicate primary key" for as long as the
+/// process lived. Dropped while the insert has not succeeded, it takes the
+/// reservation back.
+///
+/// It borrows the caches and the table's name rather than holding the cache:
+/// an insert that succeeds pays a key copy and nothing else — a clone of the
+/// cache's handle is two atomic operations per row.
+struct PkReservation<'a> {
+    caches: Option<(
+        &'a dashmap::DashMap<String, Arc<crate::database::pk_cache::PkLookupCache>>,
+        &'a str,
+    )>,
+    key: Option<crate::database::pk_cache::PkKey>,
+}
+
+impl<'a> PkReservation<'a> {
+    fn none() -> Self {
+        Self {
+            caches: None,
+            key: None,
+        }
+    }
+
+    fn for_key(
+        caches: &'a dashmap::DashMap<String, Arc<crate::database::pk_cache::PkLookupCache>>,
+        table_name: &'a str,
+        key: crate::database::pk_cache::PkKey,
+    ) -> Self {
+        Self {
+            caches: Some((caches, table_name)),
+            key: Some(key),
+        }
+    }
+
+    /// The insert succeeded — the mapping is the row's from here on.
+    fn kept(&mut self) {
+        self.caches = None;
+        self.key = None;
+    }
+}
+
+impl Drop for PkReservation<'_> {
+    fn drop(&mut self) {
+        if let (Some((caches, table)), Some(key)) = (self.caches, self.key.as_ref()) {
+            if let Some(lookup) = caches.get(table) {
+                // Only while it still maps to the placeholder.
+                if lookup.get_pk(key) == Some(0) {
+                    lookup.remove_pk(key);
+                }
+            }
+        }
+    }
+}
+
 impl MoteDB {
     // ==================== Table-Aware CRUD Operations ====================
 
@@ -44,6 +104,10 @@ impl MoteDB {
         // 1. Get table schema
         let schema = self.table_registry.get_table(table_name)?;
         Self::coerce_row_to_schema(&schema, &mut row);
+
+        // 🔴 0.18.8: before the WAL record and the primary-key reservation below.
+        self.refuse_writes_to_table(table_name)?;
+        let mut reservation = PkReservation::none();
 
         // 1.5 Check primary key uniqueness for non-AUTO_INCREMENT tables.
         // 🔑 AUTO_INCREMENT tables check too when the caller supplies an
@@ -89,6 +153,11 @@ impl MoteDB {
                                     0, /* placeholder row_id */
                                 ) {
                                     Ok(()) => {
+                                        reservation = PkReservation::for_key(
+                                            self.pk_lookup.as_ref(),
+                                            table_name,
+                                            pk_key.clone(),
+                                        );
                                         // Reserved — but a cache MISS proves
                                         // nothing: the pk cache is created
                                         // EMPTY at open for ColSegmentStore
@@ -617,6 +686,7 @@ impl MoteDB {
             counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
 
+        reservation.kept();
         Ok(row_id)
     }
 
@@ -1422,6 +1492,10 @@ impl MoteDB {
         defer_wal: bool,
     ) -> Result<()> {
         ensure_open!(self);
+        // 🔴 0.18.8: before the WAL record below. A batch asks once per row —
+        // the first row's answer is the table's, and a refusal ends the batch
+        // before it has written anything.
+        self.refuse_writes_to_table(table_name)?;
         // 🔑 Coerce Float→Integer for whole-number overflow promotion.
         // Arithmetic like val + 100 when val is near i64::MAX promotes to Float;
         // if the Float is a whole number, cast it back to Integer so it stores
@@ -1729,6 +1803,9 @@ impl MoteDB {
         ensure_open!(self);
         // 1. Get schema (old_row is now passed in to avoid re-loading)
         let schema = self.table_registry.get_table(table_name)?;
+
+        // 🔴 0.18.8: before the WAL record below (see `refuse_writes_to_table`).
+        self.refuse_writes_to_table(table_name)?;
 
         // 2. Construct composite key
         let composite_key = self.make_composite_key(table_name, row_id);
@@ -3237,6 +3314,9 @@ impl MoteDB {
         // 1. Get table schema
         let schema = self.table_registry.get_table(table_name)?;
 
+        // 🔴 0.18.8: before the WAL records and the primary-key reservations below.
+        self.refuse_writes_to_table(table_name)?;
+
         // 🚀 Fast path: AUTO_INCREMENT tables with columnar storage skip per-row
         // validation, WAL clone overhead, and mmap page release. This is the
         // hot path for bulk INSERT benchmarks — ~3x faster than the full path.
@@ -3615,7 +3695,12 @@ impl MoteDB {
                     (key, base_ts + i as u64, row.clone())
                 })
                 .collect();
-            store.append_rows(&store_rows)?;
+            // 🔴 0.18.8: a batch that fails here gives its reservations back too,
+            // not only one that fails validation above.
+            if let Err(e) = store.append_rows(&store_rows) {
+                rollback_reserved(&reserved_pks);
+                return Err(e);
+            }
             // Flush periodically to bound the in-memory buffer (memory-aware).
             if store.buffered_bytes() >= 4 * 1024 * 1024 {
                 store.flush_buffer()?;
@@ -4324,6 +4409,32 @@ impl MoteDB {
     }
 
     // ==================== Internal Helpers ====================
+
+    /// 🔴 0.18.8: ask a table's segments whether they take a new row, before a
+    /// write path touches anything. The stores ask the same question when a
+    /// row reaches them — but by then the WAL record is written, and a write
+    /// that is refused there comes back at the next open as if it had been
+    /// committed: on 0.18.7 an INSERT, an UPDATE or a DELETE refused over a
+    /// segment that could not be opened (and the rows of a transaction whose
+    /// COMMIT was) was in the table again after a crash.
+    ///
+    /// A table without a segment store has nothing that can be damaged. Rows
+    /// replayed from the WAL at open are not refused (`refuse_writes` is off
+    /// for that pass).
+    ///
+    /// No table of the process has an unsettled segment — the common case —
+    /// and the answer is one load: the table's store is not looked up. (It
+    /// was on every write: a single-row `INSERT` cost 90 ns more, 6% of its
+    /// way through the engine without the fsync.)
+    pub(crate) fn refuse_writes_to_table(&self, table_name: &str) -> Result<()> {
+        if !crate::storage::col_segment::ColSegmentStore::any_unsettled_store() {
+            return Ok(());
+        }
+        if let Some(store) = self.col_segment_stores.get(table_name) {
+            store.check_writable()?;
+        }
+        Ok(())
+    }
 
     /// Increment pending updates counter and trigger auto-flush if needed
     /// 🚀 P0 CRITICAL FIX: 使用原子操作避免锁竞争，解决 CPU 飙升问题

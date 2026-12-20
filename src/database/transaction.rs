@@ -44,6 +44,10 @@ impl MoteDB {
         ensure_open!(self);
         let schema = self.table_registry.get_table(table_name)?;
 
+        // 🔴 0.18.8: said here, at the statement — not at COMMIT, with the
+        // transaction's work already buffered (see `refuse_writes_to_table`).
+        self.refuse_writes_to_table(table_name)?;
+
         // Ensure row has enough slots for AUTO_INCREMENT PK column before validation
         if schema.is_primary_key_auto_increment() {
             if let Some(pk_col) = schema.primary_key().and_then(|n| schema.get_column(n)) {
@@ -270,6 +274,25 @@ impl MoteDB {
             ws
         };
         // ctx dropped here — DashMap read guard released.
+
+        // 🔴 0.18.8: before anything is taken or written. A table of this
+        // transaction that takes no new rows — a segment of it is damaged, or
+        // missing — refuses the COMMIT here, with everything it buffered
+        // still buffered (ROLLBACK takes it back). Refused after the WAL was
+        // written, as it was on 0.18.7, the transaction came back at the next
+        // open as if it had been committed.
+        {
+            let ctx = self.txn_coordinator.get_context(txn_id)?;
+            let mut tables: Vec<String> = write_set.keys().map(|(t, _)| t.clone()).collect();
+            tables.extend(ctx.pending_updates.read().keys().map(|(t, _)| t.clone()));
+            tables.extend(ctx.pending_deletes.read().keys().map(|(t, _)| t.clone()));
+            drop(ctx);
+            tables.sort();
+            tables.dedup();
+            for table in tables {
+                self.refuse_writes_to_table(&table)?;
+            }
+        }
 
         // 🔒 M1/M2: drain buffered pending UPDATEs and DELETEs BEFORE
         // coordinator.commit — commit removes the context from active_txns,

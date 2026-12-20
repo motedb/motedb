@@ -11,7 +11,7 @@ use arc_swap::ArcSwap;
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 /// Result of a single-pass aggregate scan (SUM/AVG/MIN/MAX/COUNT).
@@ -844,6 +844,38 @@ pub(crate) struct UnopenableSegment {
     pub(crate) reason: String,
 }
 
+/// 🔴 0.18.8: how many segment stores in this process have a segment that is
+/// not settled — one that cannot be opened, or is damaged. A write path asks
+/// before it touches anything (`MoteDB::refuse_writes_to_table`); while this
+/// is 0 — every table of most databases, for their whole life — that ask is
+/// one load, and the table's store is not looked up. Moved by
+/// `note_unopenable_segment`, `drop_all` and `Drop`, each with the flag it
+/// goes by already changed in the same step.
+static UNSETTLED_STORES: AtomicUsize = AtomicUsize::new(0);
+
+impl Drop for ColSegmentStore {
+    fn drop(&mut self) {
+        // One that still has a damaged segment counts no longer. The usual
+        // way out, `drop_all`, clears the notes first and the count with them.
+        if self.is_unsettled() {
+            UNSETTLED_STORES.fetch_sub(1, Ordering::Release);
+        }
+    }
+}
+
+impl ColSegmentStore {
+    /// Whether any table of this process has a segment that is not settled.
+    #[inline]
+    pub(crate) fn any_unsettled_store() -> bool {
+        UNSETTLED_STORES.load(Ordering::Acquire) != 0
+    }
+
+    /// Whether this store has one — what the flag says.
+    fn is_unsettled(&self) -> bool {
+        self.damaged_segment_present.load(Ordering::Acquire)
+    }
+}
+
 impl ColSegmentStore {
     /// Create a new store for a table at `base_dir/columnar_ms/<table_name>/`.
     /// (`columnar_ms` to avoid clashing with the time-series `columnar/` dir.)
@@ -939,7 +971,10 @@ impl ColSegmentStore {
         });
         let now = crate::storage::lsm::columnar::damage_epoch();
         if kind.is_damage() {
-            self.damaged_segment_present.store(true, Ordering::Release);
+            // 🔴 0.18.8: the store counts from its first damaged segment.
+            if !self.damaged_segment_present.swap(true, Ordering::Release) {
+                UNSETTLED_STORES.fetch_add(1, Ordering::Release);
+            }
             self.damage_noted_epoch.fetch_max(now, Ordering::AcqRel);
             let noted = UnopenableSegment {
                 id,
@@ -1122,7 +1157,11 @@ impl ColSegmentStore {
         self.refuse_writes.store(on, Ordering::Release);
     }
 
-    fn check_writable(&self) -> Result<()> {
+    /// 🔴 0.18.8: `pub(crate)` so that a write path can ask before it writes
+    /// anything — the WAL record first, until now. One that is refused after
+    /// its WAL record is in comes back at the next open as if it had been
+    /// committed (see `MoteDB::refuse_writes_to_table`).
+    pub(crate) fn check_writable(&self) -> Result<()> {
         // One relaxed load on the common path: no damaged segment is known.
         if !self.damaged_segment_present.load(Ordering::Acquire) {
             // A segment damaged under a read is only known to the segment
@@ -1537,7 +1576,10 @@ impl ColSegmentStore {
         // 🔴 0.18.7: a segment file that could not be opened is not in the
         // list above. It goes with the table too.
         self.unopenable_segments.lock().clear();
-        self.damaged_segment_present.store(false, Ordering::Release);
+        // 🔴 0.18.8: with its notes the store stops counting.
+        if self.damaged_segment_present.swap(false, Ordering::Release) {
+            UNSETTLED_STORES.fetch_sub(1, Ordering::Release);
+        }
         if let Ok(entries) = std::fs::read_dir(&self.dir) {
             for entry in entries.flatten() {
                 if entry.path().extension().is_some_and(|e| e == "sst") {
