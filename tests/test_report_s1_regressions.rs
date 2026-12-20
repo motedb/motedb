@@ -320,7 +320,13 @@ fn bricked_directory_ghost_rows_are_dropped_on_open() {
 /// B-16 residue, degenerate shape: the table's ONLY segments are ghost
 /// files. The filtering merge would have nothing to write (the builder
 /// emits no file for zero rows), so such segments are not loaded at all —
-/// the table opens empty, accepts writes, and stays clean across reopen.
+/// the table opens empty and stays clean across reopen.
+///
+/// 🔴 0.18.8: the segment the manifest does list lost its file on the way
+/// here (removed to leave the ghosts alone), and a table with a segment that
+/// is listed and missing takes no new rows until it is settled — put back,
+/// or given up. Before 0.18.8 the write below went through as if nothing
+/// were missing.
 #[test]
 fn bricked_directory_ghost_only_table_opens_empty() {
     use motedb::storage::lsm::ColumnarSSTableBuilder;
@@ -363,6 +369,16 @@ fn bricked_directory_ghost_only_table_opens_empty() {
         "ghost-only table must open empty"
     );
     assert_eq!(rows(&db, "SELECT COUNT(*) FROM g")[0][0], Value::Integer(0));
+    // The listed segment's file is gone: said before anything is written.
+    let err = match db.execute("INSERT INTO g VALUES (1, 'real')") {
+        Err(e) => e.to_string(),
+        Ok(_) => panic!("INSERT into a table whose listed segment is missing"),
+    };
+    assert!(
+        err.contains("0000000001.sst") && err.contains("FORGET MISSING SEGMENTS"),
+        "{err}"
+    );
+    db.execute("ALTER TABLE g FORGET MISSING SEGMENTS").unwrap();
     db.execute("INSERT INTO g VALUES (1, 'real')").unwrap();
     db.checkpoint().unwrap();
     assert_eq!(rows(&db, "SELECT COUNT(*) FROM g")[0][0], Value::Integer(1));
