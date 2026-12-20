@@ -705,6 +705,50 @@ fn a_table_with_a_segment_that_cannot_be_opened_takes_no_new_rows_and_forgets_no
     db.close().unwrap();
 }
 
+/// 表在盘上只有一段、它打不开: 一段都没加载。"不加列"此前是重写老段的那一次合并说的 ——
+/// 没有段可合并, `ADD COLUMN … NOT NULL DEFAULT 7` 照常成功; 文件修好放回去, 那些行的新列
+/// 是 `NULL`。现在加列之前先问, 与别的写同一句话（两条出路）; 登记项不动; 文件放回去之后
+/// 加列, 老的行拿到默认值。
+#[test]
+fn add_column_is_refused_when_no_segment_of_the_table_can_be_opened() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    int_table(root, 40);
+    let files = segment_files(root, "t");
+    let (path, original) = files[0].clone();
+    let damaged = break_row_map_offset(&original);
+    std::fs::write(&path, &damaged).unwrap();
+
+    let db = Database::open(root).unwrap();
+    assert_eq!(scalar(&db, "SELECT COUNT(*) FROM t"), 0);
+    failed_check(&db, "table.t.segments");
+    let err = match db.execute("ALTER TABLE t ADD COLUMN d INT NOT NULL DEFAULT 7") {
+        Err(e) => e.to_string(),
+        Ok(_) => panic!("ADD COLUMN ran on a table none of whose segments can be opened"),
+    };
+    for part in ["0000000001.sst", "ADD COLUMN", "FORGET MISSING SEGMENTS"] {
+        assert!(err.contains(part), "{part}: {err}");
+    }
+    assert!(
+        db.query("SELECT d FROM t").is_err(),
+        "the column a refused ADD COLUMN named is in the table"
+    );
+    db.close().unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), damaged);
+
+    // 修好放回去: 那一列不在; 这时加列, 老的行拿到默认值。
+    std::fs::write(&path, &original).unwrap();
+    let db = Database::open(root).unwrap();
+    assert!(check_of(&db.doctor(), "table.t.segments").is_none());
+    assert!(db.query("SELECT d FROM t").is_err());
+    db.execute("ALTER TABLE t ADD COLUMN d INT NOT NULL DEFAULT 7")
+        .unwrap();
+    assert_eq!(scalar(&db, "SELECT COUNT(*) FROM t"), 40);
+    assert_eq!(scalar(&db, "SELECT COUNT(*) FROM t WHERE d = 7"), 40);
+    assert_eq!(scalar(&db, "SELECT COUNT(*) FROM t WHERE d IS NULL"), 0);
+    db.close().unwrap();
+}
+
 /// 关库、删掉文件、重开: `doctor()` 如实报告清单里还记着它, 表不收新行 —— 丢失的行里可能
 /// 有同样的主键, 0.18.7 上这样的 INSERT 被接受。了结它（0.18.8:
 /// `ALTER TABLE t FORGET MISSING SEGMENTS`, 见 `test_missing_segment_settlement`）之后报告里

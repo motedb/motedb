@@ -408,6 +408,108 @@ fn a_table_with_a_missing_segment_takes_no_new_rows_until_it_is_settled() {
     db.close().unwrap();
 }
 
+/// `t` 一段: 第 0..40 行（列同上）。
+fn one_segment_table(root: &Path) -> Files {
+    let db = Database::create(root).unwrap();
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT, c INT, s TEXT)")
+        .unwrap();
+    for id in 0..40 {
+        db.execute(&format!(
+            "INSERT INTO t VALUES ({id}, {}, {}, {}, 's{id}')",
+            10000 + id,
+            20000 + id,
+            30000 + id
+        ))
+        .unwrap();
+    }
+    db.checkpoint().unwrap();
+    db.close().unwrap();
+    let files = segment_files(root, "t");
+    assert_eq!(
+        files.len(),
+        1,
+        "precondition: one segment; got {:?}",
+        files
+            .iter()
+            .map(|(p, _)| p.file_name().unwrap().to_string_lossy())
+            .collect::<Vec<_>>()
+    );
+    files
+}
+
+/// `ADD COLUMN … DEFAULT` 把老的段重写成新的宽度, 顺手把默认值补进老的行 —— 文件不在的那
+/// 一段补不到。此前这句话是那一次合并说的: 表里还有别的段, 它报错; 一段都没加载（唯一的
+/// 那一段文件不在）就没有合并, 0.18.7 上语句成功, 文件放回来之后那些行的新列是 `NULL` ——
+/// `NOT NULL DEFAULT 7` 的列里。现在加列之前先问, 两种情况都拒绝、说的是同一句话, 登记项
+/// 不动; 了结之后加列, 或者把文件放回去之后加列, 老的行拿到默认值。
+#[test]
+fn add_column_is_refused_while_a_segment_is_missing_whether_or_not_another_one_is_loaded() {
+    const ADD: &str = "ALTER TABLE t ADD COLUMN d INT NOT NULL DEFAULT 7";
+
+    fn refused(db: &Database, segment: &str) {
+        let err = match db.execute(ADD) {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("ADD COLUMN ran on a table with a missing segment ({segment})"),
+        };
+        for part in [segment, "ADD COLUMN", "FORGET MISSING SEGMENTS"] {
+            assert!(err.contains(part), "{part}: {err}");
+        }
+        assert!(
+            !err.contains("the merge was stopped"),
+            "said a merge was stopped: {err}"
+        );
+        // 登记项不动。
+        assert!(
+            db.query("SELECT d FROM t").is_err(),
+            "the column a refused ADD COLUMN named is in the table"
+        );
+    }
+
+    // 一段都没加载: 唯一的那一段文件不在。0.18.7: "ADD COLUMN ran on a table with a
+    // missing segment (0000000001.sst)"。
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let files = one_segment_table(root);
+    let (path, bytes) = files[0].clone();
+    std::fs::remove_file(&path).unwrap();
+    let db = Database::open(root).unwrap();
+    assert_eq!(scalar(&db, "SELECT COUNT(*) FROM t"), 0);
+    refused(&db, "0000000001.sst");
+    // 另一条出路: 把文件放回去、重开 —— 那一列不在; 这时加列, 老的行拿到默认值。
+    db.close().unwrap();
+    std::fs::write(&path, &bytes).unwrap();
+    let db = Database::open(root).unwrap();
+    assert_no_segment_check(&db);
+    assert!(db.query("SELECT d FROM t").is_err());
+    db.execute(ADD).unwrap();
+    assert_eq!(scalar(&db, "SELECT COUNT(*) FROM t"), 40);
+    assert_eq!(scalar(&db, "SELECT COUNT(*) FROM t WHERE d = 7"), 40);
+    assert_eq!(scalar(&db, "SELECT COUNT(*) FROM t WHERE d IS NULL"), 0);
+    db.close().unwrap();
+
+    // 了结之后加列: 表是空的, 新行带着那一列写得进去。
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let files = one_segment_table(root);
+    std::fs::remove_file(&files[0].0).unwrap();
+    let db = Database::open(root).unwrap();
+    refused(&db, "0000000001.sst");
+    forget(&db).unwrap();
+    db.execute(ADD).unwrap();
+    db.execute("INSERT INTO t VALUES (0, 1, 1, 1, 'x', 9)")
+        .unwrap();
+    assert_eq!(scalar(&db, "SELECT d FROM t WHERE id = 0"), 9);
+    assert_eq!(scalar(&db, "SELECT COUNT(*) FROM t"), 1);
+    db.close().unwrap();
+
+    // 表里还有别的段: 0.18.7 起就拒绝（那一次合并说的）, 现在是同一句话。
+    let dir = TempDir::new().unwrap();
+    let (db, _tail) = table_without_its_tail(dir.path());
+    assert_eq!(scalar(&db, "SELECT COUNT(*) FROM t"), 300);
+    refused(&db, "0000000002.sst");
+    db.close().unwrap();
+}
+
 /// 被拒绝的那一次 INSERT 不把它的主键留下来: 了结之后同一个主键写得进去。
 #[test]
 fn after_a_refused_insert_the_key_is_free_once_the_segment_is_given_up() {

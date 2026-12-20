@@ -1529,12 +1529,20 @@ impl ColSegmentStore {
 
     /// Like `add_column_type`, but backfills pre-existing rows with `default_value`
     /// instead of NULL. Used by `ALTER TABLE ADD COLUMN ... DEFAULT x`.
+    ///
+    /// 🔴 0.18.8: refused while the table has a segment that is not settled,
+    /// before anything is touched — the same question every other write is
+    /// asked. Until now only the rewrite below said no: with no segment loaded
+    /// (the one file on disk cannot be opened, or is gone) there was nothing to
+    /// rewrite and the column went in; its DEFAULT was never backfilled into
+    /// the rows of the file that came back — `NULL`, in a `NOT NULL` column.
     pub fn add_column_type_with_default(
         &self,
         new_col: ColumnType,
         default_value: Option<&crate::types::Value>,
     ) -> Result<()> {
         let _guard = self.flush_merge_lock.lock();
+        self.refuse_over_damaged_segment("ALTER TABLE … ADD COLUMN")?;
         // 1. Drain the N-1 column buffer to a segment first.
         //    Use flush_buffer_locked — calling flush_buffer here would
         //    deadlock (parking_lot::Mutex is not reentrant; we already hold
