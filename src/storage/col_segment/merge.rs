@@ -65,7 +65,14 @@ impl SegmentCursor {
         let mut col_data = Vec::with_capacity(col_types.len());
         for ci in 0..col_types.len() {
             let cd = if ci < seg.sst.column_tags.len() && seg.sst.column_tags[ci].is_fixed() {
-                match seg.sst.read_fixed_i64(ci) {
+                // 🔴 0.18.8: the lenient form, as every other read of a query.
+                // The strict one is an error for a column with one bad block,
+                // and `Opaque` then reads as NULL on every row: with the
+                // vectorized executor off, `WHERE n IS NULL` over such a column
+                // returned the whole table and a range of rows lost the column
+                // altogether, while the same queries with it on named the rows
+                // the block covers.
+                match seg.sst.read_fixed_i64_lenient(ci) {
                     Ok(seg_data) => ColData::Fixed(seg_data),
                     Err(_) => ColData::Opaque,
                 }
@@ -80,9 +87,7 @@ impl SegmentCursor {
                 && matches!(seg.sst.column_tags[ci], ColumnTypeTag::Blob)
             {
                 // 🔖 BLOB rides the text layout (verbatim bytes). Without this
-                // arm the column decoded to NULL for every row — and because
-                // MergeCursor also drives compaction rewrites, the NULLs then
-                // REPLACED the data permanently.
+                // arm the column decoded to NULL for every row.
                 match seg.sst.read_binary(ci) {
                     Ok(seg_data) => ColData::Text(seg_data),
                     Err(_) => ColData::Opaque,
