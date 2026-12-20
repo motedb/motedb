@@ -263,7 +263,9 @@ jobs:
       # 删索引、Rust API 建的索引、SELECT * 配 MATCH、空间列逐行读、公开 API 的
       # 时间范围 / 批量扫描 / for_each、全文索引体积、配置、列索引计划、写缓冲、
       # 崩溃之后的索引文件、TIMESTAMP 字面量、列索引与表的一致性、读不出来的列、
-      # 段文件损坏等），本机再多约 9 分钟。
+      # 段文件损坏等），本机再多约 9 分钟。0.18.8 起再带上 8 个：文本列的偏移表、
+      # 严格扫描、段文件校验和、doctor 逐块核对、文件不在的段的了结、全文索引的
+      # 分词器（含降级场景）、被拒绝的写不留痕迹。
       - name: regression matrix with the vectorized executor off (MOTE_VEC=off)
         if: matrix.os == 'ubuntu-latest'
         env:
@@ -339,6 +341,14 @@ jobs:
             --test test_column_index_integrity \
             --test test_unreadable_column \
             --test test_segment_file_damage \
+            --test test_text_offset_table \
+            --test test_strict_row_scan \
+            --test test_segment_checksums \
+            --test test_doctor_verify_segments \
+            --test test_missing_segment_settlement \
+            --test test_text_index_tokenizer \
+            --test test_text_index_tokenizer_downgrade \
+            --test test_refused_write_leaves_nothing \
             -- --test-threads=1
       - name: diagnostics (per-binary pass → step summary + annotations)
         if: failure()

@@ -130,9 +130,51 @@ USING TOKENIZER ngram(2);
 ```
 
 Available options:
-- `whitespace` (default)
-- `ngram(n)`
-- `jieba` (requires plugin enabled)
+- `ngram(n)`, 1 ≤ n ≤ 16: overlapping n-grams — a `MATCH` finds a substring
+- `whitespace`: runs of letters and digits are tokens
+- without the clause: the default tokenizer — CJK text with Jieba (with the
+  `tokenizer-jieba` feature, on by default), everything else the way
+  `whitespace` does it
+
+Any other name is an error (`Unknown tokenizer '…' (whitespace | ngram(n))`).
+The same choice is open to the API:
+`db.create_text_index_with_tokenizer("articles_content", Some(("ngram".into(), Some(2))))?`.
+
+The tokenizer is part of the index: it is stored beside the postings
+(`indexes/<name>.tokenizer`) and every `open()` loads the index with it, as
+does every rebuild at `open()` — after a crash, or when the index is behind
+its table. Rows written later are indexed with it and `MATCH` tokenizes the
+query with it, for as long as the index exists.
+
+Before 0.18.8 the tokenizer existed for the run that created the index. After
+a reopen the index was loaded with the default tokenizer whatever it had been
+built with, and so was every index rebuilt at `open()` — after a crash, or
+when the index was behind its table: the postings were still cut by
+`ngram(2)` while the query and the rows written since were cut by the default
+tokenizer. On a table holding Chinese text, `CREATE TEXT INDEX … USING
+TOKENIZER ngram(2)`: a `MATCH` for a term of it returned its row before a
+reopen and nothing after it; a row written after the reopen was the only one
+such a `MATCH` found. The Rust `create_text_index_with_tokenizer` behaved the
+same way. Regression: `tests/test_text_index_tokenizer.rs`.
+
+**Upgrading.** An index made by 0.18.7 or an earlier release carries no record
+of its tokenizer, and 0.18.8 cannot tell which one it was made with: it is
+loaded with the default tokenizer, as those releases loaded it after every
+reopen. 0.18.7 also stamped every index as made with the default tokenizer
+and rebuilt some of them that way; an index that says so is built again at
+the first `open()` under 0.18.8 with its own tokenizer (a downgrade followed
+by an upgrade puts it right by itself — regression:
+`tests/test_text_index_tokenizer_downgrade.rs`). To have an index work in the
+tokenizer it was created with before 0.18.8, drop it and create it again:
+
+```sql
+DROP INDEX articles_content;
+CREATE TEXT INDEX articles_content ON articles(content) USING TOKENIZER ngram(2);
+```
+
+A tokenizer of your own takes part in this by saying what it is
+(`Tokenizer::spec`); one that does not is not recorded, and its index is
+loaded with the default tokenizer after a reopen.
 
 ## Performance Metrics
 

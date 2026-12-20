@@ -1,5 +1,261 @@
 # Changelog
 
+## [0.18.8] — 开发中
+
+### 🔴 段文件的载荷带校验和: 长度对得上的垃圾不再当值读出来
+
+0.18.7 及以前, 段文件里只有头部、页脚和列索引有人核对。一列的字节改成别的、总长不变,
+读出来就是垃圾值, 没有任何报错: 一个字节的位翻转把 `'row-200150-xxxxxx'` 读成
+`'sow-200150-xxxxxx'`, 把一个整数读成另一个整数。`doctor()` 全 PASS。
+
+修复（`src/storage/lsm/columnar.rs`、`src/storage/col_segment/`、`src/database/doctor.rs`）:
+
+- 文件格式: 每 4 KiB 一个 xxh3-64（种子是块号）, 存在行号表和页脚之间的尾表里（文件的
+  0.2%）; 头部字节 142 说这个文件有尾表。0.18.7 的读写器照常打开、往里写这样的库（字节
+  142 对它是保留的）
+- 不超过 8 MiB 的段打开时整个读进内存: 整个文件对一遍, 有一块不对这个段就打不开 —— 与
+  0.18.7 的"打不开的段"同一套处理（表不收新行, 合并、建索引拒绝, `doctor()` 报 FAIL）
+- 更大的段按需读: 读到哪一块核对到哪一块, 每块每进程一次。列的字节坏了: 字节落在坏块里
+  的行读不出来, 其余的行、其余的列照常 —— 点读、整列扫描、聚合、过滤给同一批行。未压缩的
+  定长列和文本列按块, compact 模式里分页 zstd 的定长列按页; 整列一个压缩帧的列解不到
+  一半, 整列读不出来。行号表的键坏了更糟: 这一段的行放不回去, 从表里摘掉, 正在读它的那条
+  语句报错
+- 发现了坏块的段记成损坏的: 表不收新行, 忘记行的合并、建索引、往下写的 `UPDATE` 报错;
+  文件一个字节不动, 修好放回去重开即恢复
+- 文件对不上自己的: 说有尾表而长度对不上、说没有而行号表后面还有字节（标记丢了）、头部
+  字节 142 是别的值 —— 都打不开。0.18.8 之前写的文件照旧读, 不核对, 下一次合并时带上
+  校验和
+- 往下写的路径一律严格: 合并、建索引、`UPDATE` 的扫描读不出一个值就停, 读出来的 `NULL`
+  不往下写。读不出来的列不再让后面的列串位（此前 `INSERT … SELECT` 报"列数不对"）;
+  `INSERT … SELECT` 不再从一张已知损坏的表里把 `NULL` 抄走
+- `doctor()` 新增 `table.<表>.checksums`: 每个文件都有校验和是 PASS, 0.18.8 之前写的
+  文件报 WARN 并点名。新增 `doctor_with_options(DoctorOptions {
+  verify_segment_files: true })`, 把每个段文件逐块对一遍, 核出来的与读出来的同样处理;
+  `motedb-cli doctor <path> --verify-segments`
+- 全量矩阵在关闭向量化执行器的模式下（`MOTE_VEC=off`）跑出两处漏掉的, 已修（这一节的
+  套件此前只在开启模式下跑过）:
+  - 老执行器的整表扫描（`store.scan()` → `MergeCursor`）还在用严格的读法: 列里有一个
+    坏块, 整列都是 NULL —— `WHERE n IS NULL` 给出全表 40 万行（开启模式下是坏块盖到的
+    513 行）, `id BETWEEN 299580 AND 299586` 的 7 行里 `n` 全是 NULL。改成逐行的宽松读法
+  - 表的行数计数器: 开库播种时跳过了键读不出来的段（得 10）, 这个段随后被摘掉时又被减了
+    一次它的行数（10 − 400000 → 0）。关闭模式下 `SELECT COUNT(*) FROM t` 说 0, 而同一
+    张表 `SELECT id FROM t` 给 10 行; 开启模式下计数器同样错, 只是 `COUNT(*)` 不读它
+- 新增 `ColumnarSSTable::{damage_reason, keys_damaged, has_checksums,
+  verify_checksums}`、`FixedSegment::{is_unreadable, unreadable_rows}`、
+  `Segment::try_find_row_by_key`
+- 新依赖 `xxhash-rust` 0.8.21（BSL-1.0, 加进 cargo-deny 的许可清单）
+
+行为变化: 盘上被改过字节的段文件不再"读出另一个值", 而是打不开（小段）或坏块盖到的行
+读不出来（大段）, 且这张表从此不收新行, 直到把好的文件放回去。`doctor()` 多一项
+`table.<表>.checksums`: 升级后的第一次打开, 之前写的每个文件都报 WARN。
+
+性能（release; v0.18.7 源码与本版各编一个二进制, 交替跑, 取最小）: 开库 25.8 → 24.4 ms
+（2 段 20 MB, 整文件核对）; 写 40 万行 + checkpoint 1938 / 178 → 1942 / 179 ms; 按需读的
+大段首次整列扫描 49.4 → 49.7 ms; 大段上 2 万次点读 14.5 → 15.0 ms（+15 ns/次）。文件大
+0.195%。
+
+回归（都在已发布的 0.18.7 源码上复现）: `tests/test_segment_checksums.rs` 8 条全失败
+（0/8; 两种执行器模式下各 8/8, 关闭模式下曾 3 条失败）; `tests/test_doctor_verify_segments.rs`
+4 条（新 API, 0.18.7 上编不过）;
+`tests/test_strict_row_scan.rs` 再加 1 条。此前直接改段文件字节的四个损伤套件改成先把
+文件改回 0.18.7 的样子（`tests/common/mod.rs`）—— 带校验和的文件一改字节整段打不开,
+测不到那些路径。
+
+### 🔴 文本列的偏移表没有逐项校验: 载荷总长对但偏移乱了, 读到同列别处的字节或 NULL
+
+文本 / BLOB 列的载荷是 `[标志][空值位图][偏移 u32 × (行数 + 1)][字节]`。0.18.7 及以前读的
+时候只看载荷的总长: 偏移倒着走的行读成空串, 越过字节区的读成别的行的字节或 `NULL`, 走
+原始偏移表的扫描路径在切片上 panic。
+
+修复（`src/storage/lsm/columnar.rs`、`src/storage/col_segment/segment.rs`、
+`src/database/crud.rs`）:
+
+- 解码时整表核对（写入端保证的四件事: 从 0 开始、到字节区的末尾结束、没有一项越界、相邻
+  两项不倒着走; TEXT 列再核对每一项落在字符边界上、每一行是 UTF-8）。犯了边界的那一项是
+  自己错了, 用到它的两行读不出来; 倒着走的两项说不清, 三行; 整段坏字节落在一行之内的只算
+  这一行。只对 TEXT / BLOB 列核对 —— 向量、空间列有自己的布局
+- 用到坏条目的行读不出来: `SELECT` 里是 `NULL`, 与"这一格就是 `NULL`"的健康表回答相同
+  （同一条 SQL 在两张表上逐条对比）; 点读先问整张表再信一对偏移; 大段上第一次读时把偏移表
+  读进来验一遍; `get_str_fast` 对坏行给空串, 不切片
+- 发现了这样一列, 这一段记成损坏的（与 0.18.7 的"打不开的段"同一套处理）: `doctor()` 报
+  FAIL, 表不收新行, 合并、建索引拒绝, 文件一个字节不动
+- 扫描分两条: `scan_table_rows_streaming` / `_batched` 照旧宽松（只读的 `SELECT`）; 新增
+  `_strict` 两个 —— 读不出来的值是 `Err`。往下写的调用方改走它: `UPDATE` 的扫描、建向量 /
+  空间 / 列 / 全文索引的扫描、数据集导出与删除。`INSERT … SELECT` 的 `SELECT`、`UPDATE`
+  按行号取回旧行走的仍是只读路径: 读完对一句"读的过程中有没有段被发现损坏", 有就报错 ——
+  此前 `NULL` 就这么写进了另一张表 / 写回了表
+- 新增 `TextSegment::{is_unreadable, unreadable_rows}`
+
+回归（0.18.7 源码上 7 条全失败）: `tests/test_text_offset_table.rs`（倒着走、末项越界、
+中间越界、合并与建索引、大段上的点读、与健康表逐条对比、往下写的四条路径）;
+`tests/test_strict_row_scan.rs`（新 API, 0.18.7 上编不过）; lib 单测 5 条（含 BLOB 列 ——
+默认压缩存, 集成测试改不到它的偏移表）。
+
+### 🔴 "文件不在的段"有了结方式: `ALTER TABLE t FORGET MISSING SEGMENTS`
+
+清单里有、文件不在的段, 0.18.7 只能如实报告: 每次打开一条警告, `doctor()` 一直是 FAIL,
+共享只读打开一直拒绝 —— 除了重建这张表, 没有办法让这一项消失。0.18.7 的文档给的出路是
+"关库、删掉文件", 那只换了一条报错。其间表照常读写: 丢失的行里有的主键可以再插一次, 文件
+放回来之后原来那一行被顶掉; 索引里那些行的条目还在。
+
+修复（`src/storage/col_segment/manifest.rs`、`src/storage/col_segment/store.rs`、
+`src/database/table.rs`、`src/sql/`、`src/database/doctor.rs`）:
+
+- `ALTER TABLE t FORGET MISSING SEGMENTS`（Rust: `db.forget_missing_segments("t")`, 返回
+  了结的段号, 从小到大）。它只写清单, 不删、不改任何文件: 那些段从此算丢了, 它们的行不再
+  是这张表的。之后 `doctor()` 不再报它们, 共享只读打开照常, 表照常读写
+- 表上的索引从剩下的行重建 —— 列、全文（保留它自己的分词器）、向量、空间: 丢掉的行在
+  索引里的条目不再回答
+- 了结之后放回来的旧文件不会被领养, 也不会被删: `doctor()` 新增 `table.<表>.given_up`
+  （WARN）, 把它删掉就行。段号不复用: 之后写出来的段不拿了结掉的段的号
+- 没有了结之前表不收新行 —— 与"文件在但打不开"一样: `INSERT` / `UPDATE` / `DELETE`、
+  四种 `CREATE INDEX`、`VACUUM` 报错, 点名文件和两条出路（把文件放回去重开, 或者这条
+  语句）; 共享只读打开的报错同样。0.18.7 上这样的表照常收新行
+- `ALTER TABLE … ADD COLUMN` 同样报错。这一句此前只是"把老段重写成新宽度"的那一次合并在
+  说: 表里一段都没加载（盘上唯一的那段文件不在）就没有合并, 0.18.7 上语句成功, 文件放回来
+  之后那些行的新列是 `NULL` 而不是默认值（`NOT NULL DEFAULT 7` 的列里）。打不开的段是同一
+  个洞 —— 0.18.7 的拒绝也只来自那次合并: 盘上唯一的一段打不开, `ADD COLUMN` 照常成功。现在
+  加列之前先问, 与别的写是同一句话; 登记项不动
+- 清单压缩之后了结的段号还在（压缩时按 `AddSegment` + 一条 `GcCompleted` 重发, 排在活着
+  的段之前）; 只读打开、严格清理打开都认得它们
+- 文件在但打不开的段不归它管（修好放回去, 或者先删掉文件、重开、再了结）; 表里没有文件
+  不在的段时语句说"没有什么可了结", 什么也不动; 不能在事务里跑。文件在库开着的时候放
+  回来: 不加载, 也不了结 —— 语句说出来, 关库重开才加载
+- 「文件在但打不开」的报错和 `doctor()` 的说法跟着改齐: 出路是"修好放回去", 或者"删掉
+  文件、重开、用这条语句了结" —— 0.18.7 说的 "removed to give them up" 少了一步
+
+行为变化: 有一段文件不在的表从"照常读写"变成只读, 直到了结。0.18.7 上已经处于这种状态
+的库, 升级后第一次写这张表就会看到这个错误。被拒绝的写不留痕迹（下一节）。
+
+升级 / 降级: 了结过的库用 0.18.7 打开, 它看到的还是"这一段文件不在"（它不认识了结这
+回事）: 每次打开 `doctor()` 报 FAIL, 表照常读写, 不崩。了结之后不要在 0.18.7 的进程开着
+库的时候把文件放回去 —— 0.18.7 会把它收进来。主键不是整数的表, 被了结的行的行号在重开
+之后可能被新行用掉。
+
+回归（0.18.7 源码上 1 通过 / 14 失败 —— 语句解析不了）: `tests/test_missing_segment_settlement.rs`
+15 条:
+
+- `a_forgotten_missing_segment_ends_the_report_and_the_table_is_whole_again`（0.18.7 把
+  同一个文件列了两遍）
+- `a_segment_file_put_back_after_it_was_forgotten_is_not_adopted`、
+  `forgetting_leaves_a_segment_that_cannot_be_opened_alone`、
+  `forgetting_a_table_with_no_missing_segment_changes_nothing`、
+  `forgetting_names_a_table_and_runs_outside_transactions`
+- `a_table_with_a_missing_segment_takes_no_new_rows_until_it_is_settled`（0.18.7:
+  "INSERT of a key that lives in the missing segment was accepted"）
+- `add_column_is_refused_while_a_segment_is_missing_whether_or_not_another_one_is_loaded`
+  （0.18.7: "ADD COLUMN ran on a table with a missing segment"）
+- `after_a_refused_insert_the_key_is_free_once_the_segment_is_given_up`（0.18.7:
+  "Duplicate primary key"）
+- `a_segment_written_after_forgetting_does_not_take_the_given_up_id`
+- `after_forgetting_an_ngram_text_index_is_rebuilt_in_its_own_tokenizer`、
+  `after_forgetting_vector_and_spatial_indexes_hold_the_rows_that_remain`、
+  `after_forgetting_the_indexes_know_only_the_rows_that_remain`
+- `an_index_does_not_answer_for_a_row_whose_segment_is_missing`（0.18.7: 索引还在回答
+  文件不在的那一段的行）
+- `a_file_that_comes_back_while_the_database_is_open_is_loaded_at_the_next_open`、
+  `a_damaged_segment_is_given_up_once_its_file_is_removed`（打不开的段: 报错里说了结的
+  两步, 照着做得通）
+
+`tests/test_segment_file_damage.rs` 改 1 条（文件被删掉的那一段: 报告到它被了结为止）、加 1 条
+（`add_column_is_refused_when_no_segment_of_the_table_can_be_opened` —— 0.18.7 上那条
+`ADD COLUMN` 照常成功; 这个套件在 0.18.7 源码上 16 通过 / 2 失败）;
+`tests/test_report_s1_regressions.rs` 改 1 条（只剩幽灵文件的表: 清单上那个段的文件被
+测试删掉了, 先了结再写）;
+`tests/test_public_api_semantics.rs` 加 2 条（Rust API 了结并说出段号; 只读打开的库上
+不了结, 文件放回来而未加载时没有什么可了结 —— 新 API, 0.18.7 上编不过）。
+
+### 🔴 被拒绝的写不留痕迹: 此前 WAL 记录已经在日志里
+
+表里有打不开的段时不收新行 —— 0.18.7 加的这条拒绝来得太晚: 写路径先写 WAL、后写段存储,
+段存储那一步才拒绝。语句报了错, WAL 记录已经在日志里:
+
+    INSERT INTO t VALUES (2000, 1, 1, 1)   →  Err（表不收新行）, 不关库退出
+    重新打开: COUNT(*) 多了一行, id = 2000 在表里
+
+这正是那条拒绝要防的事 —— 文件修好放回去, 原来那一行被顶掉。0.18.7 上（310 行的表,
+底段打不开）: 单行 `INSERT` 之后不关库重开 `COUNT(*)` 10 → 11, 多行 `INSERT` → 12, 事务里
+的 `INSERT` → 11; `UPDATE` 报了错而 `a` 已经改成 1, `DELETE` 报了错而行没了。同一次被拒绝
+的 `INSERT` 还把主键预留在缓存里: 同一个主键再插一次, 报的是 "Duplicate primary key",
+不是真实的原因。
+
+修复（`src/database/crud.rs`、`src/database/transaction.rs`）:
+
+- 每条写路径在写 WAL 记录和预留主键之前先问一句这张表收不收新行: 单行 `INSERT`、多行
+  `INSERT`、`UPDATE`、`DELETE`、事务里的 `INSERT`。事务里的 `UPDATE` / `DELETE` 只进
+  缓冲区, 提交时对写到的每张表先问一遍, 再取缓冲区、写 WAL
+- 被拒绝的那一次 `INSERT` 把预留的主键放回去; 多行 `INSERT` 写段失败时把这一批预留的
+  都放回去
+- 这一问不花在每一次写上: 段存储维护一个进程级的计数（有未了结的段的表数）, 为 0 时
+  写路径只读一个原子量, 不去查表的段存储。不留这条快路径时逐条 `INSERT` 每条多 90 ns
+  （`NoSync` 下 +6%）
+- 文件不在的段（本版起同样不收新行）走的是同一条路
+
+残留: 检查之后、段存储自己那一步之前, 一条并发的读恰好发现段坏了 —— 这一条写是在 WAL
+记录之后被拒绝的。窗口是一次写的时间。
+
+性能（release, `NoSync`; 10 万条单行语句, 每轮 7 次取最小; 不带这一条的上一提交与本条各编
+一个二进制, 交替运行 6 轮取中位）: 逐条 `INSERT` 154 → 161 ms, `UPDATE` 156 → 158, `DELETE`
+149 → 153。同一个二进制相邻两次运行的差最大到 8%; 拆开量, 只带"先问一句"（带快路径）的
+那一份对上一提交在 1% 之内。默认持久化下每条语句一次 fsync（这台机器上 3.2 ms 一条）,
+这个差在它的千分之一以下。
+
+回归（0.18.7 源码上 1 通过 / 8 失败 —— 子进程入口空跑）: `tests/test_refused_write_leaves_nothing.rs`:
+
+- `a_refused_single_row_insert_does_not_come_back_after_a_crash`（0.18.7:
+  "row 2000 came back", `COUNT(*)` 11）
+- `a_refused_multi_row_insert_does_not_come_back_after_a_crash`（12）
+- `a_refused_update_does_not_come_back_after_a_crash`（`a = 1`）
+- `a_refused_delete_does_not_come_back_after_a_crash`（`COUNT(*)` 9）
+- `a_refused_transaction_does_not_come_back_after_a_crash`（11）、
+  `a_refused_update_inside_a_transaction_does_not_come_back_after_a_crash`、
+  `a_refused_delete_inside_a_transaction_does_not_come_back_after_a_crash`
+- `a_refused_insert_does_not_keep_its_key_reserved`（0.18.7: "Duplicate primary key"）
+
+### 🔴 全文索引的分词器随索引落盘: `USING TOKENIZER ngram(2)` 的索引重开之后不再按默认分词器查
+
+分词器此前只在建索引的那一次存在。重开时索引按默认分词器加载: 倒排还是原来的分词器切的,
+查询和之后写进来的行按默认分词器切 ——
+
+    CREATE TEXT INDEX zh_content ON zh(content) USING TOKENIZER ngram(2)
+    MATCH(content, '机器人')      重开前 [1]     重开后 []
+    （重开后再写一行 '机器人视觉', 同一个查询只返回新的一行）
+
+打开时按表重建索引的两条路（WAL 里有要重放的行、索引里的文档数和表的行数对不上）重建出来
+的也是默认分词器的索引。Rust 的 `create_text_index_with_tokenizer` 一路。
+
+修复（`src/index/text_types.rs`、`src/index/text_fts.rs`、`src/database/indexes/text.rs`）:
+
+- `TokenizerSpec`（auto / whitespace / ngram(n)）: 内置分词器说得出来自己是谁
+  （`Tokenizer::spec`）; 索引目录旁边一个文件记着它（`indexes/{name}.tokenizer`）, 不在
+  目录里 —— 0.18.7 的进程重建索引时删的是目录, 记录得留下来
+- `TextFTSIndex::open` 照记录加载, 不写任何东西（只读打开不变更目录）; `with_spec` /
+  `reset` / `replace` 是新建和重建; 对着一个说"我是 ngram(2)"的索引用别的分词器打开是
+  错误, 不是悄悄换掉
+- 索引元数据里的印记按分词器区分（默认分词器的印记不变）。0.18.7 给每一个索引盖的都是
+  默认分词器的印记 —— 0.18.8 打开时见到它, 就按索引自己的分词器从表重建: 降级用过再
+  升级, 自定义分词器的索引自己回来
+- `Database::create_text_index_with_tokenizer`（此前只有引擎 `MoteDB` 上有, 而它上面
+  没有 SQL）
+
+行为变化: 0.18.7 及更早建的 `USING TOKENIZER` 索引没有记下分词器, 无从知道 —— 升级后
+照旧按默认分词器读（和那些版本重开时一样）; 要它按原来的分词器工作, `DROP INDEX` 再建
+一次。
+
+回归（0.18.7 源码上 1 通过 / 5 失败 —— 子进程入口空跑）: `tests/test_text_index_tokenizer.rs`
+6 条（ngram / whitespace 重开、重放行的重建、不干净关闭的重建、Rust API）;
+`tests/test_text_index_tokenizer_downgrade.rs` 2 条（0.18.8 写的库 → v0.18.7 读写一遍 →
+0.18.8 回来, `indexes/` 里没有杂物）; `tests/test_public_api_semantics.rs` 加 1 条。
+
+### 其它
+
+- 文档: `docs/05-transactions.md`（打不开的段、文件不在的段、校验和、文本偏移四节）、
+  `docs/14-api-reference.md`（`doctor_with_options`、`forget_missing_segments`、
+  `create_text_index_with_tokenizer`）、`docs/09-text-index.md`（分词器配置）、
+  `docs/03-sql-operations.md`（`ALTER TABLE … FORGET MISSING SEGMENTS`）、
+  `docs/16-faq.md`、`README.md`
+- 关闭模式的回归矩阵（`MOTE_VEC=off`）+8 个套件
+
 ## [0.18.7] — 2026-12-18
 
 ### 🔴 打不开的段文件: 行无声地消失, 表照常读写

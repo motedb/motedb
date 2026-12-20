@@ -98,10 +98,14 @@ db.query("SELECT COUNT(*) FROM cv WHERE device = 'a'")?;
 ALTER TABLE t ADD COLUMN payload FLOAT DEFAULT 0.0;
 ALTER TABLE t RENAME COLUMN v TO voltage;
 ALTER TABLE t DROP COLUMN payload;
+ALTER TABLE t FORGET MISSING SEGMENTS;
 ```
 
 - `ADD COLUMN`: appends at the end of the visible column list (positions of
-  existing columns never move).
+  existing columns never move). The table's segments are written again so
+  that every row gets the new column — its `DEFAULT` where there is one — so
+  on a table with a segment that cannot be opened or is missing it fails like
+  every other write (see [Transactions](./05-transactions.md)).
 - `RENAME COLUMN`: pure schema-level rename (columns are stored by
   position). Columns with indexes are rejected for now (index naming is
   `table_col`; cascade is future work).
@@ -111,6 +115,22 @@ ALTER TABLE t DROP COLUMN payload;
   segments store columns positionally. Guards: primary key, NOT NULL
   without DEFAULT, and indexed columns are rejected. Physical reclamation
   is deferred to a future vacuum variant.
+- `FORGET MISSING SEGMENTS` (v0.18.8): gives up the segments of `t` that the
+  manifest lists and whose files are not in the table's directory. Until
+  they are settled — this way, or by putting the files back and reopening —
+  such a table takes no new rows: `INSERT`, `UPDATE`, `DELETE`, the four
+  `CREATE … INDEX` statements, `ALTER TABLE … ADD COLUMN` and `VACUUM` on it
+  fail naming the file and this statement. It writes the manifest and nothing
+  else: those rows are
+  gone for good, `doctor()` stops reporting them, and the table's indexes
+  are built again from the rows that remain. It does not run inside a
+  transaction, and it is not for a segment whose file is there and does not
+  open (restore that file, or delete it, reopen and run it). A file that
+  comes back for a given-up segment is not read; remove it. A file put back
+  while the database is open is not loaded either — the statement says so;
+  close and open the database to load it. The statement returns a message
+  naming the segments it gave up, or that there was nothing to forget. See
+  [Transactions](./05-transactions.md#a-segment-file-that-is-missing).
 
 ### Supported Data Types
 

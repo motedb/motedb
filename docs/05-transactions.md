@@ -216,13 +216,30 @@ otherwise:
 - while it exists the table takes no new rows: `INSERT`, `UPDATE` and `DELETE`
   on it fail with `table 't': segment 0000000012.sst cannot be opened (…) —
   its rows are not loaded, and a write would leave them out until the file is
-  restored, or removed to give them up`. `CREATE INDEX`,
+  restored, or removed and given up with ALTER TABLE t FORGET MISSING
+  SEGMENTS`. `CREATE INDEX`,
   `CREATE VECTOR INDEX`, `CREATE TEXT INDEX`, `CREATE SPATIAL INDEX`,
   `ALTER TABLE … ADD COLUMN` and `VACUUM` fail the same way, and an index
   whose build was refused leaves nothing behind — not in memory, not on disk —
   so it can be created once the file is back. A checkpoint and a query still
   fold the tail segments — that merge keeps its tombstones and forgets
   nothing — and skip the one that would rewrite the table.
+- a write that is refused leaves nothing behind: the table is asked before
+  the WAL record is written and before a primary key is reserved, so the
+  statement's error is the whole of it. Before 0.18.8 the refusal came from
+  the segment store, after the WAL record: the statement returned the error
+  and the row came back at the next `open()` — `COUNT(*)` had grown by one per
+  refused `INSERT`, an `UPDATE` or `DELETE` that had reported the error had
+  taken effect — and a second `INSERT` of the same key failed with `Duplicate
+  primary key` instead of the real reason. Regression:
+  `tests/test_refused_write_leaves_nothing.rs`
+- `ALTER TABLE … ADD COLUMN` is asked first, before anything is touched, like
+  every other write. Until 0.18.8 only the rewrite of the loaded segments said
+  no: on a table none of whose segments was loaded — the one file on disk is
+  the damaged one — there was nothing to rewrite and the column went in, and
+  the rows of the restored file never got its `DEFAULT` (`NULL`, in a `NOT
+  NULL` column). Regression: `tests/test_segment_file_damage.rs`,
+  `tests/test_missing_segment_settlement.rs`
 
 What went wrong before, on 0.18.6, when the table kept taking writes: an
 `INSERT` of a primary key that lives in the damaged file was accepted — the
@@ -236,13 +253,10 @@ without the rows of that file and look complete.
 
 To repair: close the database and put the file back from a backup — a good
 copy of that same file. The next `open()` loads it and the table takes writes
-again. To give the rows up: close the database and delete the file. From then
-on `doctor()` reports it on every `open()` (`FAIL`, `… are in the manifest but
-missing`) and a shared read-only open refuses the database; the table itself
-reads and writes as before. Do not put that file back afterwards — a row
-written since may hold the same key as one of its rows. Rows committed before
-the damage and still in the WAL are written to the table when the database is
-opened, as always.
+again. To give the rows up: close the database, delete the file, open the
+database and run `ALTER TABLE t FORGET MISSING SEGMENTS` (next section). Rows
+committed before the damage and still in the WAL are written to the table
+when the database is opened, as always.
 
 Before 0.18.7 such a file was skipped without a word: the table looked
 smaller, `doctor()` passed, writes and `ALTER TABLE` went through as above, a
@@ -250,7 +264,9 @@ header with too many columns crashed the process at `open()`, and `DROP
 TABLE` left the file in the directory. Regression:
 `tests/test_segment_file_damage.rs`.
 
-The same suite covers the bytes inside a segment that does open:
+`tests/test_segment_file_damage.rs` also covers the bytes inside a segment
+written before 0.18.8 that does open (such a file carries no checksums; see
+[Checksums](#checksums) for the others):
 
 - a column whose compressed bytes do not decompress is a column that cannot be
   read: `NULL` to a `SELECT`, an error from a merge (`… its bytes are flagged 2
@@ -261,6 +277,124 @@ The same suite covers the bytes inside a segment that does open:
 - a vector column whose stored dimension does not fit its bytes is reported
   (`the vector column 'emb' of table 'v' cannot be read: …`) instead of the
   segment being skipped and the query returning no rows
+
+### A segment file that is missing
+
+A segment the manifest lists whose file is not in the directory is reported
+the same way — a warning at `open()`, `table.<name>.segments` as `FAIL` (`… is
+in the manifest but missing`) — and, since 0.18.8, the table takes no new rows
+until it is settled, for the same reason as above: the missing rows may hold
+the key of a new row, and a merge, an index build or `ALTER TABLE … ADD
+COLUMN` would be done without them and look complete. `INSERT`, `UPDATE`,
+`DELETE`, the four `CREATE … INDEX` statements, `ALTER TABLE … ADD COLUMN`
+and `VACUUM` on it fail naming the file and the statement that settles it.
+There are two ways out:
+
+- put the file back — a good copy of that same file — and reopen the
+  database. Its rows are back, the `FAIL` is gone, nothing else changed
+- give the rows up: `ALTER TABLE t FORGET MISSING SEGMENTS`. It writes the
+  manifest and nothing else — no file is written, removed or renamed — and the
+  segment is no longer part of the table: its rows are gone for good,
+  `doctor()` no longer reports it, a shared read-only open works again and
+  the table takes writes. Every index of the table — column, full-text,
+  vector, spatial — is then built again from the rows that remain, so nothing
+  in an index answers for a row that is gone; a full-text index keeps its
+  tokenizer. In Rust: `db.forget_missing_segments("t")`, which returns the
+  ids of the segments it gave up
+
+On a table with nothing missing the statement says so and changes nothing. It
+does not run inside a transaction, and it is not for a segment whose file is
+there and does not open — restore that file, or delete it, reopen and settle
+(the errors of such a table say both). A file put back while the database is
+open is not loaded: the segment is still missing to that process, the
+statement has nothing to give up and says to close and open the database.
+
+Once a segment has been given up its file must not come back: a row written
+since may hold the same key as one of its rows. A file that does come back is
+not adopted — it is never read and the database never deletes it — and
+`doctor()` reports it as `table.<t>.given_up` (`WARN`): remove it. The given-up
+segment's id is not used again.
+
+Before 0.18.8 there was no way to settle. 0.18.7 reported the file and
+nothing more: the table kept taking writes — an `INSERT` of a primary key
+that lived in the missing file was accepted, and once the file was put back
+the new row had taken the old one's place, with no error — `doctor()` failed
+on every `open()` and a shared read-only open refused the database for good;
+"close it and delete the file", which the documentation of 0.18.7 gave as the
+way to give the rows up, changed nothing but the message. `ALTER TABLE … ADD
+COLUMN … DEFAULT` went through on a table none of whose segments was loaded:
+once the file was back its rows read `NULL` in the new column instead of the
+default. Regression: `tests/test_missing_segment_settlement.rs`.
+
+A database that has been settled this way is read by 0.18.7 as it read any
+database with a missing file: that release lists the segment as missing
+(`FAIL` on every `open()`) and reads and writes the table as before. Do not
+put the file back while a 0.18.7 process has the database open — that release
+takes it in.
+
+### Checksums
+
+Since 0.18.8 every segment file carries a checksum per 4 KiB block (xxh3-64,
+seeded with the block number), in a trailer between the row map and the
+footer; header byte 142 says the file has one. 0.18.7 opens such a database,
+reads it and writes into it as before — the byte is reserved to it. A file
+written before 0.18.8 is read as it is, unchecked, and gets checksums the
+next time it is merged.
+
+Before 0.18.8 only the header, the footer and the column index of a segment
+file were looked at. One byte changed in a column, the length the same, and
+the value came back as another value with no error: a flipped bit read
+`'row-200150-xxxxxx'` as `'sow-200150-xxxxxx'` and one integer as another.
+Regression: `tests/test_segment_checksums.rs`,
+`tests/test_doctor_verify_segments.rs`.
+
+- a segment up to 8 MiB is read whole at `open()` and checked whole: one bad
+  block and it does not open — handled as above
+- a larger segment is read as needed, and each block is checked the first
+  time it is read. A bad block blanks the values whose bytes lie in it —
+  `NULL` to a `SELECT`, the same rows whether the column is read by a point
+  read, a column scan, an aggregate or a filter — and leaves every other
+  value and column as it is. Uncompressed fixed-width and text columns are
+  checked per block, a fixed-width column that compact storage pages with
+  zstd per page; a column compressed as one frame that does not decode
+  halfway is unreadable whole. A bad block among the keys of the row map is
+  worse: the segment's rows cannot be placed, the segment is taken out of the
+  table, and the statement that was reading it fails
+- a segment in which a bad block is found is recorded as damaged: the table
+  takes no new rows, and merges that forget rows, index builds and the
+  `UPDATE`s that write on are refused. The file is not touched — put a good
+  copy back and reopen
+- a file that disagrees with itself about its checksums does not open: it
+  says it has a trailer and the length does not add up, it says it has none
+  and bytes follow the row map, or byte 142 holds another value
+- the paths that write on read strictly — a merge, an index build, the scans
+  behind `UPDATE`, `INSERT … SELECT`, dataset export and delete: a value
+  that cannot be read stops them, and a `NULL` that was read that way is
+  never written on. Before 0.18.8 `INSERT … SELECT` copied such a `NULL` into
+  another table and an `UPDATE` wrote it back
+- `db.doctor()` reports `table.<t>.checksums`: `PASS` when every file of the
+  table carries checksums, `WARN` naming the files written before 0.18.8.
+  `db.doctor_with_options(&DoctorOptions { verify_segment_files: true })`
+  and `motedb-cli doctor <path> --verify-segments` read every block of every
+  file and treat what they find as the read that would have reached it does
+  — a bad block nobody has read yet is found this way; the report names the
+  files it could not check
+
+### Text offsets
+
+The payload of a `TEXT` or `BLOB` column is a flag byte, a null bitmap, one
+`u32` offset per row plus one, then the bytes. Before 0.18.8 only the total
+length of that payload was looked at: an offset that ran backwards read as an
+empty string, an offset past the bytes read as another row's bytes or as
+`NULL`, and a scan over the raw offsets cut the slice and panicked. Now the
+whole offset table is checked when the column is decoded — it starts at 0,
+ends at the end of the bytes, no entry is out of range, neighbours never run
+backwards; for `TEXT` every entry is on a character boundary and every row is
+valid UTF-8 — and a row that uses a bad entry cannot be read: `NULL` to a
+`SELECT`, exactly what a healthy table answers where that cell is `NULL`. A
+segment where such a column is found is recorded as damaged (as above), and
+the strict reads stop at such a row. Regression:
+`tests/test_text_offset_table.rs`, `tests/test_strict_row_scan.rs`.
 
 ### How an index file is rewritten
 

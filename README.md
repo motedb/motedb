@@ -179,7 +179,8 @@ See [`examples/logging.rs`](examples/logging.rs) for a runnable demo.
 
 ## Features
 
-- 🔍 **Operational self-check** — `db.doctor()` / `motedb-cli doctor <path>`: per-item PASS/WARN/FAIL report covering segment files that cannot be opened, table layout, memory budgets, index coverage and integrity, and disk usage.
+- 🔍 **Operational self-check** — `db.doctor()` / `motedb-cli doctor <path>`: per-item PASS/WARN/FAIL report covering segment files that cannot be opened, are damaged or are missing, table layout, memory budgets, index coverage and integrity, and disk usage. `--verify-segments` reads every block of every segment file against its checksum.
+- 🛡 **Checksummed segment files** — every 4 KiB block carries a checksum (v0.18.8); a bad block is reported and blanks only the values it covers instead of coming back as another value. A missing segment file is settled with one statement: `ALTER TABLE t FORGET MISSING SEGMENTS`.
 
 ### Hybrid search (new in v0.13.1)
 

@@ -547,6 +547,42 @@ let results = db.query(
 )?;
 ```
 
+### create_text_index_with_tokenizer
+
+Create a full-text index with a tokenizer of its own — the Rust form of
+`CREATE TEXT INDEX … USING TOKENIZER …`.
+
+```rust
+pub fn create_text_index_with_tokenizer(
+    &self,
+    index_name: &str,
+    tokenizer: Option<(String, Option<usize>)>,
+) -> Result<()>
+```
+
+`Some(("ngram".into(), Some(2)))` is `ngram(2)`, `Some(("whitespace".into(),
+None))` is `whitespace`; `None` is the default tokenizer, as
+`create_text_index`. Everything else is as there.
+
+The tokenizer is stored with the index (`indexes/<name>.tokenizer`): every
+`open()` loads the index with it, and an index that has to be built again at
+`open()` is built again with it. Before 0.18.8 it existed for the one run
+that created the index — after a reopen the index was loaded with the default
+tokenizer, `MATCH` tokenized the query with it, and rows written later were
+indexed with it too, so a `ngram(2)` index answered a `MATCH` with one row
+before a reopen and with none after. An index made by 0.18.7 or an
+earlier release with `USING TOKENIZER` carries no record of its tokenizer and
+is read with the default one, as those releases did after a reopen: drop it
+and create it again to have it work in its own tokenizer. See
+[Text Index](./09-text-index.md#tokenizer-configuration).
+
+**Example**:
+```rust
+db.create_text_index_with_tokenizer("zh_content", Some(("ngram".into(), Some(2))))?;
+
+let results = db.query("SELECT * FROM zh WHERE MATCH(content, '机器人')")?;
+```
+
 Tokenizers and the statement form: [Text Index](./09-text-index.md).
 
 ### create_ioctree_index
@@ -791,6 +827,22 @@ database. `motedb-cli doctor <path>` prints the same report.
 pub fn doctor(&self) -> DoctorReport
 ```
 
+```rust
+/// What `doctor_with_options` does beyond `doctor`.
+pub struct DoctorOptions {
+    /// Read every segment file and check each block against its checksum.
+    pub verify_segment_files: bool,
+}
+
+pub fn doctor_with_options(&self, options: &DoctorOptions) -> DoctorReport
+```
+
+`doctor_with_options` with `verify_segment_files` reads every block of every
+segment file — as many bytes as the tables hold — and treats what it finds as
+the read that would have reached it does; `doctor` reports only what a read
+has already found. `motedb-cli doctor <path> --verify-segments` is the same
+check from the command line.
+
 **Returns**:
 ```rust
 pub struct DoctorReport {
@@ -816,7 +868,9 @@ The checks, by name:
 | Name | Verdict | What it reports |
 |---|---|---|
 | `table.<t>.layout` | WARN above 8 segments | Storage records, segments, unflushed rows of table `t` |
-| `table.<t>.segments` | FAIL | A segment file of table `t` that cannot be opened — the table then takes no new rows — or that the manifest lists but is missing. See [Transactions](./05-transactions.md#a-segment-file-that-cannot-be-opened) |
+| `table.<t>.segments` | FAIL | A segment file of table `t` that cannot be opened or is damaged, or that the manifest lists but is missing — the table then takes no new rows. See [Transactions](./05-transactions.md#a-segment-file-that-cannot-be-opened) |
+| `table.<t>.checksums` | WARN | Segment files of table `t` written before 0.18.8, which carry no checksums; `PASS` when every file has them |
+| `table.<t>.given_up` | WARN | A segment file that is back after its segment was given up with `forget_missing_segments`: it is not part of the table, remove it |
 | `durability.<t>.write_buffer` | WARN | More than 10,000 rows only in the write buffer |
 | `memory.<t>.col_cache` | WARN | The column cache of table `t` near its budget |
 | `index.<name>.coverage` | WARN when behind | Entries of a vector index against the rows of its table |
@@ -825,9 +879,12 @@ The checks, by name:
 | `index.files_integrity` | FAIL / WARN | Rollup of the index file audits |
 | `memory.col_cache_total`, `disk.layout` | PASS | Decoded column cache in use; size of each directory |
 
-A healthy database reports PASS throughout. A value inside a segment that
-cannot be read is not listed: it reads as `NULL`, and `VACUUM` reports it when
-a merge reaches it.
+A healthy database reports PASS throughout. A value inside a segment file
+written before 0.18.8 that cannot be read is not listed: it reads as `NULL`,
+and `VACUUM` reports it when a merge reaches it. A bad block in a file with
+checksums is found by the read that reaches it and is reported from then on
+like a file that cannot be opened; `verify_segment_files` finds it before any
+read does. See [Checksums](./05-transactions.md#checksums).
 
 **Example**:
 ```rust
@@ -835,6 +892,36 @@ let report = db.doctor();
 println!("{}", report.format_text());
 if report.worst() == DoctorStatus::Fail {
     // look at the FAIL lines before writing to the tables they name
+}
+```
+
+### forget_missing_segments
+
+Give up the segments of a table that the manifest lists and whose files are
+missing — the Rust form of `ALTER TABLE t FORGET MISSING SEGMENTS`.
+
+```rust
+pub fn forget_missing_segments(&self, table_name: &str) -> Result<Vec<u64>>
+```
+
+While such a segment is unsettled the table takes no new rows. This writes
+the manifest and nothing else: those segments are no longer part of the
+table, their rows are gone for good, every index of the table is built again
+from the rows that remain, and the table takes writes. Do not put one of the
+files back afterwards. Returns the ids of the segments it gave up, lowest
+first; nothing to give up is an empty `Vec`, so it is safe to call again.
+
+It fails on a database opened read-only and on a table that does not exist.
+It is not for a segment whose file is there and does not open: restore that
+file, or delete it, reopen and call this. A missing segment's file that comes
+back while the database is open is neither loaded nor given up — the call has
+nothing to give up and logs a warning; close and open the database to load
+it.
+
+**Example**:
+```rust
+for id in db.forget_missing_segments("events")? {
+    eprintln!("gave up segment {id} of 'events'");
 }
 ```
 
