@@ -25269,6 +25269,58 @@ impl QueryExecutor {
         }
 
         match stmt.action {
+            // 🔴 0.18.8: the segments the manifest lists whose files are gone are
+            // given up — the manifest says so, nothing else on disk is touched,
+            // the table's indexes are built again from the rows that remain.
+            AlterTableAction::ForgetMissingSegments => {
+                // The table has to exist; its name is in the error when it does not.
+                self.db.get_table_schema(&stmt.table)?;
+                let (given_up, back) = self.db.settle_missing_segments(&stmt.table)?;
+                let files_of = |ids: &[u64]| -> String {
+                    ids.iter()
+                        .map(|id| format!("{id:010}.sst"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                let mut said: Vec<String> = Vec::new();
+                if !given_up.is_empty() {
+                    said.push(format!(
+                        "{} segment{} given up ({}) — {} rows are no longer the table's and its \
+                         indexes were built again from the rows that remain",
+                        given_up.len(),
+                        if given_up.len() == 1 { "" } else { "s" },
+                        files_of(&given_up),
+                        if given_up.len() == 1 { "its" } else { "their" }
+                    ));
+                }
+                // A file that came back while the database was open is not
+                // loaded: the segment is still missing to this process.
+                if !back.is_empty() {
+                    said.push(format!(
+                        "the file{} of segment{} {} back, but {} not loaded — {} came back \
+                         while the database was open; close and open the database to load {}",
+                        if back.len() == 1 { "" } else { "s" },
+                        if back.len() == 1 { "" } else { "s" },
+                        files_of(&back),
+                        if back.len() == 1 {
+                            "it was"
+                        } else {
+                            "they were"
+                        },
+                        if back.len() == 1 { "it" } else { "they" },
+                        if back.len() == 1 { "it" } else { "them" }
+                    ));
+                }
+                let message = if said.is_empty() {
+                    format!(
+                        "Table {}: no segment is missing; nothing to forget",
+                        stmt.table
+                    )
+                } else {
+                    format!("Table {}: {}", stmt.table, said.join("; "))
+                };
+                Ok(QueryResult::Definition { message })
+            }
             AlterTableAction::SetAutoIncrement(new_value) => {
                 // Verify table exists and has AUTO_INCREMENT primary key
                 let schema = self.db.get_table_schema(&stmt.table)?;

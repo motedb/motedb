@@ -466,3 +466,97 @@ fn the_database_wrapper_lets_a_text_index_choose_its_tokenizer() {
     assert_eq!(ids(&db, "器人"), vec![1]);
     db.close().unwrap();
 }
+
+/// 🔴 0.18.8: `Database::forget_missing_segments` —— SQL `ALTER TABLE … FORGET MISSING
+/// SEGMENTS` 的 Rust API（见 `test_missing_segment_settlement`）。
+#[test]
+fn the_rust_api_gives_up_missing_segments_and_says_which() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let db = Database::create(root).unwrap();
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY, a INT)")
+        .unwrap();
+    for id in 0..40 {
+        db.execute(&format!("INSERT INTO t VALUES ({id}, {})", id + 1))
+            .unwrap();
+        if id == 29 {
+            db.checkpoint().unwrap();
+        }
+    }
+    db.close().unwrap();
+    let dir_t = root.join("columnar_ms").join("t");
+    std::fs::remove_file(dir_t.join("0000000002.sst")).unwrap();
+
+    let db = Database::open(root).unwrap();
+    assert!(
+        db.forget_missing_segments("nope")
+            .unwrap_err()
+            .to_string()
+            .contains("'nope'"),
+        "the table's name is in the error"
+    );
+    assert_eq!(db.forget_missing_segments("t").unwrap(), vec![2]);
+    assert_eq!(
+        db.forget_missing_segments("t").unwrap(),
+        Vec::<u64>::new(),
+        "nothing left to give up"
+    );
+    db.execute("INSERT INTO t VALUES (31, 999)").unwrap();
+    assert_eq!(sql(&db, "SELECT * FROM t"), 31);
+    db.close().unwrap();
+}
+
+/// 只读打开的库上不了结（它要写清单）。文件在库开着的时候放回来: 没有什么可了结的 ——
+/// 这一段还没有加载, 关库重开才加载, 行都在。
+#[test]
+fn the_rust_api_gives_up_nothing_on_a_read_only_database_or_a_file_that_came_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let db = Database::create(root).unwrap();
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY, a INT)")
+        .unwrap();
+    for id in 0..40 {
+        db.execute(&format!("INSERT INTO t VALUES ({id}, {})", id + 1))
+            .unwrap();
+        if id == 29 {
+            db.checkpoint().unwrap();
+        }
+    }
+    db.close().unwrap();
+
+    let reader = Database::open_with_config(
+        root,
+        motedb::DBConfig {
+            read_only: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        reader
+            .forget_missing_segments("t")
+            .unwrap_err()
+            .to_string()
+            .contains("read-only"),
+        "a read-only database does not write its manifest"
+    );
+    reader.close().unwrap();
+
+    let tail = root.join("columnar_ms").join("t").join("0000000002.sst");
+    let bytes = std::fs::read(&tail).unwrap();
+    std::fs::remove_file(&tail).unwrap();
+    let db = Database::open(root).unwrap();
+    std::fs::write(&tail, &bytes).unwrap();
+    assert_eq!(
+        db.forget_missing_segments("t").unwrap(),
+        Vec::<u64>::new(),
+        "the file is back but not loaded: nothing is given up"
+    );
+    assert!(db.execute("INSERT INTO t VALUES (31, 999)").is_err());
+    db.close().unwrap();
+
+    let db = Database::open(root).unwrap();
+    assert_eq!(sql(&db, "SELECT * FROM t"), 40);
+    assert_eq!(db.forget_missing_segments("t").unwrap(), Vec::<u64>::new());
+    db.close().unwrap();
+}

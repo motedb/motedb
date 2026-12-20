@@ -286,7 +286,8 @@ impl MoteDB {
                     detail.push_str(&format!(
                         "{} segment file(s) {} damaged — a read found {} not what was written: \
                          {}. The values affected read as NULL; the table takes no new rows and \
-                         VACUUM fails until the file is restored",
+                         VACUUM fails until the file is restored, or removed and given up with \
+                         ALTER TABLE {table} FORGET MISSING SEGMENTS",
                         corrupt.len(),
                         if corrupt.len() == 1 { "is" } else { "are" },
                         if corrupt.len() == 1 {
@@ -308,7 +309,7 @@ impl MoteDB {
                     detail.push_str(&format!(
                         "{} segment file(s) cannot be opened, so their rows are not loaded: {}. \
                          The table takes no new rows and VACUUM fails until each file is restored, \
-                         or removed to give its rows up",
+                         or removed and given up with ALTER TABLE {table} FORGET MISSING SEGMENTS",
                         damaged.len(),
                         list.join("; ")
                     ));
@@ -321,21 +322,51 @@ impl MoteDB {
                         .iter()
                         .map(|s| format!("{:010}.sst", s.id))
                         .collect();
+                    // 🔴 0.18.8: such a table takes no new rows, and the segment can
+                    // be settled.
                     detail.push_str(&format!(
-                        "{} segment file(s) are in the manifest but missing, so their rows \
-                         are not read: {}. The table reads and writes as before; do not put \
-                         the file{} back — a row written since may hold the same key as \
-                         one of {} rows",
+                        "{} segment file(s) {} in the manifest but missing, so {} rows are \
+                         not read: {}. The table takes no new rows and VACUUM fails until each \
+                         file is put back and the database reopened, or each segment is given up \
+                         with ALTER TABLE {table} FORGET MISSING SEGMENTS",
                         missing.len(),
-                        list.join(", "),
-                        if missing.len() == 1 { "" } else { "s" },
-                        if missing.len() == 1 { "its" } else { "their" }
+                        if missing.len() == 1 { "is" } else { "are" },
+                        if missing.len() == 1 { "its" } else { "their" },
+                        list.join(", ")
                     ));
                 }
                 checks.push(DoctorCheck {
                     name: format!("table.{table}.segments"),
                     status: DoctorStatus::Fail,
                     detail,
+                });
+            }
+
+            // 🔴 0.18.8: a file that is back for a segment the table gave up
+            // (`ALTER TABLE … FORGET MISSING SEGMENTS`). It is not the table's
+            // any more: never taken back, never removed by the database.
+            let back = store.given_up_files_back();
+            if !back.is_empty() {
+                let one = back.len() == 1;
+                let list: Vec<String> = back.iter().map(|id| format!("{id:010}.sst")).collect();
+                checks.push(DoctorCheck {
+                    name: format!("table.{table}.given_up"),
+                    status: DoctorStatus::Warn,
+                    detail: format!(
+                        "{} segment file(s) {} back after {} given up: {}. {} not part of the \
+                         table and {} not read; the database leaves {} where {} — remove {} or \
+                         leave {}",
+                        back.len(),
+                        if one { "is" } else { "are" },
+                        if one { "it was" } else { "they were" },
+                        list.join(", "),
+                        if one { "It is" } else { "They are" },
+                        if one { "is" } else { "are" },
+                        if one { "it" } else { "them" },
+                        if one { "it is" } else { "they are" },
+                        if one { "it" } else { "them" },
+                        if one { "it" } else { "them" },
+                    ),
                 });
             }
 

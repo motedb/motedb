@@ -251,6 +251,177 @@ impl MoteDB {
         Ok(())
     }
 
+    /// 🔴 0.18.8: Give up the segments of `table_name` whose files are gone —
+    /// what `ALTER TABLE t FORGET MISSING SEGMENTS` does.
+    ///
+    /// A segment the manifest lists whose file is missing is not settled:
+    /// its rows are not read, and while it is like that the table takes no
+    /// new rows (a primary key that lives in that file would be accepted
+    /// again, and once the file was back the new row would have taken the
+    /// old one's place). It is settled by putting the file back — close the
+    /// database, put it back, open — or by this.
+    ///
+    /// This writes the manifest and nothing else on disk: no file is removed
+    /// or changed. From here on those rows are not the table's, for good: a
+    /// file that turns up under such a segment's id is never taken back. The
+    /// table's indexes are built again from the rows that remain, so no
+    /// index answers for a row that is gone. A segment whose file is there
+    /// but cannot be opened is not touched by it — that one is settled by
+    /// restoring the file, or by removing it and calling this.
+    ///
+    /// Returns the ids given up, lowest first; empty when there was nothing
+    /// to give up (safe to repeat). A file that comes back while the database
+    /// is open is not loaded, and its segment is not given up either: the
+    /// call has nothing to give up, the table goes on taking no new rows, and
+    /// a warning says which file it is — close and open the database to load
+    /// it.
+    ///
+    /// # Example
+    /// ```ignore
+    /// for id in db.forget_missing_segments("events")? {
+    ///     println!("gave up segment {id}");
+    /// }
+    /// ```
+    pub fn forget_missing_segments(&self, table_name: &str) -> Result<Vec<u64>> {
+        Ok(self.settle_missing_segments(table_name)?.0)
+    }
+
+    /// [`Self::forget_missing_segments`] and, besides the ids given up, the
+    /// segments found missing whose file is back after all.
+    pub(crate) fn settle_missing_segments(&self, table_name: &str) -> Result<(Vec<u64>, Vec<u64>)> {
+        ensure_open!(self);
+        if self.read_only {
+            return Err(crate::StorageError::InvalidData(
+                "database is opened read-only — giving up segments writes the manifest; \
+                 open it read-write"
+                    .into(),
+            ));
+        }
+        let schema = self.table_registry.get_table(table_name)?;
+        let store = self.get_or_create_col_segment_store(table_name, schema.col_types())?;
+        // The checkpoint's lock order — every autocommit stripe, then the
+        // write lock — so that no row lands between the manifest record and
+        // the indexes built after it.
+        let _stripes: Vec<parking_lot::MutexGuard<'_, ()>> =
+            self.autocommit_locks.iter().map(|s| s.lock()).collect();
+        let _writers = self.write_lock.lock();
+        let (given_up, back) = store.forget_missing_segments()?;
+        if !back.is_empty() {
+            let files: Vec<String> = back.iter().map(|id| format!("{id:010}.sst")).collect();
+            warn_log!(
+                "[forget] table '{}': the file(s) {} of segment(s) found missing are back; \
+                 they are not loaded — close and open the database to load them",
+                table_name,
+                files.join(", ")
+            );
+        }
+        if !given_up.is_empty() {
+            let files: Vec<String> = given_up.iter().map(|id| format!("{id:010}.sst")).collect();
+            warn_log!(
+                "[forget] table '{}': segment(s) {} given up — their rows are no longer the \
+                 table's; its indexes are built again from the rows that remain",
+                table_name,
+                files.join(", ")
+            );
+            self.rebuild_indexes_of_table(table_name);
+        }
+        Ok((given_up, back))
+    }
+
+    /// 🔴 0.18.8: the indexes of `table_name`, each built again from the rows
+    /// the table has now. Called after segments were given up: every kind of
+    /// index may still hold entries for rows that are no longer the table's,
+    /// and a row written under a row id one of them had would be answered for
+    /// it. One that cannot be built is taken out of service — queries scan
+    /// the table, or error on it — until a rebuild succeeds.
+    fn rebuild_indexes_of_table(&self, table_name: &str) {
+        use crate::database::index_metadata::IndexType;
+        let schema = match self.table_registry.get_table(table_name) {
+            Ok(schema) => schema,
+            Err(_) => return,
+        };
+        let of_table = |kind: IndexType| -> Vec<(String, String)> {
+            self.index_registry
+                .list_by_type(kind)
+                .into_iter()
+                .filter_map(|name| {
+                    let (table, column) = self.index_registry.resolve_index_name(&name)?;
+                    (table == table_name).then_some((name, column))
+                })
+                .collect()
+        };
+
+        for (name, column) in of_table(IndexType::Column) {
+            match self.rebuild_column_index(table_name, &column, &name) {
+                Ok(index) => {
+                    self.publish_column_index(table_name, &column, &name, index);
+                    self.index_registry.clear_stale(&name);
+                }
+                Err(e) => {
+                    // Out of service until it has been built again — the next
+                    // checkpoint tries.
+                    let standard = format!("{table_name}.{column}");
+                    let existing = self
+                        .column_indexes
+                        .get(&name)
+                        .map(|r| Arc::clone(r.value()))
+                        .or_else(|| {
+                            self.column_indexes
+                                .get(&standard)
+                                .map(|r| Arc::clone(r.value()))
+                        });
+                    match existing {
+                        Some(index) => self.column_index_unusable(&index),
+                        None => self.index_registry.mark_stale(&name),
+                    }
+                    warn_log!(
+                        "[forget] column index '{name}': could not be built again ({e}); \
+                         it stays out of service",
+                        e = e
+                    );
+                }
+            }
+        }
+
+        for (name, column) in of_table(IndexType::Text) {
+            let rebuilt = self.reset_text_index(&name).and_then(|()| {
+                let position = schema
+                    .get_column_position(&column)
+                    .ok_or_else(|| crate::StorageError::ColumnNotFound(column.clone()))?;
+                self.backfill_text_index(&name, table_name, position)
+                    .map(|_| ())
+            });
+            if let Err(e) = rebuilt {
+                // Absent, so that `MATCH` on it errors instead of missing rows.
+                self.text_indexes.remove(&name);
+                warn_log!(
+                    "[forget] text index '{name}': could not be built again ({e}); \
+                     it is left absent until the database is reopened",
+                    e = e
+                );
+            }
+        }
+
+        for (name, column) in of_table(IndexType::Vector) {
+            if let Err(e) = self.rebuild_vector_index_from_table(&name, table_name, &column) {
+                warn_log!(
+                    "[forget] vector index '{name}': could not be built again ({e}); \
+                     it is out of the index map, queries scan the table",
+                    e = e
+                );
+            }
+        }
+        for (name, column) in of_table(IndexType::Octree) {
+            if let Err(e) = self.rebuild_ioctree_index_from_table(&name, table_name, &column) {
+                warn_log!(
+                    "[forget] i-Octree index '{name}': could not be built again ({e}); \
+                     it is out of the index map, queries scan the table",
+                    e = e
+                );
+            }
+        }
+    }
+
     /// Get table schema
     ///
     /// # Example

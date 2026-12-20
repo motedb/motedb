@@ -705,10 +705,12 @@ fn a_table_with_a_segment_that_cannot_be_opened_takes_no_new_rows_and_forgets_no
     db.close().unwrap();
 }
 
-/// 放弃那一段的行: 关库、删掉文件、重开。`doctor()` 如实报告清单里还记着它; 表照常
-/// 读写; 清单不再拿它当活的。
+/// 关库、删掉文件、重开: `doctor()` 如实报告清单里还记着它, 表不收新行 —— 丢失的行里可能
+/// 有同样的主键, 0.18.7 上这样的 INSERT 被接受。了结它（0.18.8:
+/// `ALTER TABLE t FORGET MISSING SEGMENTS`, 见 `test_missing_segment_settlement`）之后报告里
+/// 不再有了, 表照常读写。
 #[test]
-fn a_segment_whose_file_is_removed_is_reported_and_the_table_writes_again() {
+fn a_segment_whose_file_is_removed_is_reported_until_it_is_given_up() {
     let dir = TempDir::new().unwrap();
     let root = dir.path();
     two_segment_table(root);
@@ -724,6 +726,16 @@ fn a_segment_whose_file_is_removed_is_reported_and_the_table_writes_again() {
         check.detail
     );
     assert_eq!(scalar(&db, "SELECT COUNT(*) FROM t"), 100);
+    let err = match db.execute("INSERT INTO t VALUES (2000, 1, 1, 1)") {
+        Err(e) => e.to_string(),
+        Ok(_) => panic!("INSERT into a table with a missing segment was accepted"),
+    };
+    assert!(
+        err.contains("0000000001.sst") && err.contains("FORGET MISSING SEGMENTS"),
+        "{err}"
+    );
+    db.execute("ALTER TABLE t FORGET MISSING SEGMENTS").unwrap();
+    assert!(check_of(&db.doctor(), "table.t.segments").is_none());
     db.execute("INSERT INTO t VALUES (2000, 1, 1, 1)").unwrap();
     assert_eq!(scalar(&db, "SELECT COUNT(*) FROM t"), 101);
     assert_eq!(scalar(&db, "SELECT MAX(id) FROM t"), 2000);

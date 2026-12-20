@@ -740,6 +740,11 @@ pub struct ColSegmentStore {
     /// answer "is there one?" without the lock.
     unopenable_segments: Mutex<Vec<UnopenableSegment>>,
     damaged_segment_present: std::sync::atomic::AtomicBool,
+    /// 🔴 0.18.8: whether a segment the manifest lists is missing — the table
+    /// takes no new rows until its file is back or it is given up (see
+    /// [`UnopenableKind::Missing`]). Kept beside `damaged_segment_present`
+    /// so the write paths answer "is there one?" without the lock.
+    missing_segment_present: std::sync::atomic::AtomicBool,
     /// 🔴 0.18.8: the process-wide damage count (`columnar::damage_epoch`) as
     /// of the last look at the segments, and the highest count at which a
     /// damaged segment of this table was noted — a statement compares the two
@@ -811,7 +816,11 @@ pub(crate) enum UnopenableKind {
     /// while it exists the table takes no new rows and no merge forgets
     /// anything, so restoring the file puts everything back.
     Damaged,
-    /// The manifest lists the segment; its file is gone.
+    /// The manifest lists the segment; its file is gone. Its rows may hold
+    /// the same primary key as a row written now, and a merge would forget
+    /// versions it has not read — so, as with a damaged file, the table takes
+    /// no new rows until the file is back (close, put it back, open) or the
+    /// segment is given up (`ALTER TABLE … FORGET MISSING SEGMENTS`).
     Missing,
     /// 🔴 0.18.8: the file opened and is loaded, and a read found that it is
     /// not what was written — text offsets that do not line up with their
@@ -845,34 +854,20 @@ pub(crate) struct UnopenableSegment {
 }
 
 /// 🔴 0.18.8: how many segment stores in this process have a segment that is
-/// not settled — one that cannot be opened, or is damaged. A write path asks
-/// before it touches anything (`MoteDB::refuse_writes_to_table`); while this
-/// is 0 — every table of most databases, for their whole life — that ask is
-/// one load, and the table's store is not looked up. Moved by
-/// `note_unopenable_segment`, `drop_all` and `Drop`, each with the flag it
-/// goes by already changed in the same step.
+/// not settled — one that cannot be opened, is damaged, or is listed with its
+/// file gone. A write path asks before it touches anything
+/// (`MoteDB::refuse_writes_to_table`); while this is 0 — every table of most
+/// databases, for their whole life — that ask is one load, and the table's
+/// store is not looked up. Kept by [`ColSegmentStore::say_what_is_listed`].
 static UNSETTLED_STORES: AtomicUsize = AtomicUsize::new(0);
 
 impl Drop for ColSegmentStore {
     fn drop(&mut self) {
-        // One that still has a damaged segment counts no longer. The usual
+        // One that still has an unsettled segment counts no longer. The usual
         // way out, `drop_all`, clears the notes first and the count with them.
         if self.is_unsettled() {
             UNSETTLED_STORES.fetch_sub(1, Ordering::Release);
         }
-    }
-}
-
-impl ColSegmentStore {
-    /// Whether any table of this process has a segment that is not settled.
-    #[inline]
-    pub(crate) fn any_unsettled_store() -> bool {
-        UNSETTLED_STORES.load(Ordering::Acquire) != 0
-    }
-
-    /// Whether this store has one — what the flag says.
-    fn is_unsettled(&self) -> bool {
-        self.damaged_segment_present.load(Ordering::Acquire)
     }
 }
 
@@ -932,6 +927,7 @@ impl ColSegmentStore {
             gc_filter: parking_lot::RwLock::new(None),
             unopenable_segments: Mutex::new(Vec::new()),
             damaged_segment_present: std::sync::atomic::AtomicBool::new(false),
+            missing_segment_present: std::sync::atomic::AtomicBool::new(false),
             damage_seen_epoch: std::sync::atomic::AtomicU64::new(0),
             damage_noted_epoch: std::sync::atomic::AtomicU64::new(0),
             unplaceable: Mutex::new(None),
@@ -959,6 +955,48 @@ impl ColSegmentStore {
         self.unopenable_segments.lock().clone()
     }
 
+    /// Keep the notes `keep` allows, and say again whether a damaged or a
+    /// missing one is left — what the write paths ask without the lock.
+    fn retain_unopenable_segments(&self, keep: impl Fn(&UnopenableSegment) -> bool) {
+        let mut listed = self.unopenable_segments.lock();
+        listed.retain(|s| keep(s));
+        Self::say_what_is_listed(&listed, self);
+    }
+
+    /// Say again whether a damaged or a missing segment is left — what the
+    /// write paths ask without the lock — and keep the process-wide count
+    /// ([`UNSETTLED_STORES`]) true. Both callers hold the list, so a store's
+    /// "none" and "some" never race with themselves; the count moves first,
+    /// so a write that sees a flag set finds the count set as well.
+    fn say_what_is_listed(listed: &[UnopenableSegment], store: &ColSegmentStore) {
+        let was = store.is_unsettled();
+        let damaged = listed.iter().any(|s| s.kind.is_damage());
+        let missing = listed.iter().any(|s| s.kind == UnopenableKind::Missing);
+        match (was, damaged || missing) {
+            (false, true) => UNSETTLED_STORES.fetch_add(1, Ordering::Release),
+            (true, false) => UNSETTLED_STORES.fetch_sub(1, Ordering::Release),
+            _ => 0,
+        };
+        store
+            .damaged_segment_present
+            .store(damaged, Ordering::Release);
+        store
+            .missing_segment_present
+            .store(missing, Ordering::Release);
+    }
+
+    /// Whether any table of this process has a segment that is not settled.
+    #[inline]
+    pub(crate) fn any_unsettled_store() -> bool {
+        UNSETTLED_STORES.load(Ordering::Acquire) != 0
+    }
+
+    /// Whether this store has one — what the two flags say.
+    fn is_unsettled(&self) -> bool {
+        self.damaged_segment_present.load(Ordering::Acquire)
+            || self.missing_segment_present.load(Ordering::Acquire)
+    }
+
     fn note_unopenable_segment(&self, id: u64, kind: UnopenableKind, reason: &str) {
         let mut listed = self.unopenable_segments.lock();
         if listed.iter().any(|s| s.id == id && s.kind == kind) {
@@ -969,12 +1007,10 @@ impl ColSegmentStore {
             kind,
             reason: reason.to_owned(),
         });
+        Self::say_what_is_listed(&listed, self);
         let now = crate::storage::lsm::columnar::damage_epoch();
         if kind.is_damage() {
-            // 🔴 0.18.8: the store counts from its first damaged segment.
-            if !self.damaged_segment_present.swap(true, Ordering::Release) {
-                UNSETTLED_STORES.fetch_add(1, Ordering::Release);
-            }
+            self.damaged_segment_present.store(true, Ordering::Release);
             self.damage_noted_epoch.fetch_max(now, Ordering::AcqRel);
             let noted = UnopenableSegment {
                 id,
@@ -1090,11 +1126,39 @@ impl ColSegmentStore {
             .cloned()
     }
 
+    /// 🔴 0.18.8: the first segment of the table that is not settled — a
+    /// damaged one, or one the manifest lists whose file is gone. Nothing may
+    /// be written beside either, and no merge may forget anything over
+    /// either: both hold rows nobody has read.
+    pub(crate) fn first_unsettled_segment(&self) -> Option<UnopenableSegment> {
+        self.refresh_segment_damage();
+        if !self.damaged_segment_present.load(Ordering::Acquire)
+            && !self.missing_segment_present.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        self.unopenable_segments
+            .lock()
+            .iter()
+            .find(|s| s.kind.is_damage() || s.kind == UnopenableKind::Missing)
+            .cloned()
+    }
+
+    /// 🔴 0.18.8: how a missing segment is settled, for the errors that stop
+    /// because of one — both ways out, in the reader's words.
+    fn missing_segment_way_out(&self) -> String {
+        format!(
+            "until its file is put back and the database reopened, or the segment is given up \
+             with ALTER TABLE {} FORGET MISSING SEGMENTS",
+            self.table_name
+        )
+    }
+
     /// Why a merge that forgets rows cannot run: it has not read the damaged
     /// segment's versions, so whatever it drops — a tombstone, an old value —
     /// or writes is decided without them, and looks complete.
     fn merge_refusal(&self) -> Option<crate::StorageError> {
-        let s = self.first_damaged_segment()?;
+        let s = self.first_unsettled_segment()?;
         let why = match s.kind {
             UnopenableKind::Corrupt => format!(
                 "segment {:010}.sst is damaged ({}); a merge would copy values that are \
@@ -1105,6 +1169,13 @@ impl ColSegmentStore {
                 "segment {:010}.sst is damaged ({}); rows whose keys cannot be read \
                  cannot be merged",
                 s.id, s.reason
+            ),
+            UnopenableKind::Missing => format!(
+                "segment {:010}.sst is in the manifest but its file is missing ({}); a merge \
+                 reads every older version before it forgets any — the table merges again once \
+                 the file is put back and the database reopened, or the segment is given up \
+                 with ALTER TABLE {} FORGET MISSING SEGMENTS",
+                s.id, s.reason, self.table_name
             ),
             _ => format!(
                 "segment {:010}.sst cannot be opened ({}); a merge reads every \
@@ -1125,29 +1196,65 @@ impl ColSegmentStore {
     /// loaded and read as far as they can be, but a write on top of them — an
     /// UPDATE whose old row holds a value that reads as NULL because it
     /// cannot be read — would put that NULL in place of real data.
+    ///
+    /// 🔴 0.18.8: and for a segment whose file is gone. Its rows are not read
+    /// at all, and a primary key that lives in it is free — until the file
+    /// comes back.
     pub(crate) fn refuse_over_damaged_segment(&self, what: &str) -> Result<()> {
-        let Some(s) = self.first_damaged_segment() else {
+        let Some(s) = self.first_unsettled_segment() else {
             return Ok(());
         };
         Err(crate::StorageError::Corruption(match s.kind {
             UnopenableKind::Unplaceable => format!(
                 "table '{}': segment {:010}.sst is damaged ({}) — its rows cannot be placed \
-                 and are not read; {} would write beside them; the table takes no new rows \
-                 until the file is restored or given up",
-                self.table_name, s.id, s.reason, what
+                 and are not read; {} would write beside them; the table takes no new rows {}",
+                self.table_name,
+                s.id,
+                s.reason,
+                what,
+                self.damaged_segment_way_out()
             ),
             UnopenableKind::Corrupt => format!(
                 "table '{}': segment {:010}.sst is damaged ({}) — {} would write over data \
-                 that cannot be read; the table takes no new rows until the file is restored",
-                self.table_name, s.id, s.reason, what
+                 that cannot be read; the table takes no new rows {}",
+                self.table_name,
+                s.id,
+                s.reason,
+                what,
+                self.damaged_segment_way_out()
+            ),
+            UnopenableKind::Missing => format!(
+                "table '{}': segment {:010}.sst is in the manifest but its file is missing \
+                 ({}); its rows are not read, and {} would write beside them; the table takes \
+                 no new rows {}",
+                self.table_name,
+                s.id,
+                s.reason,
+                what,
+                self.missing_segment_way_out()
             ),
             _ => format!(
                 "table '{}': segment {:010}.sst cannot be opened ({}) — its rows are not \
-                 loaded, and {} would leave them out until the file is restored, or removed \
-                 to give them up",
-                self.table_name, s.id, s.reason, what
+                 loaded, and {} would leave them out {}",
+                self.table_name,
+                s.id,
+                s.reason,
+                what,
+                self.damaged_segment_way_out()
             ),
         }))
+    }
+
+    /// How a segment whose file is there and does not open is settled, for the
+    /// errors that stop because of one. Giving its rows up takes two steps
+    /// since 0.18.8: the file removed, then — once it counts as missing — the
+    /// segment given up.
+    fn damaged_segment_way_out(&self) -> String {
+        format!(
+            "until the file is restored, or removed and given up with ALTER TABLE {} FORGET \
+             MISSING SEGMENTS",
+            self.table_name
+        )
     }
 
     /// 🔴 0.18.7: WAL replay at open applies records that were committed
@@ -1162,8 +1269,11 @@ impl ColSegmentStore {
     /// its WAL record is in comes back at the next open as if it had been
     /// committed (see `MoteDB::refuse_writes_to_table`).
     pub(crate) fn check_writable(&self) -> Result<()> {
-        // One relaxed load on the common path: no damaged segment is known.
-        if !self.damaged_segment_present.load(Ordering::Acquire) {
+        // One relaxed load on the common path: no damaged or missing segment
+        // is known.
+        if !self.damaged_segment_present.load(Ordering::Acquire)
+            && !self.missing_segment_present.load(Ordering::Acquire)
+        {
             // A segment damaged under a read is only known to the segment
             // until someone asks — and this write may be the very UPDATE that
             // just read a value as NULL because it cannot be read.
@@ -1575,11 +1685,7 @@ impl ColSegmentStore {
         }
         // 🔴 0.18.7: a segment file that could not be opened is not in the
         // list above. It goes with the table too.
-        self.unopenable_segments.lock().clear();
-        // 🔴 0.18.8: with its notes the store stops counting.
-        if self.damaged_segment_present.swap(false, Ordering::Release) {
-            UNSETTLED_STORES.fetch_sub(1, Ordering::Release);
-        }
+        self.retain_unopenable_segments(|_| false);
         if let Ok(entries) = std::fs::read_dir(&self.dir) {
             for entry in entries.flatten() {
                 if entry.path().extension().is_some_and(|e| e == "sst") {
@@ -1639,7 +1745,7 @@ impl ColSegmentStore {
             // 🔴 0.18.7: a merge refused because of a damaged segment file
             // would be refused by every query; the warning at recovery and
             // `doctor()` say it once.
-            if !tiered && self.first_damaged_segment().is_none() {
+            if !tiered && self.first_unsettled_segment().is_none() {
                 if let Err(e) = self.force_compact_all() {
                     warn_log!("[Compaction] table '{}': {}", self.table_name, e);
                 }
@@ -6022,9 +6128,11 @@ impl ColSegmentStore {
                 // just found on disk.
                 warn_log!(
                     "[Recovery] table '{}': segment {:010}.sst is in the manifest but its \
-                     file is missing — its rows are not loaded; `doctor()` reports it",
+                     file is missing — its rows are not read and the table takes no new rows \
+                     {}; `doctor()` reports it",
                     self.table_name,
-                    id
+                    id,
+                    self.missing_segment_way_out()
                 );
                 self.note_unopenable_segment(id, UnopenableKind::Missing, "its file is missing");
                 continue;
@@ -6067,6 +6175,11 @@ impl ColSegmentStore {
             }
             loaded.push(Arc::new(seg));
             loaded_ids.push(id);
+            // 🔴 0.18.8: loaded, so whatever was said of this segment earlier
+            // — the store is recovered twice at open, and a file that was
+            // missing or damaged the first time may be there and whole the
+            // second — is off the list.
+            self.retain_unopenable_segments(|s| s.id != id);
         }
         self.segments.store(Arc::new(loaded));
         let _ = loaded_ids; // (kept for crash-recovery debugging)
@@ -6074,6 +6187,13 @@ impl ColSegmentStore {
                             // compaction or already GC'd — their records were durable).
         for &id in &state.ever_seen {
             if !state.active_segments.contains(&id) {
+                // 🔴 0.18.8: not a segment that was given up. Nobody scheduled
+                // its file for deletion — the file was simply gone — so a file
+                // that turns up under its id is not a leftover to remove: it
+                // is left alone, and `doctor()` says it is there.
+                if state.forgotten.contains(&id) {
+                    continue;
+                }
                 // 🔖 Defer to the GC-filter path instead of deleting here:
                 // at construction time the dataset filter isn't installed
                 // yet, and a pinned segment (COMMIT DATASET) retired by an
@@ -6147,14 +6267,17 @@ impl ColSegmentStore {
             return Ok(());
         }
 
-        // 磁盘 .sst 集合
+        // 磁盘 .sst 集合。🔴 0.18.8: 一个给掉了的段的文件回来了 —— 它不是表的一部分
+        // （不会被领养）, 也不是孤儿: 留在原地, `doctor()` 报告它。
         let mut on_disk: Vec<u64> = Vec::new();
         if let Ok(entries) = std::fs::read_dir(&self.dir) {
             for entry in entries.flatten() {
                 if let Some(name) = entry.file_name().to_str() {
                     if name.ends_with(".sst") {
                         if let Ok(id) = name.trim_end_matches(".sst").parse::<u64>() {
-                            on_disk.push(id);
+                            if !state.forgotten.contains(&id) {
+                                on_disk.push(id);
+                            }
                         }
                     }
                 }
@@ -6181,14 +6304,20 @@ impl ColSegmentStore {
                 .collect();
             if orphaned.is_empty() {
                 // 🔴 0.18.7: 不是脏关闭 —— 文件不在了, 以写模式打开也修不回来。
+                // 🔴 0.18.8: 两条出路 —— 放回去, 或者了结它。
+                let files: Vec<String> = missing.iter().map(|id| format!("{id:010}.sst")).collect();
                 return Err(crate::error::StorageError::InvalidData(format!(
-                    "table '{}': the manifest lists segment(s) {missing:?} but {} \
-                     file{} missing, so {} rows are not there to read — the database opens \
-                     read-write and `doctor()` reports it",
+                    "table '{}': the manifest lists segment(s) {} but {} file{} missing, so \
+                     {} rows are not there to read — put {} back, or open the database \
+                     read-write and give {} up with ALTER TABLE {} FORGET MISSING SEGMENTS",
                     self.table_name,
+                    files.join(", "),
                     if missing.len() == 1 { "its" } else { "their" },
                     if missing.len() == 1 { " is" } else { "s are" },
-                    if missing.len() == 1 { "its" } else { "their" }
+                    if missing.len() == 1 { "its" } else { "their" },
+                    if missing.len() == 1 { "it" } else { "them" },
+                    if missing.len() == 1 { "it" } else { "them" },
+                    self.table_name
                 )));
             }
             return Err(crate::error::StorageError::InvalidData(format!(
@@ -6227,8 +6356,17 @@ impl ColSegmentStore {
                 }
             }
         }
-        self.next_segment_id
-            .store(on_disk.last().copied().unwrap_or(0) + 1, Ordering::Relaxed);
+        self.next_segment_id.store(
+            state
+                .ever_seen
+                .iter()
+                .copied()
+                .chain(on_disk.iter().copied())
+                .max()
+                .unwrap_or(0)
+                + 1,
+            Ordering::Relaxed,
+        );
         self.segments.store(Arc::new(loaded));
         // 只读者不 compact、不修复 —— 重叠标记不置位（那会引导后续合并写）。
         Ok(())
@@ -6677,6 +6815,57 @@ impl ColSegmentStore {
             let _ = std::fs::remove_file(p);
         }
         Ok(())
+    }
+
+    /// 🔴 0.18.8: give up the segments the manifest lists whose files are
+    /// gone — `ALTER TABLE … FORGET MISSING SEGMENTS`. From here on their
+    /// rows are not the table's: the manifest says so (one `GcCompleted`
+    /// record, made durable before anything else follows), no file is
+    /// touched, and the table takes new rows again.
+    ///
+    /// Returns the ids given up, and those whose file is back after all: a
+    /// file that reappeared while the database was open is not loaded and not
+    /// given up — closing and opening the database loads it.
+    pub(crate) fn forget_missing_segments(&self) -> Result<(Vec<u64>, Vec<u64>)> {
+        let _guard = self.flush_merge_lock.lock();
+        self.refresh_segment_damage();
+        let (mut gone, mut back) = (Vec::new(), Vec::new());
+        {
+            let listed = self.unopenable_segments.lock();
+            for s in listed.iter().filter(|s| s.kind == UnopenableKind::Missing) {
+                if self.dir.join(format!("{:010}.sst", s.id)).exists() {
+                    back.push(s.id);
+                } else {
+                    gone.push(s.id);
+                }
+            }
+        }
+        if gone.is_empty() {
+            return Ok((gone, back));
+        }
+        {
+            let mut m = self.manifest.lock();
+            m.record_gc(self.table_id, &gone)?;
+            m.sync()?;
+        }
+        let given_up = gone.clone();
+        self.retain_unopenable_segments(|s| {
+            !(s.kind == UnopenableKind::Missing && given_up.contains(&s.id))
+        });
+        Ok((gone, back))
+    }
+
+    /// 🔴 0.18.8: files that are back for segments this table gave up. They
+    /// are not part of the table and are left alone; `doctor()` says they are
+    /// there.
+    pub(crate) fn given_up_files_back(&self) -> Vec<u64> {
+        let state = self.manifest.lock().table_snapshot(self.table_id);
+        state
+            .forgotten
+            .iter()
+            .copied()
+            .filter(|id| self.dir.join(format!("{:010}.sst", id)).exists())
+            .collect()
     }
 }
 

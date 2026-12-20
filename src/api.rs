@@ -614,6 +614,26 @@ impl Database {
         self.inner.doctor_with_options(options)
     }
 
+    /// 🔴 0.18.8: 放弃表中"清单里有、文件不在"的段 —— 同 SQL 的
+    /// `ALTER TABLE t FORGET MISSING SEGMENTS`。
+    ///
+    /// 没有了结之前这样的表不收新行（丢失的行里可能有同样的主键）。了结有两种: 把文件
+    /// 放回去（关库、放回去、再打开）, 或者这一个。它只写清单, 不删、不改任何文件: 那些
+    /// 段从此算丢了, 表照常读写, 表上的索引按剩下的行重建。文件在但打不开的段不归它管
+    /// （修好放回去, 或者先删掉文件再了结）。
+    ///
+    /// 返回了结的段号, 从小到大; 没有可了结的返回空（可以放心重复执行）。
+    ///
+    /// # Examples
+    /// ```ignore
+    /// for id in db.forget_missing_segments("events")? {
+    ///     println!("gave up segment {id}");
+    /// }
+    /// ```
+    pub fn forget_missing_segments(&self, table_name: &str) -> Result<Vec<u64>> {
+        self.inner.forget_missing_segments(table_name)
+    }
+
     pub fn checkpoint(&self) -> Result<()> {
         self.inner.checkpoint()
     }

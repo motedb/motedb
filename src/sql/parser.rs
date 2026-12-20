@@ -3716,6 +3716,7 @@ impl Parser {
     ///
     /// Syntax: ALTER TABLE table_name AUTO_INCREMENT = value
     ///      |  ALTER TABLE table_name ADD [COLUMN] name type [DEFAULT value]
+    ///      |  ALTER TABLE table_name FORGET MISSING SEGMENTS
     fn parse_alter_table(&mut self) -> Result<AlterTableStmt> {
         self.expect(TokenType::Alter)?;
         self.expect(TokenType::Table)?;
@@ -3810,10 +3811,32 @@ impl Parser {
                 action: AlterTableAction::DropColumn { name: col_name },
             })
         } else if let TokenType::Identifier(w) = &self.current().token_type {
+            // 🔴 0.18.8: ALTER TABLE t FORGET MISSING SEGMENTS (no registered
+            // keywords: matched as identifiers, like RENAME … TO above and
+            // below).
+            if w.eq_ignore_ascii_case("FORGET") {
+                self.advance();
+                for word in ["MISSING", "SEGMENTS"] {
+                    match &self.current().token_type {
+                        TokenType::Identifier(x) if x.eq_ignore_ascii_case(word) => {
+                            self.advance();
+                        }
+                        _ => {
+                            return Err(
+                                self.error("Expected MISSING SEGMENTS after ALTER TABLE … FORGET")
+                            );
+                        }
+                    }
+                }
+                return Ok(AlterTableStmt {
+                    table,
+                    action: AlterTableAction::ForgetMissingSegments,
+                });
+            }
             if !w.eq_ignore_ascii_case("RENAME") {
-                return Err(
-                    self.error("Expected ADD, DROP, RENAME, or AUTO_INCREMENT after ALTER TABLE")
-                );
+                return Err(self.error(
+                    "Expected ADD, DROP, RENAME, FORGET, or AUTO_INCREMENT after ALTER TABLE",
+                ));
             }
             // 🔖 B2: ALTER TABLE t RENAME COLUMN a TO b
             self.advance();

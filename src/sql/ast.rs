@@ -410,6 +410,9 @@ pub enum AlterTableAction {
     /// （列按位置存储）; 有索引的列 v1 直接拒绝（索引命名 table_col 联动
     /// 单独处理）。
     RenameColumn { old_name: String, new_name: String },
+    /// 🔴 0.18.8: ALTER TABLE t FORGET MISSING SEGMENTS —— 清单里有、文件不在的段从此
+    /// 算丢了: 只写清单, 不动任何文件, 表上的索引按剩下的行重建。
+    ForgetMissingSegments,
 }
 
 /// Expression

@@ -39,12 +39,21 @@ pub struct TableManifestState {
     /// written after the last durable manifest byte → adopt) from retired
     /// files (id recorded then superseded/GC'd → delete).
     pub ever_seen: Vec<u64>,
+    /// 🔴 0.18.8: segments given up while they were still listed as active —
+    /// `ALTER TABLE … FORGET MISSING SEGMENTS` writes them as a `GcCompleted`
+    /// record, the one record every older reader knows and takes as "not
+    /// waiting to be deleted". They are known for good: a file that turns up
+    /// under such an id is never adopted, and the id is never handed out
+    /// again. Kept across manifest compaction (said again, see
+    /// `maybe_compact`).
+    pub forgotten: Vec<u64>,
 }
 
 impl TableManifestState {
     fn note_add(&mut self, id: u64) {
         self.active_segments.push(id);
         self.ever_seen.push(id);
+        self.forgotten.retain(|x| *x != id);
     }
     fn note_compaction(&mut self, new_id: u64, olds: &[u64]) {
         self.active_segments.retain(|x| !olds.contains(x));
@@ -55,6 +64,25 @@ impl TableManifestState {
     }
     fn note_gc(&mut self, gced: &[u64]) {
         self.obsolete_files.retain(|x| !gced.contains(x));
+        // 🔴 0.18.8: an id that is still listed as active is a segment given
+        // up while the manifest listed it (`ALTER TABLE … FORGET MISSING
+        // SEGMENTS`) — it was never waiting to be deleted. An id that is
+        // neither is left alone, as before: a deleted leftover whose record
+        // manifest compaction dropped is not back from that.
+        let mut given_up: Vec<u64> = Vec::new();
+        self.active_segments.retain(|x| {
+            if gced.contains(x) {
+                given_up.push(*x);
+                false
+            } else {
+                true
+            }
+        });
+        for id in given_up {
+            if !self.forgotten.contains(&id) {
+                self.forgotten.push(id);
+            }
+        }
     }
     /// Compaction-written history marker: ids are known (ever_seen) but not
     /// active — a leftover file for one of them must be RETRIED for deletion,
@@ -369,6 +397,31 @@ impl Manifest {
         let tmp_path = self.path.with_file_name(".MANIFEST.cmp.tmp");
         let mut minimal = Manifest::create(&tmp_path)?;
         for (tid, ts) in &self.state.tables {
+            // 🔴 0.18.8: given-up ids, said the way the log said them — added,
+            // then given up — and before everything that is active. This build
+            // reads the GcCompleted record alone the same way. A reader of
+            // 0.18.7 or earlier does not: to it the record only clears a
+            // file waiting to be deleted, and an id no record mentioned is
+            // "nothing I know of" — the segment it reported as missing before
+            // the compaction would stop being reported after it, and a file
+            // turning up under the id would be an orphan to adopt. Said in the
+            // log's own order, that reader lists the id as active and missing
+            // after the compaction exactly as it did before.
+            let forgotten: Vec<u64> = ts
+                .forgotten
+                .iter()
+                .copied()
+                .filter(|id| !ts.active_segments.contains(id))
+                .collect();
+            for id in &forgotten {
+                minimal.append(Record::AddSegment { tid: *tid, id: *id })?;
+            }
+            if !forgotten.is_empty() {
+                minimal.append(Record::GcCompleted {
+                    tid: *tid,
+                    ids: forgotten,
+                })?;
+            }
             for id in &ts.active_segments {
                 minimal.append(Record::AddSegment { tid: *tid, id: *id })?;
             }
@@ -384,6 +437,9 @@ impl Manifest {
                 let mut seen: std::collections::HashSet<u64> =
                     ts.ever_seen.iter().copied().collect();
                 seen.retain(|id| !active.contains(id));
+                // 🔴 0.18.8: a given-up segment is said above, its own way —
+                // nobody scheduled its file for deletion.
+                seen.retain(|id| !ts.forgotten.contains(id));
                 let mut v: Vec<u64> = match self.table_dirs.get(tid) {
                     Some(dir) => seen
                         .into_iter()
@@ -435,13 +491,27 @@ impl Manifest {
                 Some(dir) => seen
                     .iter()
                     .filter(|id| {
-                        !active.contains(*id) && dir.join(format!("{:010}.sst", id)).exists()
+                        !active.contains(*id)
+                            && !ts.forgotten.contains(id)
+                            && dir.join(format!("{:010}.sst", id)).exists()
                     })
                     .count(),
-                None => seen.len().saturating_sub(active.len()),
+                None => seen
+                    .iter()
+                    .filter(|id| !active.contains(*id) && !ts.forgotten.contains(id))
+                    .count(),
             };
             if retired > 0 {
                 total += 1 + 4 + 4 + (retired as u64) * 8;
+            }
+            let given_up = ts
+                .forgotten
+                .iter()
+                .filter(|id| !ts.active_segments.contains(id))
+                .count() as u64;
+            if given_up > 0 {
+                // An AddSegment and a share of one GcCompleted record each.
+                total += given_up * (1 + 4 + 8) + 1 + 4 + 4 + given_up * 8;
             }
         }
         total += (self.state.dropped.len() as u64) * (1 + 4);
@@ -791,5 +861,68 @@ mod f1_tests {
         let ts2 = m2.table_snapshot(7);
         assert!(ts2.active_segments.contains(&6000));
         assert!(!ts2.ever_seen.contains(&100));
+    }
+
+    /// 🔴 0.18.8: a segment given up while it was still active stays known —
+    /// across manifest compaction, which is free to forget a deleted
+    /// leftover (monotonic ids never come back; a given-up one must not).
+    #[test]
+    fn a_given_up_segment_stays_known_across_compaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut m = Manifest::open_or_create_local(dir.path()).unwrap();
+        m.register_table_dir(7, dir.path().join("7"));
+        m.add_segment(7, 1).unwrap();
+        m.add_segment(7, 2).unwrap();
+        // `FORGET MISSING SEGMENTS` with 2 still listed as active.
+        m.record_gc(7, &[2]).unwrap();
+        let ts = m.table_snapshot(7);
+        assert_eq!(ts.active_segments, vec![1]);
+        assert!(ts.forgotten.contains(&2) && !ts.obsolete_files.contains(&2));
+
+        // The plain lifecycle beside it: 1 is merged into 3 (a merge writes
+        // the Compaction record only), then 3's predecessor 1 is deleted.
+        m.record_compaction(7, 3, &[1]).unwrap();
+        m.record_gc(7, &[1]).unwrap();
+        let ts = m.table_snapshot(7);
+        assert_eq!(ts.active_segments, vec![3]);
+        assert!(
+            ts.forgotten.contains(&2) && !ts.forgotten.contains(&1),
+            "a deleted leftover is not a given-up segment: {:?}",
+            ts.forgotten
+        );
+
+        // Churn until the manifest has been compacted, then read it back.
+        let mut old = 3u64;
+        for new in 4..=6000u64 {
+            m.record_compaction(7, new, &[old]).unwrap();
+            m.record_gc(7, &[old]).unwrap();
+            old = new;
+        }
+        let len = std::fs::metadata(dir.path().join("MANIFEST"))
+            .unwrap()
+            .len();
+        assert!(len < 70 * 1024, "manifest {len}B must stay bounded");
+        let mut m2 = Manifest::open_or_create_local(dir.path()).unwrap();
+        let ts2 = m2.table_snapshot(7);
+        assert_eq!(ts2.active_segments, vec![6000]);
+        assert_eq!(ts2.forgotten, vec![2], "said again by compaction");
+        assert!(!ts2.ever_seen.contains(&100), "file-less retired id pruned");
+        // A deleted leftover's record, for an id compaction has dropped, does
+        // not make it a segment that was given up.
+        m2.record_gc(7, &[1561]).unwrap();
+        let ts = m2.table_snapshot(7);
+        assert_eq!(ts.forgotten, vec![2]);
+        assert!(!ts.ever_seen.contains(&1561));
+        // Said the way the log said it — AddSegment(2), then GcCompleted([2]) —
+        // and first, so that a reader that knows no better still knows the id.
+        let bytes = std::fs::read(dir.path().join("MANIFEST")).unwrap();
+        let mut said = vec![1];
+        said.extend(7u32.to_le_bytes());
+        said.extend(2u64.to_le_bytes());
+        said.push(3);
+        said.extend(7u32.to_le_bytes());
+        said.extend(1u32.to_le_bytes());
+        said.extend(2u64.to_le_bytes());
+        assert_eq!(bytes[10..10 + said.len()], said[..]);
     }
 }
