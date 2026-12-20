@@ -761,6 +761,11 @@ pub struct ColSegmentStore {
     /// `table_row_count`), when it has one: a segment taken out takes its
     /// live rows out of the count.
     row_counter: RwLock<Option<std::sync::Arc<std::sync::atomic::AtomicU64>>>,
+    /// 🔴 0.18.8: the segments [`Self::count_live_rows`] left out because
+    /// their keys could not be read. The counter is seeded from that count,
+    /// so it never held their rows — and taking such a segment out of the
+    /// table later ([`Self::drop_segment`]) must not take them off again.
+    uncounted_segments: Mutex<std::collections::HashSet<u64>>,
     /// Whether a damaged segment refuses writes. Off only while the WAL
     /// replay at open applies records that were committed before.
     refuse_writes: std::sync::atomic::AtomicBool,
@@ -933,6 +938,7 @@ impl ColSegmentStore {
             unplaceable: Mutex::new(None),
             last_damage: Mutex::new(None),
             row_counter: RwLock::new(None),
+            uncounted_segments: Mutex::new(std::collections::HashSet::new()),
             refuse_writes: std::sync::atomic::AtomicBool::new(true),
         });
         // 🔥 Auto-recover segments from the manifest + directory scan.
@@ -1078,6 +1084,14 @@ impl ColSegmentStore {
         let Some(dropped) = before.iter().find(|seg| seg.id == id) else {
             return;
         };
+        // 🔴 0.18.8: a segment the count left out was never in the counter.
+        // It was taken off regardless: a database that opened with a segment
+        // whose keys could not be read seeded the counter without its rows,
+        // and dropping the segment then reduced the count of the rows that
+        // remain to 0 (`COUNT(*)` said 0 beside a `SELECT` that returned them).
+        if self.uncounted_segments.lock().remove(&id) {
+            return;
+        }
         let live = (0..dropped.sst.num_rows)
             .filter(|&i| !dropped.sst.row_map.is_deleted(i))
             .count();
@@ -4900,7 +4914,13 @@ impl ColSegmentStore {
         // Newest-version-wins: iterate segments newest→oldest.
         for seg in segs.iter().rev() {
             if seg.sst.load_full_keys().is_err() {
-                continue; // 🔴 0.18.8: 键读不出来的段, 它的行不交出去
+                // 🔴 0.18.8: 键读不出来的段, 它的行不交出去 —— nor counted.
+                // Said as it happens, so that the segment being taken out of
+                // the table while this count runs cannot take rows off the
+                // counter that the counter never held (`drop_segment`). Ids
+                // are never handed out again, so the note may simply stay.
+                self.uncounted_segments.lock().insert(seg.id);
+                continue;
             }
             for i in (0..seg.sst.num_rows).rev() {
                 let key = seg.sst.row_map.key(i);

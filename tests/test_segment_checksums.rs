@@ -1068,6 +1068,14 @@ fn a_flipped_byte_in_the_keys_of_a_lazily_read_segment_takes_its_rows_out_of_the
     );
     db.close().unwrap();
 
+    // The table's row counter says the same. It is seeded without the rows of
+    // a segment whose keys cannot be read, and used to lose the rows that
+    // remain when that segment was then taken out: `COUNT(*)`, which answers
+    // from it with the vectorized executor off, said 0.
+    let engine = motedb::MoteDB::open(root).unwrap();
+    assert_eq!(engine.fast_row_count("t"), Some(10));
+    drop(engine);
+
     // 重开也是一样: 第一次读到键的时候再摘一次。
     let db = Database::open(root).unwrap();
     assert_eq!(
