@@ -1685,6 +1685,11 @@ impl Database {
                         }))
                     }
                 };
+                // 🔴 0.18.8: not the row that was asked for — the executor's
+                // path evaluates the predicate on the stored values.
+                if !Self::fetched_row_is_of(&meta.schema, &row, pk_value) {
+                    return Ok(None);
+                }
                 self.inner
                     .delete_row_from_table(&meta.table_name, row_id, row)?;
                 Ok(Some(StreamingQueryResult::Modification {
@@ -1704,6 +1709,10 @@ impl Database {
                             }))
                         }
                     };
+                // 🔴 0.18.8: not the row that was asked for (see `fetched_row_is_of`).
+                if !Self::fetched_row_is_of(&meta.schema, &old_row_arc, pk_value) {
+                    return Ok(None);
+                }
                 let mut new_row = (*old_row_arc).clone();
                 // 🔑 SET col = <literal> 必须应用 —— 见 FastPkMeta 注释
                 for &(col_pos, ref literal) in &meta.set_literal_positions {
@@ -1751,6 +1760,9 @@ impl Database {
                         };
                         let result_vec: Vec<Vec<Value>> = match txn_row {
                             Some(row) => {
+                                if !Self::fetched_row_is_of(&meta.schema, &row, pk_value) {
+                                    return Ok(None);
+                                }
                                 if meta.is_star {
                                     vec![row]
                                 } else {
@@ -1777,9 +1789,23 @@ impl Database {
                 if !meta.is_star && !meta.select_col_positions.is_empty() {
                     if let Some(store) = self.inner.get_col_segment_store(&meta.table_name) {
                         let composite = (meta.table_id << 32) | (row_id & 0xFFFFFFFF);
-                        if let Some(vals) =
-                            store.get_projected_multi(composite, &meta.select_col_positions)
-                        {
+                        // 🔴 0.18.8: read together with the row's key column, which
+                        // has to say it is the row that was asked for (see
+                        // `projected_row_of_key`).
+                        let key = match pk_value {
+                            Value::Integer(pk) => Some(*pk),
+                            _ => None,
+                        };
+                        if let Some((vals, is_the_row)) = Self::projected_row_of_key(
+                            &store,
+                            composite,
+                            &meta.select_col_positions,
+                            &meta.schema,
+                            key,
+                        ) {
+                            if !is_the_row {
+                                return Ok(None);
+                            }
                             return Ok(Some(StreamingQueryResult::SelectReady {
                                 // 🔑 BUG #46: values here are the projected
                                 // subset — the labels must be too.
@@ -1794,6 +1820,11 @@ impl Database {
                 let row_opt =
                     self.inner
                         .get_table_row_arc(&meta.table_name, row_id, &meta.schema)?;
+                if let Some(row_arc) = &row_opt {
+                    if !Self::fetched_row_is_of(&meta.schema, row_arc, pk_value) {
+                        return Ok(None);
+                    }
+                }
                 let result_vec: Vec<Vec<Value>> = match row_opt {
                     Some(row_arc) => {
                         if meta.is_star {
@@ -1828,6 +1859,39 @@ impl Database {
     /// lazily-populated pk_lookup cache; a miss does NOT mean absence — the
     /// caller must fall back to the full executor (which scans the columnar
     /// store) instead of returning a wrong-typed/empty result.
+    /// The type of `table.column`, or `None` when there is no such column.
+    pub(crate) fn column_type_of(
+        &self,
+        table: &str,
+        column: &str,
+    ) -> Option<crate::types::ColumnType> {
+        self.inner
+            .table_registry
+            .get_table(table)
+            .ok()?
+            .get_column(column)
+            .map(|c| c.col_type.clone())
+    }
+
+    /// 🔴 0.18.8: whether a row fetched for `pk = <value>` is the row OF that
+    /// value. A key path finds a row by the 32 bits its key is stored under;
+    /// the row there may have another primary key — one written by an earlier
+    /// release beyond the range, kept by its low bits, or the other spelling
+    /// of the same 32-bit key (a negative key and one from 2^31 up share a
+    /// place). Until 0.18.8 the fast paths answered with it.
+    #[inline]
+    fn fetched_row_is_of(
+        schema: &crate::types::TableSchema,
+        row: &[Value],
+        pk_value: &Value,
+    ) -> bool {
+        match pk_value {
+            Value::Integer(pk) => crate::database::pk_key::integer_pk_position(schema)
+                .is_some_and(|pos| crate::database::pk_key::row_has_pk(row, pos, *pk)),
+            _ => true,
+        }
+    }
+
     fn resolve_fast_pk_row_id(&self, meta: &FastPkMeta, pk_value: &Value) -> FastPkRowId {
         if meta.is_auto_increment {
             match pk_value {
@@ -2101,6 +2165,12 @@ impl Database {
                                 Some(r) => r,
                                 None => continue, // no such row → 0 affected
                             };
+                            // 🔴 0.18.8: not the row that was asked for — the executor
+                            // for this row.
+                            if !Self::fetched_row_is_of(&schema, &row, pk_value) {
+                                fallback!(self.fallback_row_prepared(sql, params)?);
+                                continue;
+                            }
                             let mut new_row = row.clone();
                             for &(pos, pidx) in set_params {
                                 new_row[pos] = params[pidx - 1].clone();
@@ -2153,6 +2223,12 @@ impl Database {
                         None => match self.inner.get_table_row(table, row_id)? {
                             None => {}
                             Some(row) => {
+                                // 🔴 0.18.8: not the row that was asked for — the executor
+                                // for this row.
+                                if !Self::fetched_row_is_of(&schema, &row, pk_value) {
+                                    fallback!(self.fallback_row_prepared(sql, params)?);
+                                    continue;
+                                }
                                 self.inner
                                     .txn_coordinator
                                     .record_pending_delete(tid, table, row_id, row)?;
@@ -2926,6 +3002,31 @@ impl Database {
                 .collect()
         };
 
+        // 🔴 0.18.8: the key as its column stores it — a TIMESTAMP key written as
+        // its micros, a FLOAT key as an integer — the way the write path
+        // coerces it. A spelling the column cannot hold is for the executor.
+        let normalized;
+        let value = if schema.is_primary_key_auto_increment() {
+            value
+        } else {
+            match schema
+                .primary_key()
+                .and_then(|n| schema.get_column(n))
+                .filter(|c| c.col_type != crate::types::ColumnType::Integer)
+            {
+                Some(c) => {
+                    match crate::index::column_value::normalize_for_column(&c.col_type, value) {
+                        Ok(v) => {
+                            normalized = v;
+                            &normalized
+                        }
+                        Err(_) => return Ok(None),
+                    }
+                }
+                None => value,
+            }
+        };
+
         // Build composite key (table_id << 32 | row_id), matching the insert
         // path in crud.rs. Negative Integer PKs map to high u32 range.
         let table_id = self
@@ -2982,6 +3083,10 @@ impl Database {
                     }));
                 }
             };
+            // 🔴 0.18.8: not the row that was asked for (see `fetched_row_is_of`).
+            if !Self::fetched_row_is_of(schema, &row, value) {
+                return Ok(None);
+            }
             return self.finish_fast_pk_select(
                 table_name,
                 schema,
@@ -3006,16 +3111,27 @@ impl Database {
                     None => return Ok(None), // unknown column → full parser error
                 }
             }
-            return match store.get_projected_multi(composite_key, &positions) {
-                Some(vals) => Ok(Some(StreamingQueryResult::SelectReady {
-                    columns: column_names,
-                    rows: vec![vals],
-                })),
-                None => Ok(Some(StreamingQueryResult::SelectReady {
+            // 🔴 0.18.8: read together with the row's key column, which has to
+            // say it is the row that was asked for (see `projected_row_of_key`).
+            let key = match value {
+                Value::Integer(pk) => Some(*pk),
+                _ => None,
+            };
+            let Some((vals, is_the_row)) =
+                Self::projected_row_of_key(&store, composite_key, &positions, schema, key)
+            else {
+                return Ok(Some(StreamingQueryResult::SelectReady {
                     columns: column_names,
                     rows: vec![],
-                })),
+                }));
             };
+            if !is_the_row {
+                return Ok(None);
+            }
+            return Ok(Some(StreamingQueryResult::SelectReady {
+                columns: column_names,
+                rows: vec![vals],
+            }));
         }
         let row: Vec<Value> = match store.get(composite_key) {
             Some(r) => r,
@@ -3026,7 +3142,47 @@ impl Database {
                 }));
             }
         };
+        // 🔴 0.18.8: not the row that was asked for (see `fetched_row_is_of`).
+        if !Self::fetched_row_is_of(schema, &row, value) {
+            return Ok(None);
+        }
         self.finish_fast_pk_select(table_name, schema, row, select_part, is_star, column_names)
+    }
+
+    /// 🔴 0.18.8: the values of `positions` in the row stored under `key`, and
+    /// whether that row is the row of integer primary key `pk`. A lookup by
+    /// key counts only a row whose key column says so: one written by an
+    /// earlier release beyond the range is kept under the key's low bits, and
+    /// a negative key shares its place with a non-negative one. The key column
+    /// is among the values read, or is read beside them in the same resolve —
+    /// as a number, and not part of the answer.
+    fn projected_row_of_key(
+        store: &crate::storage::col_segment::ColSegmentStore,
+        key: u64,
+        positions: &[usize],
+        schema: &crate::types::TableSchema,
+        pk: Option<i64>,
+    ) -> Option<(Vec<Value>, bool)> {
+        let (pk, pos) = match (
+            pk,
+            pk.and_then(|_| crate::database::pk_key::integer_pk_position(schema)),
+        ) {
+            (Some(pk), Some(pos)) => (pk, pos),
+            _ => {
+                return store
+                    .get_projected_multi(key, positions)
+                    .map(|vals| (vals, true))
+            }
+        };
+        match positions.iter().position(|&p| p == pos) {
+            Some(i) => store.get_projected_multi(key, positions).map(|vals| {
+                let is_the_row = crate::database::pk_key::row_has_pk(&vals, i, pk);
+                (vals, is_the_row)
+            }),
+            None => store
+                .get_projected_multi_and_i64(key, positions, pos)
+                .map(|(vals, stored)| (vals, stored == Some(pk))),
+        }
     }
 
     /// Shared projection tail for fast_col_segment_pk_select — used by both
@@ -3417,6 +3573,11 @@ impl Database {
                 }))
             }
         };
+        // 🔴 0.18.8: not the row that was asked for (see `fetched_row_is_of`) — the
+        // general path evaluates the predicate on the stored values.
+        if !Self::fetched_row_is_of(&schema, &old_row, &where_value) {
+            return Ok(None);
+        }
 
         let mut new_row = old_row.clone();
         for (col_name, val_str) in &set_items {
@@ -3594,6 +3755,11 @@ impl Database {
                 }))
             }
         };
+        // 🔴 0.18.8: not the row that was asked for (see `fetched_row_is_of`) — the
+        // general path evaluates the predicate on the stored values.
+        if !Self::fetched_row_is_of(&schema, &old_row, &value) {
+            return Ok(None);
+        }
 
         self.inner
             .delete_row_from_table(table_name, row_id, old_row)?;
@@ -4378,8 +4544,39 @@ impl Database {
     }
 
     /// 获取行（底层API，推荐使用 SQL SELECT）
+    ///
+    /// 🔴 0.18.8: on a table whose primary key is an integer column the row id
+    /// IS the key (a negative key in its mapped form), and the row returned is
+    /// the one that has it. A row id the table cannot store used to return the
+    /// row whose key had the same low 32 bits: `get_row("t", 4294967296)`
+    /// returned the row with id 0.
     pub fn get_row(&self, table_name: &str, row_id: RowId) -> Result<Option<Row>> {
-        self.inner.get_table_row(table_name, row_id)
+        self.row_of_row_id(table_name, row_id)
+    }
+
+    /// 🔴 0.18.8: the row of `row_id`; `None` when the table stores its rows
+    /// under the primary key and the row under that id has another one.
+    fn row_of_row_id(&self, table_name: &str, row_id: RowId) -> Result<Option<Row>> {
+        let Some(row) = self.inner.get_table_row(table_name, row_id)? else {
+            return Ok(None);
+        };
+        let schema = self.inner.get_table_schema(table_name)?;
+        if let Some(pos) = crate::database::pk_key::integer_pk_position(&schema) {
+            // A negative key passed as its `as u64` spelling is that key.
+            let expected = if row_id > i64::MAX as RowId {
+                crate::database::pk_key::pk_row_id(row_id as i64)
+            } else {
+                row_id
+            };
+            let is_the_row = match row.get(pos) {
+                Some(Value::Integer(pk)) => crate::database::pk_key::pk_row_id(*pk) == expected,
+                _ => false,
+            };
+            if !is_the_row {
+                return Ok(None);
+            }
+        }
+        Ok(Some(row))
     }
 
     /// 获取行（返回 HashMap 格式）
@@ -4391,7 +4588,7 @@ impl Database {
     /// }
     /// ```
     pub fn get_row_map(&self, table_name: &str, row_id: RowId) -> Result<Option<SqlRow>> {
-        if let Some(row) = self.inner.get_table_row(table_name, row_id)? {
+        if let Some(row) = self.row_of_row_id(table_name, row_id)? {
             let schema = self.inner.get_table_schema(table_name)?;
             Ok(Some(crate::sql::row_converter::row_to_sql_row(
                 &row, &schema,
@@ -4402,33 +4599,33 @@ impl Database {
     }
 
     /// 更新行（底层API，推荐使用 SQL UPDATE）
+    ///
+    /// 🔴 0.18.8: the row updated is the one that has `row_id` as its key (see
+    /// `get_row`); another row under the same 32 bits is "not found".
     pub fn update_row(&self, table_name: &str, row_id: RowId, new_row: Row) -> Result<()> {
         // 先获取旧行
-        let old_row = self
-            .inner
-            .get_table_row(table_name, row_id)?
-            .ok_or_else(|| {
-                crate::StorageError::InvalidData(format!(
-                    "Row {} not found in table '{}'",
-                    row_id, table_name
-                ))
-            })?;
+        let old_row = self.row_of_row_id(table_name, row_id)?.ok_or_else(|| {
+            crate::StorageError::InvalidData(format!(
+                "Row {} not found in table '{}'",
+                row_id, table_name
+            ))
+        })?;
         self.inner
             .update_row_in_table(table_name, row_id, old_row, new_row)
     }
 
     /// 删除行（底层API，推荐使用 SQL DELETE）
+    ///
+    /// 🔴 0.18.8: the row deleted is the one that has `row_id` as its key (see
+    /// `get_row`); another row under the same 32 bits is "not found".
     pub fn delete_row(&self, table_name: &str, row_id: RowId) -> Result<()> {
         // 先获取旧行
-        let old_row = self
-            .inner
-            .get_table_row(table_name, row_id)?
-            .ok_or_else(|| {
-                crate::StorageError::InvalidData(format!(
-                    "Row {} not found in table '{}'",
-                    row_id, table_name
-                ))
-            })?;
+        let old_row = self.row_of_row_id(table_name, row_id)?.ok_or_else(|| {
+            crate::StorageError::InvalidData(format!(
+                "Row {} not found in table '{}'",
+                row_id, table_name
+            ))
+        })?;
         self.inner
             .delete_row_from_table(table_name, row_id, old_row)
     }

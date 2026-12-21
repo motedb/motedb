@@ -105,6 +105,9 @@ impl MoteDB {
         let schema = self.table_registry.get_table(table_name)?;
         Self::coerce_row_to_schema(&schema, &mut row);
 
+        // 🔴 0.18.8: an integer primary key the table cannot store by key (see
+        // `pk_key`) — said before anything is touched.
+        crate::database::pk_key::check_rows(table_name, &schema, std::slice::from_ref(&row))?;
         // 🔴 0.18.8: before the WAL record and the primary-key reservation below.
         self.refuse_writes_to_table(table_name)?;
         let mut reservation = PkReservation::none();
@@ -168,14 +171,17 @@ impl MoteDB {
                                         // the reservation (mirrors the txn
                                         // insert path).
                                         let mut duplicate = false;
+                                        // 🔴 0.18.8: which primary key the row under this
+                                        // key has, when it is not this one (see
+                                        // `primary_key_taken_error`).
+                                        let mut taken_by: Option<i64> = None;
                                         if let Value::Integer(pk_int) = pk_value {
-                                            let rid = if *pk_int >= 0 {
-                                                *pk_int as RowId
-                                            } else {
-                                                0x8000_0000u64 | (*pk_int as u64 & 0x7FFF_FFFF)
-                                            };
-                                            if self.get_table_row(table_name, rid)?.is_some() {
+                                            let rid = crate::database::pk_key::pk_row_id(*pk_int);
+                                            if let Some(row) =
+                                                self.get_table_row(table_name, rid)?
+                                            {
                                                 duplicate = true;
+                                                taken_by = Self::primary_key_of(&schema, &row);
                                             }
                                         }
                                         if !duplicate {
@@ -195,10 +201,9 @@ impl MoteDB {
                                         }
                                         if duplicate {
                                             lookup.remove_pk(&pk_key);
-                                            return Err(StorageError::InvalidData(format!(
-                                                "Duplicate primary key {:?} for table '{}'",
-                                                pk_value, table_name
-                                            )));
+                                            return Err(Self::primary_key_taken_error(
+                                                table_name, pk_value, taken_by,
+                                            ));
                                         }
                                     }
                                     Err(_) => {
@@ -334,19 +339,18 @@ impl MoteDB {
                 if let Some(lookup) = self.pk_lookup.get(table_name) {
                     collides = lookup.get_pk(&pk_key).is_some();
                 }
+                // 🔴 0.18.8: which key the row under this one has, if it is not this one.
+                let mut taken_by: Option<i64> = None;
                 if !collides {
-                    let rid = if explicit >= 0 {
-                        explicit as RowId
-                    } else {
-                        0x8000_0000u64 | (explicit as u64 & 0x7FFF_FFFF)
-                    };
-                    collides = self.get_table_row(table_name, rid)?.is_some();
+                    if let Some(other) =
+                        self.integer_pk_place_taken_by(table_name, &schema, explicit)?
+                    {
+                        collides = true;
+                        taken_by = Some(other);
+                    }
                 }
                 if collides {
-                    return Err(StorageError::InvalidData(format!(
-                        "Duplicate primary key {} for table '{}'",
-                        explicit, table_name
-                    )));
+                    return Err(Self::primary_key_taken_error(table_name, &pk_val, taken_by));
                 }
 
                 // Use it, but advance the counter past it so the next auto
@@ -364,17 +368,22 @@ impl MoteDB {
                 };
                 // Advance counter to max(current, explicit + 1).
                 let _ = counter.fetch_max(explicit + 1, std::sync::atomic::Ordering::Relaxed);
-                if let Err(e) = self
-                    .table_registry
-                    .update_auto_increment_counter(table_name, explicit)
-                {
-                    warn_log!(
-                        "[MoteDB] Auto-increment counter update failed for {}: {}",
-                        table_name,
-                        e
-                    );
+                // 🔴 0.18.8: a negative explicit key is stored under its own place
+                // (see `pk_key`) — it used to leave as a row id and was stopped
+                // as "row ids exhausted". It is below the counter; nothing to persist.
+                if explicit >= 0 {
+                    if let Err(e) = self
+                        .table_registry
+                        .update_auto_increment_counter(table_name, explicit)
+                    {
+                        warn_log!(
+                            "[MoteDB] Auto-increment counter update failed for {}: {}",
+                            table_name,
+                            e
+                        );
+                    }
                 }
-                explicit as RowId
+                crate::database::pk_key::pk_row_id(explicit)
             } else {
                 // 🚀 Phase 4: Use per-table AUTO_INCREMENT counter (lock-free AtomicI64)
                 let counter = {
@@ -389,11 +398,11 @@ impl MoteDB {
                         .clone()
                 };
 
-                // 🚀 Phase 5: Overflow protection (B1)
-                let id = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if !(0..=i64::MAX - 1000).contains(&id) {
-                    return Err(StorageError::AutoIncrementOverflow(table_name.to_string()));
-                }
+                // 🚀 Phase 5: Overflow protection (B1). 🔴 0.18.8: the limit is the one
+                // the table has — an AUTO_INCREMENT id is the row's key, and a table has 2^32
+                // keys (see `pk_key`). The guard stood at i64::MAX - 1000: past 4294967295 the
+                // id handed out was the key of a row written 2^32 ids before.
+                let id = self.next_free_auto_increment_id(table_name, &counter)?;
 
                 // P2: Update persisted counter (lazy — persisted during checkpoint)
                 if let Err(e) = self
@@ -466,6 +475,11 @@ impl MoteDB {
         // 4. Determine partition
         let composite_key = self.make_composite_key(table_name, row_id);
         let partition = (composite_key % self.num_partitions as u64) as PartitionId;
+
+        // 🔴 0.18.8: a row stored under an internal id takes the next of 2^32 — past the
+        // last one it took the key of another (see `pk_key`). A key of the table's own is
+        // always below that (said above).
+        crate::database::pk_key::check_internal_row_id(table_name, row_id)?;
 
         // 5. Encode row to raw bytes (shared between WAL and LSM — zero-copy recovery)
         let col_types = schema.col_types();
@@ -1505,6 +1519,9 @@ impl MoteDB {
         // outside i64 range are kept as Float (the column is Integer, so this
         // will fail validation below with a clear error).
         Self::coerce_row_to_schema(schema, &mut new_row);
+        // 🔴 0.18.8: the new row's integer primary key must be one the table can
+        // store by key (see `pk_key`) — before the WAL record.
+        crate::database::pk_key::check_rows(table_name, schema, std::slice::from_ref(&new_row))?;
         // 🔑 Validate the new row against schema (same as INSERT/batch INSERT).
         // Without this, UPDATE t SET int_col = 3.5 bypasses type checking
         // and stores a Float bit pattern as Integer → garbage on read.
@@ -1512,8 +1529,24 @@ impl MoteDB {
             StorageError::InvalidData(format!("UPDATE row validation failed: {}", e))
         })?;
 
+        // 🔴 0.18.8: where the row is stored afterwards — the key of its new
+        // integer primary key when that changed (AUTO_INCREMENT tables
+        // included: until now an UPDATE of their id left the row under the old
+        // key, with the new id inside — a row no lookup by that id could find).
+        let relocated_to: Option<RowId> = schema
+            .primary_key()
+            .and_then(|n| schema.get_column(n))
+            .and_then(
+                |c| match (old_row.get(c.position), new_row.get(c.position)) {
+                    (Some(Value::Integer(o)), Some(Value::Integer(n))) if o != n => {
+                        Some(crate::database::pk_key::pk_row_id(*n))
+                    }
+                    _ => None,
+                },
+            );
+
         // 1. Check PK uniqueness if primary key is being changed
-        if !schema.is_primary_key_auto_increment() {
+        {
             if let Some(pk_name) = schema.primary_key() {
                 if let Some(pk_col) = schema.get_column(pk_name) {
                     let old_pk = old_row.get(pk_col.position);
@@ -1547,18 +1580,22 @@ impl MoteDB {
                                 // encoding as the txn insert path).
                                 if !cache_hit {
                                     if let Value::Integer(pk_int) = new_val {
-                                        let rid = if *pk_int >= 0 {
-                                            *pk_int as RowId
+                                        let rid = crate::database::pk_key::pk_row_id(*pk_int);
+                                        // 🔴 0.18.8: says which key the row under this
+                                        // one has, when it is not this one.
+                                        let taken_by = if rid != row_id {
+                                            self.integer_pk_place_taken_by(
+                                                table_name, schema, *pk_int,
+                                            )?
                                         } else {
-                                            0x8000_0000u64 | (*pk_int as u64 & 0x7FFF_FFFF)
+                                            None
                                         };
-                                        if rid != row_id
-                                            && self.get_table_row(table_name, rid)?.is_some()
-                                        {
-                                            return Err(StorageError::InvalidData(format!(
-                                                "Duplicate primary key {:?} for table '{}'",
-                                                new_val, table_name
-                                            )));
+                                        if let Some(other) = taken_by {
+                                            return Err(Self::primary_key_taken_error(
+                                                table_name,
+                                                new_val,
+                                                Some(other),
+                                            ));
                                         }
                                     }
                                     // Non-Integer PKs: no row_id==pk shortcut —
@@ -1584,6 +1621,16 @@ impl MoteDB {
                         }
                     }
                 }
+            }
+        }
+
+        // 🔴 0.18.8: an AUTO_INCREMENT table hands its ids out from a counter. A
+        // row moved to a higher key takes the counter past it — until now the
+        // counter stayed behind, and the day it reached that key the new row
+        // wrote over the moved one.
+        if let Some(place) = relocated_to {
+            if schema.is_primary_key_auto_increment() {
+                self.advance_auto_increment_past(table_name, schema, place as i64);
             }
         }
 
@@ -1627,26 +1674,7 @@ impl MoteDB {
         // row under the OLD row_id leaves a ghost entry that get_table_row
         // (old) keeps returning even though the row is gone there, making
         // one row visible under two ids (and point-read dup checks misfire).
-        let cache_relocate_rid = if !schema.is_primary_key_auto_increment() {
-            schema
-                .primary_key()
-                .and_then(|n| schema.get_column(n))
-                .and_then(|c| {
-                    let pos = c.position;
-                    match (old_row.get(pos), new_row.get(pos)) {
-                        (Some(Value::Integer(o)), Some(Value::Integer(n))) if o != n => {
-                            Some(if *n >= 0 {
-                                *n as u64
-                            } else {
-                                0x8000_0000u64 | (*n as u64 & 0x7FFF_FFFF)
-                            })
-                        }
-                        _ => None,
-                    }
-                })
-        } else {
-            None
-        };
+        let cache_relocate_rid = relocated_to;
         match cache_relocate_rid {
             Some(new_rid) => {
                 self.row_cache.invalidate(table_name, row_id);
@@ -1673,12 +1701,7 @@ impl MoteDB {
             // 2. Insert the new row at the NEW composite_key (so WHERE new_pk finds it)
             // Without this, the row stays at the old row_id's composite_key and
             // WHERE old_pk still returns it (with the new PK value).
-            let pk_changed = !schema.is_primary_key_auto_increment()
-                && schema
-                    .primary_key()
-                    .and_then(|pk| schema.get_column(pk))
-                    .map(|pk_col| old_row.get(pk_col.position) != new_row.get(pk_col.position))
-                    .unwrap_or(false);
+            let pk_changed = relocated_to.is_some();
 
             if pk_changed {
                 // Tombstone the old composite_key (sets the overlap flag
@@ -3335,6 +3358,13 @@ impl MoteDB {
         for row in rows.iter_mut() {
             Self::coerce_row_to_schema(&schema, row);
         }
+        // 🔴 0.18.8: an integer primary key the table cannot store by key (see
+        // `pk_key`) — the whole batch, before anything is written.
+        crate::database::pk_key::check_rows(table_name, &schema, &rows)?;
+        // 🔴 0.18.8: … nor one whose place is taken (see `batch_primary_keys_taken`).
+        if let Some(e) = self.batch_primary_keys_taken(table_name, &schema, &rows)? {
+            return Err(e);
+        }
 
         let has_explicit_pk = schema
             .primary_key()
@@ -3417,6 +3447,9 @@ impl MoteDB {
         // two rows claimed the same PK and the counter kept ticking past it.
         // NULL at the PK position means "auto-assign" (column omitted or
         // explicit NULL) and is exempt here.
+        // 🔴 0.18.8: a primary key the table is not stored under is checked
+        // through a column index on the key column (`pk_key::indexed_pk_position`).
+        let indexed_pk = crate::database::pk_key::indexed_pk_position(&schema).is_some();
         if !schema.is_primary_key_auto_increment()
             || rows.iter().any(|row| {
                 schema
@@ -3464,6 +3497,23 @@ impl MoteDB {
                                 {
                                     Ok(()) => {
                                         reserved_pks.push(pk_key); // track for rollback
+                                                                   // 🔴 0.18.8: a miss proves nothing — the cache is
+                                                                   // empty after every `open()` and bounded. A key the
+                                                                   // table is not stored under was asked of storage
+                                                                   // above (`batch_primary_keys_taken`); any other is
+                                                                   // asked of the key column's index, as the single-row
+                                                                   // path does.
+                                        if indexed_pk
+                                            && self.primary_key_is_in_store(
+                                                table_name, pk_name, pk_value,
+                                            )?
+                                        {
+                                            rollback_reserved(&reserved_pks);
+                                            return Err(StorageError::InvalidData(format!(
+                                                "Batch row {}: duplicate primary key {:?} for table '{}'",
+                                                idx, pk_value, table_name
+                                            )));
+                                        }
                                     }
                                     Err(_) => {
                                         rollback_reserved(&reserved_pks);
@@ -3569,28 +3619,86 @@ impl MoteDB {
                     .clone()
             };
             let pk_col = schema.primary_key().and_then(|n| schema.get_column(n));
-            for row in rows.iter() {
-                // 🔑 An explicit non-NULL PK value IS the row id (and must
-                // advance the counter past it — a later auto-assign must not
-                // collide with it).
-                let explicit = pk_col
+            // 🔴 0.18.8: the highest key this batch put a row under.
+            let mut highest_key: Option<i64> = None;
+            // The table's store, once for every row (no row is stored yet).
+            let store = self
+                .col_segment_stores
+                .get(table_name)
+                .map(|e| Arc::clone(e.value()));
+            // 🔑 An explicit non-NULL PK value IS the row id (and must advance
+            // the counter past it — a later auto-assign must not collide with it).
+            let explicit_of = |row: &Row| {
+                pk_col
                     .and_then(|c| row.get(c.position))
                     .and_then(|v| match v {
                         Value::Integer(i) => Some(*i),
                         _ => None,
-                    });
-                let id = match explicit {
-                    Some(v) if v >= 0 => {
-                        counter
-                            .fetch_max(v.saturating_add(1), std::sync::atomic::Ordering::Relaxed);
+                    })
+            };
+            // 🔴 0.18.8: a statement in which every row takes an automatic id
+            // takes them as one range of the counter. A range entirely above
+            // the table's highest key is free as it is; any other range (a
+            // counter behind the table) is handed out one id at a time, each
+            // asked of the store (`next_free_auto_increment_id`) — the range
+            // is not given back, another thread may have taken ids beyond it
+            // by then. A statement with an explicit key keeps the order of
+            // its rows: each is the row id, and moves the counter, in turn.
+            let free_range = if rows.iter().all(|row| explicit_of(row).is_none()) {
+                let n = rows.len();
+                if n == 0 {
+                    None
+                } else {
+                    let start = counter.fetch_add(n as i64, std::sync::atomic::Ordering::Relaxed);
+                    (start >= 0
+                        && start as u64 + n as u64 <= crate::database::pk_key::KEY_COUNT as u64
+                        && store
+                            .as_ref()
+                            .is_none_or(|s| start as u64 > s.highest_row_id()))
+                    .then_some(start)
+                }
+            } else {
+                None
+            };
+            let mut next_free = free_range;
+            for row in rows.iter() {
+                let id = match explicit_of(row) {
+                    // 🔴 0.18.8: a negative explicit key is the row's key too —
+                    // it used to be swapped for the next automatic id.
+                    Some(v) => {
+                        if v >= 0 {
+                            counter.fetch_max(
+                                v.saturating_add(1),
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                        }
                         v
                     }
-                    _ => counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                    None => match next_free {
+                        Some(id) => {
+                            next_free = Some(id + 1);
+                            id
+                        }
+                        None => self.next_free_auto_increment_id(table_name, &counter)?,
+                    },
                 };
-                if !(0..=i64::MAX - 1000).contains(&id) {
-                    return Err(StorageError::AutoIncrementOverflow(table_name.to_string()));
+                highest_key = Some(highest_key.map_or(id, |h| h.max(id)));
+                row_ids.push(crate::database::pk_key::pk_row_id(id));
+            }
+            // 🔴 0.18.8: the counter is persisted with the keys this batch put
+            // rows under — it is written at checkpoint from the registry,
+            // which until now only the single-row paths told.
+            if let Some(highest) = highest_key {
+                if let Err(e) = self
+                    .table_registry
+                    .update_auto_increment_counter(table_name, highest)
+                {
+                    warn_log!(
+                        "[MoteDB] Auto-increment counter update failed for {}: {}",
+                        table_name,
+                        e
+                    );
                 }
-                row_ids.push(id as u64);
             }
         } else {
             // Non-AUTO_INCREMENT: use PK value as row_id (matching insert_row_to_table).
@@ -3642,6 +3750,13 @@ impl MoteDB {
             }
         }
 
+        // 🔴 0.18.8: a row stored under an internal id takes the next of 2^32 — past the
+        // last one it took the key of another (see `pk_key`). Said for the whole batch,
+        // before anything is written.
+        for &id in &row_ids {
+            crate::database::pk_key::check_internal_row_id(table_name, id)?;
+        }
+
         // 3.5 Fill AUTO_INCREMENT PK column values in rows
         let mut rows = rows;
         if auto_inc {
@@ -3651,7 +3766,12 @@ impl MoteDB {
                         while row.len() <= pk_col.position {
                             row.push(Value::Null);
                         }
-                        row[pk_col.position] = Value::Integer(row_ids[i] as i64);
+                        // 🔴 0.18.8: only a row that asked for an automatic id —
+                        // one with an explicit key keeps it (a negative key's
+                        // row id is not the key).
+                        if matches!(row.get(pk_col.position), None | Some(Value::Null)) {
+                            row[pk_col.position] = Value::Integer(row_ids[i] as i64);
+                        }
                     }
                 }
             }
@@ -3878,7 +3998,50 @@ impl MoteDB {
                 .clone()
         };
         let start_id = counter.fetch_add(n as i64, std::sync::atomic::Ordering::Relaxed);
-        let row_ids: Vec<u64> = (0..n).map(|i| (start_id + i as i64) as u64).collect();
+        // 🔴 0.18.8: the limit is the table's 2^32 keys (see the single-row path).
+        if start_id < 0 || start_id as i128 + n as i128 > crate::database::pk_key::KEY_COUNT as i128
+        {
+            return Err(crate::database::pk_key::auto_increment_exhausted(
+                table_name, start_id,
+            ));
+        }
+        // 🔴 0.18.8: a counter that is behind anyway skips the ids in use (see
+        // `next_free_auto_increment_id`). The range just taken is walked once;
+        // ids found in use are replaced from the counter, so a row of the batch
+        // never takes the key of a live row — and no id is taken that no row
+        // gets.
+        let store = self
+            .col_segment_stores
+            .get(table_name)
+            .map(|e| Arc::clone(e.value()));
+        let free = |id: i64| -> Result<bool> {
+            match &store {
+                Some(s) if id as u64 <= s.highest_row_id() => {
+                    Ok(!s.has_live_key(self.make_composite_key(table_name, id as u64))?)
+                }
+                _ => Ok(true),
+            }
+        };
+        let mut row_ids: Vec<u64> = Vec::with_capacity(n);
+        for candidate in start_id..start_id + n as i64 {
+            if free(candidate)? {
+                row_ids.push(candidate as u64);
+            }
+        }
+        while row_ids.len() < n {
+            let id = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if !(0..crate::database::pk_key::KEY_COUNT).contains(&id) {
+                return Err(crate::database::pk_key::auto_increment_exhausted(
+                    table_name, id,
+                ));
+            }
+            if free(id)? {
+                row_ids.push(id as u64);
+            }
+        }
+        let _ = self
+            .table_registry
+            .update_auto_increment_counter(table_name, row_ids.last().copied().unwrap_or(0) as i64);
         let mut rows = rows;
         // Fill PK column values in-place (no clone).
         if let Some(pk_pos) = pk_pos {
@@ -3907,6 +4070,11 @@ impl MoteDB {
             .and_then(|pk| schema.get_column(pk))
             .map(|c| c.position)
             .expect("gate checked pk presence");
+        // 🔴 0.18.8: the table is asked in storage too — the cache this path
+        // trusts is empty after every `open()` (see `batch_primary_keys_taken`).
+        if let Some(e) = self.batch_primary_keys_taken(table_name, schema, &rows)? {
+            return Err(e);
+        }
         let row_ids: Vec<u64> = rows
             .iter()
             .map(|r| match r.get(pk_pos) {
@@ -4426,6 +4594,266 @@ impl MoteDB {
     /// and the answer is one load: the table's store is not looked up. (It
     /// was on every write: a single-row `INSERT` cost 90 ns more, 6% of its
     /// way through the engine without the fsync.)
+    /// The integer primary key of `row` when its key column holds one.
+    fn primary_key_of(schema: &crate::types::TableSchema, row: &Row) -> Option<i64> {
+        let pos = crate::database::pk_key::integer_pk_position(schema)?;
+        match row.get(pos) {
+            Some(Value::Integer(v)) => Some(*v),
+            _ => None,
+        }
+    }
+
+    /// 🔴 0.18.8: the primary key of the row stored under the key of integer
+    /// primary key `pk` of `table_name`, if there is one — `pk` itself, or
+    /// that of another row sharing its 32 bits (see `primary_key_taken_error`).
+    pub(crate) fn integer_pk_place_taken_by(
+        &self,
+        table_name: &str,
+        schema: &crate::types::TableSchema,
+        pk: i64,
+    ) -> Result<Option<i64>> {
+        let Some(pos) = crate::database::pk_key::integer_pk_position(schema) else {
+            return Ok(None);
+        };
+        match self.get_table_row(table_name, crate::database::pk_key::pk_row_id(pk))? {
+            Some(row) => Ok(Some(match row.get(pos) {
+                Some(Value::Integer(v)) => *v,
+                _ => pk,
+            })),
+            None => Ok(None),
+        }
+    }
+
+    /// 🔴 0.18.8: the error to refuse a batch with, when one of its rows has
+    /// an integer primary key whose place is taken — by a row of the table,
+    /// or by an earlier row of the same batch under the other spelling of the
+    /// same 32-bit key.
+    ///
+    /// The table is asked in storage, not through the primary-key cache: the
+    /// cache is empty after every `open()` and bounded, and the batch paths
+    /// that trusted it (multi-row `INSERT`, `insert_rows`, and from 100 rows
+    /// up with explicit keys) wrote over a row whose key they were inserting
+    /// again — the statement said success, the old row was gone. The single-
+    /// row path already asked storage.
+    fn batch_primary_keys_taken(
+        &self,
+        table_name: &str,
+        schema: &crate::types::TableSchema,
+        rows: &[Row],
+    ) -> Result<Option<StorageError>> {
+        let Some(pos) = crate::database::pk_key::integer_pk_position(schema) else {
+            return Ok(None);
+        };
+        // A batch of automatic ids (the bulk load) has no key to ask about.
+        if !rows
+            .iter()
+            .any(|row| matches!(row.get(pos), Some(Value::Integer(_))))
+        {
+            return Ok(None);
+        }
+        let mut places: std::collections::HashMap<u64, i64> =
+            std::collections::HashMap::with_capacity(rows.len());
+        for row in rows {
+            let Some(Value::Integer(pk)) = row.get(pos) else {
+                continue;
+            };
+            let place = crate::database::pk_key::pk_row_id(*pk);
+            if let Some(first) = places.get(&place) {
+                let value = Value::Integer(*pk);
+                return Ok(Some(Self::primary_key_taken_error(
+                    table_name,
+                    &value,
+                    Some(*first),
+                )));
+            }
+            places.insert(place, *pk);
+        }
+        // 🔒 An Arc, not the map's guard: the point read below may have to
+        // create the table's store.
+        let Some(store) = self
+            .col_segment_stores
+            .get(table_name)
+            .map(|e| Arc::clone(e.value()))
+        else {
+            return Ok(None);
+        };
+        // Above the highest key the table has, no place is taken (one load —
+        // see `highest_row_id`).
+        let highest = store.highest_row_id();
+        for row in rows {
+            let Some(Value::Integer(pk)) = row.get(pos) else {
+                continue;
+            };
+            let place = crate::database::pk_key::pk_row_id(*pk);
+            if place > highest {
+                continue;
+            }
+            if store.has_live_key(self.make_composite_key(table_name, place))? {
+                let taken_by = self.integer_pk_place_taken_by(table_name, schema, *pk)?;
+                let value = Value::Integer(*pk);
+                return Ok(Some(Self::primary_key_taken_error(
+                    table_name, &value, taken_by,
+                )));
+            }
+        }
+        Ok(None)
+    }
+
+    /// 🔴 0.18.8: whether a live row of `table_name` has `pk_value` in the
+    /// primary key column `pk_name` — asked of the column index on it, the one
+    /// a primary key the table is not stored under is checked through
+    /// (`pk_key::indexed_pk_position`). Without such an index (a key column a
+    /// column index cannot hold) nothing is asked: false.
+    fn primary_key_is_in_store(
+        &self,
+        table_name: &str,
+        pk_name: &str,
+        pk_value: &Value,
+    ) -> Result<bool> {
+        let Ok(found) = self.query_by_column(table_name, pk_name, pk_value) else {
+            return Ok(false);
+        };
+        for &rid in &found {
+            if self.get_table_row(table_name, rid)?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// 🔴 0.18.8: the error of a primary key whose place is taken. The row
+    /// under the key of an integer primary key may be the row of ANOTHER key
+    /// that shares its 32 bits — a negative key and a non-negative one from
+    /// 2^31 up are kept in the same place, and an earlier release stored keys
+    /// beyond the range by their low bits. Until 0.18.8 both were reported as
+    /// a duplicate of the key being inserted, which they are not.
+    pub(crate) fn primary_key_taken_error(
+        table_name: &str,
+        pk_value: &Value,
+        taken_by: Option<i64>,
+    ) -> StorageError {
+        if let (Value::Integer(pk), Some(other)) = (pk_value, taken_by) {
+            if other != *pk {
+                let why = if crate::database::pk_key::pk_is_storable(other) {
+                    "a negative key and a non-negative one from 2147483648 up are kept in \
+                     the same place"
+                } else {
+                    "an earlier release stored a key beyond the range by its low bits"
+                };
+                return StorageError::InvalidData(format!(
+                    "primary key {pk} of table '{table_name}' cannot be stored: its place is \
+                     taken by the row whose primary key is {other} — {why}"
+                ));
+            }
+        }
+        StorageError::InvalidData(format!(
+            "Duplicate primary key {:?} for table '{}'",
+            pk_value, table_name
+        ))
+    }
+
+    /// 🔴 0.18.8: the next id the table's AUTO_INCREMENT counter hands out that
+    /// no row holds. The counter is kept above every key in use — by the
+    /// inserts, by an explicit id, by a row moved to a higher key, and at
+    /// `open()` — and this is the last line behind all of them: a counter
+    /// that is behind anyway (a database written by an earlier release) skips
+    /// the ids in use instead of handing out the key of a live row, which the
+    /// insert then wrote over. An id above every key the table holds is free
+    /// without a read: one atomic load.
+    pub(crate) fn next_free_auto_increment_id(
+        &self,
+        table_name: &str,
+        counter: &std::sync::atomic::AtomicI64,
+    ) -> Result<i64> {
+        // 🔒 An Arc, not the map's guard (the read below can flush).
+        let store = self
+            .col_segment_stores
+            .get(table_name)
+            .map(|e| Arc::clone(e.value()));
+        loop {
+            let id = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if !(0..crate::database::pk_key::KEY_COUNT).contains(&id) {
+                return Err(crate::database::pk_key::auto_increment_exhausted(
+                    table_name, id,
+                ));
+            }
+            if let Some(store) = &store {
+                if id as u64 <= store.highest_row_id() {
+                    if store.has_live_key(self.make_composite_key(table_name, id as u64))? {
+                        continue;
+                    }
+                }
+            }
+            return Ok(id);
+        }
+    }
+
+    /// 🔴 0.18.8: move the table's AUTO_INCREMENT counter past `id` and persist
+    /// it — said of a row that now lives under `id` without having taken it
+    /// from the counter (an UPDATE of the id).
+    pub(crate) fn advance_auto_increment_past(
+        &self,
+        table_name: &str,
+        schema: &crate::types::TableSchema,
+        id: i64,
+    ) {
+        let counter = self
+            .table_auto_increment
+            .entry(table_name.to_string())
+            .or_insert_with(|| {
+                Arc::new(std::sync::atomic::AtomicI64::new(
+                    schema.get_auto_increment_start(),
+                ))
+            })
+            .value()
+            .clone();
+        let _ = counter.fetch_max(id.saturating_add(1), std::sync::atomic::Ordering::Relaxed);
+        let _ = self
+            .table_registry
+            .update_auto_increment_counter(table_name, id);
+    }
+
+    /// 🔴 0.18.8: the highest primary key a row of the table holds, for a
+    /// table whose primary key is an Integer column — from the highest key the
+    /// table stores down to the first live row. `ALTER TABLE … AUTO_INCREMENT`
+    /// and the counter's recovery at `open()` ask it: the counter may not be
+    /// set to a key in use. The key is read from the row itself, not from its
+    /// place — the upper half of the key space spells a negative key and a
+    /// non-negative one alike (see `pk_key`). A row an earlier release stored
+    /// under a key beyond the range is not a key to stay above.
+    pub(crate) fn highest_live_integer_key(
+        &self,
+        table_name: &str,
+        schema: &crate::types::TableSchema,
+    ) -> Result<Option<i64>> {
+        let Some(pos) = crate::database::pk_key::integer_pk_position(schema) else {
+            return Ok(None);
+        };
+        // 🔒 An Arc, not the map's guard (the read below can flush).
+        let Some(store) = self
+            .col_segment_stores
+            .get(table_name)
+            .map(|e| Arc::clone(e.value()))
+        else {
+            return Ok(None);
+        };
+        let mut place = store.highest_row_id();
+        loop {
+            if let Some(row) = store.get(self.make_composite_key(table_name, place)) {
+                return Ok(match row.get(pos) {
+                    Some(Value::Integer(pk)) if crate::database::pk_key::pk_is_storable(*pk) => {
+                        Some(*pk)
+                    }
+                    _ => None,
+                });
+            }
+            if place == 0 {
+                return Ok(None);
+            }
+            place -= 1;
+        }
+    }
+
     pub(crate) fn refuse_writes_to_table(&self, table_name: &str) -> Result<()> {
         if !crate::storage::col_segment::ColSegmentStore::any_unsettled_store() {
             return Ok(());
@@ -5454,5 +5882,271 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0], vec![Value::Integer(1), Value::Integer(10)]);
         assert_eq!(rows[1], vec![Value::Integer(2), Value::Integer(20)]);
+    }
+}
+
+#[cfg(test)]
+mod key_space_tests {
+    use crate::types::Value;
+    use crate::Database;
+    use std::sync::atomic::Ordering;
+    use tempfile::TempDir;
+
+    fn exec(db: &Database, sql: &str) {
+        db.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+
+    fn said(db: &Database, sql: &str) -> String {
+        match db.execute(sql) {
+            Ok(_) => "Ok".to_string(),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    /// The first column of every row.
+    fn column(db: &Database, sql: &str) -> Vec<i64> {
+        db.query(sql)
+            .unwrap()
+            .iter()
+            .map(|r| match &r[0] {
+                Value::Integer(i) => *i,
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    /// A table without an integer primary key keeps its rows under ids the
+    /// database hands out — 32 bits wide, like every key (see `pk_key`). Past
+    /// the last one the insert is refused; until 0.18.8 the row took the key of
+    /// another.
+    #[test]
+    fn a_table_without_a_primary_key_stops_at_its_last_row_id() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let db = Database::create(root).unwrap();
+        exec(&db, "CREATE TABLE t (a INT)");
+        let last = crate::database::pk_key::KEY_COUNT as u64 - 2;
+        db.engine().next_row_id.store(last, Ordering::SeqCst);
+        exec(&db, "INSERT INTO t VALUES (0)");
+        exec(&db, "INSERT INTO t VALUES (1)");
+        let err = said(&db, "INSERT INTO t VALUES (2)");
+        assert!(
+            err.contains("row ids exhausted at 4294967296") && err.contains("32 bits"),
+            "{err}"
+        );
+        assert_eq!(column(&db, "SELECT COUNT(*) FROM t"), vec![2]);
+        db.checkpoint().unwrap();
+        db.close().unwrap();
+        // The two rows are where their ids say, at the top of the key space.
+        let db = Database::open(root).unwrap();
+        assert_eq!(column(&db, "SELECT a FROM t ORDER BY a"), vec![0, 1]);
+        db.close().unwrap();
+    }
+
+    /// A counter that is behind anyway — the one a database written by an
+    /// earlier release comes with — skips the keys in use on every path that
+    /// hands ids out: one row, a few rows, a bulk batch.
+    #[test]
+    fn a_counter_that_is_behind_skips_the_keys_in_use() {
+        let dir = TempDir::new().unwrap();
+        let db = Database::create(dir.path()).unwrap();
+        exec(
+            &db,
+            "CREATE TABLE g (id INT PRIMARY KEY AUTO_INCREMENT, v INT)",
+        );
+        for v in 0..5 {
+            exec(&db, &format!("INSERT INTO g (v) VALUES ({v})"));
+        }
+        let counter =
+            std::sync::Arc::clone(db.engine().table_auto_increment.get("g").unwrap().value());
+
+        counter.store(2, Ordering::SeqCst);
+        exec(&db, "INSERT INTO g (v) VALUES (10)");
+        assert_eq!(column(&db, "SELECT id FROM g WHERE v = 10"), vec![6]);
+
+        counter.store(3, Ordering::SeqCst);
+        exec(&db, "INSERT INTO g (v) VALUES (11), (12), (13)");
+        assert_eq!(
+            column(&db, "SELECT id FROM g WHERE v BETWEEN 11 AND 13 ORDER BY v"),
+            vec![7, 8, 9]
+        );
+
+        counter.store(4, Ordering::SeqCst);
+        let batch: Vec<String> = (0..100).map(|i| format!("({})", 1000 + i)).collect();
+        exec(
+            &db,
+            &format!("INSERT INTO g (v) VALUES {}", batch.join(", ")),
+        );
+        let bulk = db
+            .query("SELECT MIN(id), MAX(id), COUNT(*) FROM g WHERE v >= 1000")
+            .unwrap();
+        assert_eq!(
+            bulk[0],
+            vec![Value::Integer(10), Value::Integer(109), Value::Integer(100)]
+        );
+        // No id was taken that no row got: the next one is the one after.
+        exec(&db, "INSERT INTO g (v) VALUES (20)");
+        assert_eq!(column(&db, "SELECT id FROM g WHERE v = 20"), vec![110]);
+
+        // Every row that was there is still there, under its own key.
+        assert_eq!(
+            column(&db, "SELECT v FROM g WHERE id <= 5 ORDER BY id"),
+            vec![0, 1, 2, 3, 4]
+        );
+        assert_eq!(column(&db, "SELECT COUNT(*) FROM g"), vec![110]);
+        db.close().unwrap();
+    }
+
+    /// `doctor` finds a row no lookup by primary key finds: one stored under
+    /// a key that is not its primary key's — what 0.18.7's UPDATE of an
+    /// AUTO_INCREMENT id left — or under the low bits of a key beyond 32 bits.
+    /// A healthy table has no such check at all.
+    #[test]
+    fn doctor_reports_rows_no_lookup_by_primary_key_finds() {
+        use crate::database::doctor::DoctorOptions;
+        let dir = TempDir::new().unwrap();
+        let db = Database::create(dir.path()).unwrap();
+        exec(
+            &db,
+            "CREATE TABLE g (id INT PRIMARY KEY AUTO_INCREMENT, v INT)",
+        );
+        exec(&db, "CREATE TABLE h (id INT PRIMARY KEY, v INT)");
+        exec(&db, "INSERT INTO h VALUES (1, 1)");
+        exec(&db, "INSERT INTO g (v) VALUES (0)");
+        db.checkpoint().unwrap();
+        let deep = DoctorOptions {
+            verify_segment_files: true,
+        };
+        let names = |db: &Database| -> Vec<String> {
+            db.doctor_with_options(&deep)
+                .checks
+                .iter()
+                .filter(|c| c.name.ends_with(".keys"))
+                .map(|c| format!("{} [{}] {}", c.name, c.status.label(), c.detail))
+                .collect()
+        };
+        assert!(names(&db).is_empty(), "{:?}", names(&db));
+
+        // What 0.18.7 left: the row under key 1, with id 100 inside.
+        let engine = db.engine();
+        let store = engine.get_or_create_col_segment_store("g", &[]).unwrap();
+        let table_id = engine.table_registry.get_table_id("g").unwrap() as u64;
+        store
+            .append_row_ref(
+                (table_id << 32) | 1,
+                0,
+                &[Value::Integer(100), Value::Integer(0)],
+            )
+            .unwrap();
+        store
+            .append_row_ref(
+                (table_id << 32) | 2,
+                0,
+                &[Value::Integer(4294967298), Value::Integer(1)],
+            )
+            .unwrap();
+        db.checkpoint().unwrap();
+        let found = names(&db);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].starts_with("table.g.keys [FAIL]"), "{found:?}");
+        assert!(
+            found[0].contains("row stored under 1 has primary key 100")
+                && found[0].contains("row stored under 2 has primary key 4294967298")
+                && found[0].contains("1 row(s) have an integer primary key beyond 32 bits")
+                && found[0]
+                    .contains("1 row(s) are stored under a key that is not their primary key's"),
+            "{found:?}"
+        );
+        // The shallow report does not read the tables.
+        assert!(db
+            .doctor()
+            .checks
+            .iter()
+            .all(|c| !c.name.ends_with(".keys")));
+        db.close().unwrap();
+    }
+
+    /// `doctor` finds a primary key that is on more than one row of a table
+    /// that is not stored under its key — what a duplicate went in as before
+    /// 0.18.8, when such a table did not check its key after a reopen.
+    #[test]
+    fn doctor_reports_a_key_that_is_on_more_than_one_row() {
+        use crate::database::doctor::DoctorOptions;
+        let dir = TempDir::new().unwrap();
+        let db = Database::create(dir.path()).unwrap();
+        exec(&db, "CREATE TABLE s (k TEXT PRIMARY KEY, v INT)");
+        exec(&db, "INSERT INTO s VALUES ('a', 1)");
+        exec(&db, "INSERT INTO s VALUES ('b', 2)");
+        // What an earlier release left: a second row under the key 'a', at
+        // another row id.
+        let engine = db.engine();
+        let store = engine.get_or_create_col_segment_store("s", &[]).unwrap();
+        let table_id = engine.table_registry.get_table_id("s").unwrap() as u64;
+        store
+            .append_row_ref(
+                (table_id << 32) | 50,
+                0,
+                &[Value::Text("a".into()), Value::Integer(7)],
+            )
+            .unwrap();
+        db.checkpoint().unwrap();
+        let deep = DoctorOptions {
+            verify_segment_files: true,
+        };
+        let found: Vec<String> = db
+            .doctor_with_options(&deep)
+            .checks
+            .iter()
+            .filter(|c| c.name.ends_with(".keys"))
+            .map(|c| format!("{} [{}] {}", c.name, c.status.label(), c.detail))
+            .collect();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0]
+                .starts_with("table.s.keys [FAIL] 1 primary key value(s) are on more than one row")
+                && found[0].contains("Text(ArcString(\"a\"))"),
+            "{found:?}"
+        );
+        db.close().unwrap();
+    }
+
+    /// A table from an earlier release has no index on its primary key column;
+    /// `open()` builds one, and from then on the key is refused a second time.
+    #[test]
+    fn open_builds_the_index_of_a_key_that_has_none() {
+        use crate::database::index_metadata::IndexType;
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        {
+            let db = Database::create(root).unwrap();
+            exec(&db, "CREATE TABLE t (k TEXT PRIMARY KEY, v INT)");
+            exec(&db, "INSERT INTO t VALUES ('a', 1)");
+            exec(&db, "INSERT INTO t VALUES ('b', 2)");
+            // What an earlier release left: the table, its rows, no index.
+            let engine = db.engine();
+            let path = engine.column_index_path("t.k");
+            engine.index_registry.remove("t.k").unwrap();
+            engine.column_indexes.remove("t.k");
+            db.checkpoint().unwrap();
+            db.close().unwrap();
+            std::fs::remove_file(path).unwrap();
+        }
+        let db = Database::open(root).unwrap();
+        assert!(db
+            .engine()
+            .index_registry
+            .find_by_column("t", "k", IndexType::Column)
+            .is_some());
+        let err = said(&db, "INSERT INTO t VALUES ('a', 9)");
+        assert!(err.contains("Duplicate primary key"), "{err}");
+        let err = said(&db, "INSERT INTO t VALUES ('c', 3), ('b', 9)");
+        assert!(err.contains("duplicate primary key"), "{err}");
+        exec(&db, "INSERT INTO t VALUES ('c', 3)");
+        assert_eq!(
+            db.query("SELECT v FROM t WHERE k = 'c'").unwrap(),
+            vec![vec![Value::Integer(3)]]
+        );
+        assert_eq!(column(&db, "SELECT COUNT(*) FROM t"), vec![3]);
+        db.close().unwrap();
     }
 }

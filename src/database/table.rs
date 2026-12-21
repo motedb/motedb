@@ -89,15 +89,14 @@ impl MoteDB {
                 ));
                 self.pk_lookup.insert(schema.name.clone(), pk_cache);
 
-                // Only create the disk-based column index for legacy (non-
-                // ColSegmentStore) tables. ColSegmentStore tables use RowMap
-                // binary search instead.
-                // Note: ColSegmentStore is created lazily on first INSERT, so
-                // we can't check col_segment_stores here. Instead, we rely on
-                // the INSERT path creating a ColSegmentStore and the PK lookup
-                // falling back to RowMap on index miss.
-                // For now, skip the disk index entirely — it's never used by
-                // ColSegmentStore tables, and legacy tables are rare.
+                // The row map finds a row by its key only when the key is the
+                // row id — an Integer primary key. Any other primary key is
+                // checked through a column index on the key column
+                // (`pk_key::indexed_pk_position`): the table starts with it.
+                if let Some(pos) = crate::database::pk_key::indexed_pk_position(&schema) {
+                    let column = schema.columns[pos].name.clone();
+                    self.create_column_index(&schema.name, &column)?;
+                }
             }
         }
 
@@ -116,6 +115,51 @@ impl MoteDB {
         Ok(())
     }
 
+    /// 🔴 0.18.8: every table whose primary key is checked through a column
+    /// index on the key column has that index (`pk_key::indexed_pk_position`).
+    /// Tables created by an earlier release have none: their key was not
+    /// checked after a reopen, and a duplicate went in. Called at `open()`;
+    /// an index that cannot be built now is tried again at the next one.
+    pub(crate) fn ensure_primary_key_indexes(&self) -> Result<()> {
+        use crate::database::index_metadata::IndexType;
+        for table in self.table_registry.list_tables()? {
+            let schema = self.table_registry.get_table(&table)?;
+            let Some(pos) = crate::database::pk_key::indexed_pk_position(&schema) else {
+                continue;
+            };
+            let column = schema.columns[pos].name.clone();
+            if self
+                .index_registry
+                .find_by_column(&table, &column, IndexType::Column)
+                .is_some()
+            {
+                continue;
+            }
+            match self.create_column_index(&table, &column) {
+                Ok(()) => debug_log!(
+                    "[open] column index '{table}.{column}' built: the primary key is checked \
+                     through it"
+                ),
+                Err(e) => warn_log!(
+                    "[open] column index '{table}.{column}' not built ({e}); the primary key \
+                     of '{table}' is checked against this session's rows until it is"
+                ),
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `column` of `table` is a primary key checked through a column
+    /// index (see [`crate::database::pk_key::indexed_pk_position`]) — the
+    /// index on it cannot simply go.
+    pub(crate) fn is_indexed_primary_key(&self, table: &str, column: &str) -> bool {
+        let Ok(schema) = self.table_registry.get_table(table) else {
+            return false;
+        };
+        crate::database::pk_key::indexed_pk_position(&schema)
+            .is_some_and(|pos| schema.columns[pos].name == column)
+    }
+
     /// Drop a table
     ///
     /// Deletes row data (LSM tombstones), drops all indexes — the in-memory
@@ -123,6 +167,15 @@ impl MoteDB {
     /// cleans up caches, and removes table metadata.
     pub fn drop_table(&self, table_name: &str) -> Result<()> {
         ensure_open!(self);
+
+        // 🔴 0.18.8: the table's entries in the timestamp index, while its rows
+        // are still there to read. The index is the database's — DROP TABLE
+        // left them in, and the row ids were handed out again after a reopen:
+        // `query_timestamp_range` answered for the new rows.
+        let timestamp_entries = match self.table_registry.get_table(table_name) {
+            Ok(_) => self.live_timestamp_entries(table_name).unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
 
         // 1. Remove from catalog FIRST — prevents concurrent INSERT/UPDATE/DELETE
         //    from writing new data while we're cleaning up. Operations on this
@@ -248,6 +301,19 @@ impl MoteDB {
         self.col_segment_stores.remove(table_name);
         self.columnar_write_bufs.remove(table_name);
         self.columnar_sstables.remove(table_name);
+
+        // 9. 🔴 0.18.8: out of the timestamp index — the table is gone from the
+        //    catalog, so what is left with a TIMESTAMP column is "another table".
+        if !timestamp_entries.is_empty() {
+            let others = self.timestamp_tables();
+            if let Err(e) = self.drop_timestamp_entries(timestamp_entries, &others) {
+                warn_log!(
+                    "[drop_table] timestamp index entries of '{}' stay in the index: {:?}",
+                    table_name,
+                    e
+                );
+            }
+        }
         Ok(())
     }
 
@@ -324,6 +390,30 @@ impl MoteDB {
                 files.join(", ")
             );
             self.rebuild_indexes_of_table(table_name);
+            // 🔴 0.18.8: the timestamp index is the database's, not the table's —
+            // it is not built again above. Take out the entries of the rows that
+            // are no table's now; while another table has a segment that is not
+            // settled, a row that cannot be read is not known to be gone, and
+            // the entries stay until the database is whole.
+            if crate::storage::col_segment::ColSegmentStore::any_unsettled_store() {
+                warn_log!(
+                    "[forget] table '{}': a table still has a segment that is not settled; the \
+                     timestamp index keeps the entries of the rows given up until it is whole",
+                    table_name
+                );
+            } else {
+                match self.purge_dead_timestamp_entries() {
+                    Ok(0) => {}
+                    Ok(n) => {
+                        debug_log!("[forget] timestamp index: {n} entries of gone rows taken out")
+                    }
+                    Err(e) => warn_log!(
+                        "[forget] table '{}': the timestamp index keeps the entries of the rows \
+                         given up ({e})",
+                        table_name
+                    ),
+                }
+            }
         }
         Ok((given_up, back))
     }

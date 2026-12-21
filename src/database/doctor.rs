@@ -24,6 +24,9 @@ pub struct DoctorOptions {
     /// made for the whole file at once. Reads as many bytes as the tables
     /// hold; a file written before 0.18.8 has no checksums and is reported as
     /// unchecked. Without it, only what a read already found is reported.
+    /// Reads the primary key column of every table with an integer primary key
+    /// too, and reports the rows no lookup by primary key finds
+    /// (`table.<table>.keys`).
     pub verify_segment_files: bool,
 }
 
@@ -534,6 +537,132 @@ impl MoteDB {
                 "{idx_checked} on-disk index file(s) audited: {idx_fail} structural failure(s), {idx_warn} with orphans"
             ),
         });
+
+        // ── 🔴 0.18.8 (with `verify_segment_files`): every row under the key of
+        // its integer primary key. A lookup by primary key reads that key and
+        // counts the row only if its primary key is the one asked for; a row
+        // elsewhere, or one written under the low bits of a key beyond 32
+        // bits by an earlier release, is a row no lookup finds. And: one
+        // primary key value on more than one row of a table that is not
+        // stored under its key — such a table did not check its key after a
+        // reopen before 0.18.8. Reads the primary key column of every such
+        // table — which is why it is part of the deep check and not of
+        // `doctor()`.
+        if options.verify_segment_files {
+            for table in self.table_registry.list_tables().unwrap_or_default() {
+                let Ok(schema) = self.table_registry.get_table(&table) else {
+                    continue;
+                };
+                let keyed = crate::database::pk_key::integer_pk_position(&schema);
+                let Some(pos) =
+                    keyed.or_else(|| crate::database::pk_key::indexed_pk_position(&schema))
+                else {
+                    continue;
+                };
+                // 🔒 An Arc, not the map's guard: the scan below is long.
+                let Some(store) = self
+                    .col_segment_stores
+                    .get(&table)
+                    .map(|e| std::sync::Arc::clone(e.value()))
+                else {
+                    continue;
+                };
+                let Some(pos) = keyed else {
+                    let mut seen: std::collections::HashSet<crate::database::pk_cache::PkKey> =
+                        std::collections::HashSet::new();
+                    let mut twice: Vec<crate::types::Value> = Vec::new();
+                    for (_, row) in store.scan_projected_filtered(None, &[pos], &|_| true) {
+                        let Some(value) = row.first() else {
+                            continue;
+                        };
+                        if matches!(value, crate::types::Value::Null) {
+                            continue;
+                        }
+                        if !seen.insert(crate::database::pk_cache::PkKey::from_value(value)) {
+                            twice.push(value.clone());
+                        }
+                    }
+                    if twice.is_empty() {
+                        continue;
+                    }
+                    let shown = twice
+                        .iter()
+                        .take(3)
+                        .map(|v| format!("{v:?}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    checks.push(DoctorCheck {
+                        name: format!("table.{table}.keys"),
+                        status: DoctorStatus::Fail,
+                        detail: format!(
+                            "{} primary key value(s) are on more than one row ({}): before \
+                             0.18.8 a table whose primary key is not an Integer column did not \
+                             check the key after a reopen; such rows are found by a scan, and \
+                             only one of them by the key — copy them out, delete the extras, \
+                             insert them again",
+                            twice.len(),
+                            shown
+                        ),
+                    });
+                    continue;
+                };
+                let mut beyond: Vec<(i64, u64)> = Vec::new();
+                let mut elsewhere: Vec<(i64, u64)> = Vec::new();
+                for (key, row) in store.scan_projected_filtered(None, &[pos], &|_| true) {
+                    let Some(crate::types::Value::Integer(pk)) = row.first() else {
+                        continue;
+                    };
+                    let place = key & 0xFFFF_FFFF;
+                    if !crate::database::pk_key::pk_is_storable(*pk) {
+                        beyond.push((*pk, place));
+                    } else if crate::database::pk_key::pk_row_id(*pk) != place {
+                        elsewhere.push((*pk, place));
+                    }
+                }
+                if beyond.is_empty() && elsewhere.is_empty() {
+                    continue;
+                }
+                let rows = |found: &[(i64, u64)]| -> String {
+                    found
+                        .iter()
+                        .take(3)
+                        .map(|(pk, place)| format!("row stored under {place} has primary key {pk}"))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                };
+                let mut detail = String::new();
+                if !beyond.is_empty() {
+                    detail.push_str(&format!(
+                        "{} row(s) have an integer primary key beyond 32 bits — an earlier \
+                         release stored them under the key's low bits, and a lookup by such a key \
+                         does not find them: {}",
+                        beyond.len(),
+                        rows(&beyond)
+                    ));
+                }
+                if !elsewhere.is_empty() {
+                    if !detail.is_empty() {
+                        detail.push_str("; ");
+                    }
+                    detail.push_str(&format!(
+                        "{} row(s) are stored under a key that is not their primary key's — an \
+                         UPDATE of an AUTO_INCREMENT id in 0.18.7 left them so, and a lookup by \
+                         primary key does not find them: {}",
+                        elsewhere.len(),
+                        rows(&elsewhere)
+                    ));
+                }
+                detail.push_str(
+                    "; such rows are read by a table scan (SELECT without WHERE on the key): \
+                     copy them out and insert them again under their primary key",
+                );
+                checks.push(DoctorCheck {
+                    name: format!("table.{table}.keys"),
+                    status: DoctorStatus::Fail,
+                    detail,
+                });
+            }
+        }
 
         // ── Memory rollup ──
         checks.push(DoctorCheck {

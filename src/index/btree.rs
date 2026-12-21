@@ -1729,6 +1729,28 @@ impl BTree {
         Ok(())
     }
 
+    /// Visit every entry in key order, one leaf at a time — for a pass over
+    /// the whole tree that must not hold a copy of it.
+    pub fn for_each_entry(&self, visit: &mut dyn FnMut(u64, u64)) -> Result<()> {
+        let root_id = *self.root_page_id.read();
+        if root_id == 0 {
+            return Ok(());
+        }
+        let mut leaf_id = self.leftmost_leaf(root_id)?;
+        while leaf_id != INVALID_PAGE_ID {
+            let page_arc = self.load_page(leaf_id)?;
+            let page = page_arc.read();
+            if !page.is_leaf {
+                return Err(StorageError::Index("Expected leaf node".into()));
+            }
+            for i in 0..page.num_keys {
+                visit(page.keys[i], page.values[i]);
+            }
+            leaf_id = page.next_leaf;
+        }
+        Ok(())
+    }
+
     /// Scan all entries (for debugging)
     pub fn scan(&self) -> Result<Vec<(u64, u64)>> {
         let root_id = *self.root_page_id.read();

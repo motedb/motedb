@@ -2588,6 +2588,17 @@ impl QueryExecutor {
                         // read side; the txn being rolled back simply loses).
                     }
                 }
+                crate::txn::coordinator::DeltaOperation::Move {
+                    from,
+                    to,
+                    table_name,
+                    old_value,
+                    new_value,
+                } => {
+                    let old_row =
+                        std::sync::Arc::try_unwrap(old_value).unwrap_or_else(|arc| (*arc).clone());
+                    self.undo_row_move(from, to, &table_name, &old_row, &new_value);
+                }
                 crate::txn::coordinator::DeltaOperation::Delete(_row_id, table_name, old_value) => {
                     let old_row =
                         std::sync::Arc::try_unwrap(old_value).unwrap_or_else(|arc| (*arc).clone());
@@ -3775,6 +3786,17 @@ impl QueryExecutor {
                                             &schema,
                                         );
                                     }
+                                }
+                                crate::txn::coordinator::DeltaOperation::Move {
+                                    from,
+                                    to,
+                                    table_name,
+                                    old_value,
+                                    new_value,
+                                } => {
+                                    let old_row = std::sync::Arc::try_unwrap(old_value)
+                                        .unwrap_or_else(|arc| (*arc).clone());
+                                    self.undo_row_move(from, to, &table_name, &old_row, &new_value);
                                 }
                                 crate::txn::coordinator::DeltaOperation::Delete(
                                     _row_id,
@@ -10988,6 +11010,19 @@ impl QueryExecutor {
         let Some((pk_idx, _col_name, literal)) = pk_term else {
             return Ok(None);
         };
+        // 🔴 0.18.8: the key as its column stores it. A TIMESTAMP key written as
+        // its micros used to take the Integer branch below — the low 32 bits of
+        // the micros for a row id — and the lookup answered empty. A spelling
+        // the column cannot hold is for the general path to say.
+        let literal = match schema
+            .primary_key()
+            .and_then(|n| schema.get_column(n))
+            .map(|c| crate::index::column_value::normalize_for_column(&c.col_type, &literal))
+        {
+            Some(Ok(v)) => v,
+            Some(Err(_)) => return Ok(None),
+            None => literal,
+        };
         // 剩余条件：AND 链里除主键等值之外的那些项。
         let residual: Option<Expr> = {
             let mut rest = conjuncts
@@ -11097,6 +11132,18 @@ impl QueryExecutor {
                 }
             },
         };
+        // 🔴 0.18.8: the row under that key has to BE the row of this primary key.
+        // It may not be: one written by an earlier release beyond the range is
+        // kept by its low bits, and a negative key shares its place with one from
+        // 2^31 up. Not this row → the general path, which evaluates the predicate
+        // on the stored values.
+        if let Value::Integer(pk) = &literal {
+            if let Some(pos) = crate::database::pk_key::integer_pk_position(&schema) {
+                if !crate::database::pk_key::row_has_pk(&row, pos, *pk) {
+                    return Ok(None);
+                }
+            }
+        }
         // 剩余条件在这一行上求值（与全扫描路径同一套规则：只有 Bool(true) 算命中，
         // 求值出错视为不命中）。
         if let Some(r) = &residual {
@@ -22378,6 +22425,10 @@ impl QueryExecutor {
                 .cloned()
                 .filter(|v| !matches!(v, Value::Null));
 
+            // 🔴 0.18.8: whether the conflicting row is this transaction's own —
+            // inserted by it and still only in the write_set. Such a row is
+            // updated there; it has no storage version to write or to undo.
+            let mut existing_in_write_set = false;
             let existing: Option<(RowId, Row)> = match (&proposed_pk, txn_id) {
                 (Some(pk_value), None) => {
                     let pk_value = pk_value.clone();
@@ -22409,6 +22460,7 @@ impl QueryExecutor {
                         for (rid, row) in self.txn_write_set_rows(&stmt.table) {
                             if row.get(pk_pos) == Some(&pk_value) {
                                 found = Some((rid, row));
+                                existing_in_write_set = true;
                                 break;
                             }
                         }
@@ -22422,6 +22474,31 @@ impl QueryExecutor {
                 Some((rid, existing_row)) => match &oc.action {
                     ConflictAction::Ignore | ConflictAction::DoNothing => continue,
                     ConflictAction::Replace => {
+                        if let Some(tid) = txn_id {
+                            if existing_in_write_set {
+                                // 🔴 0.18.8: the row is this transaction's own and
+                                // in the write_set only — the new row takes its
+                                // place there. Written to storage as it was, the
+                                // old row came back with the undo at ROLLBACK, and
+                                // the insert below met its own buffered key.
+                                let _ = self.db.txn_coordinator.record_savepoint_delta(
+                                    tid,
+                                    crate::txn::coordinator::DeltaOperation::UpdateBuffered(
+                                        rid,
+                                        stmt.table.clone(),
+                                        Arc::new(existing_row.clone()),
+                                    ),
+                                );
+                                self.db.txn_coordinator.update_write_set_row(
+                                    tid,
+                                    &stmt.table,
+                                    rid,
+                                    new_row,
+                                )?;
+                                affected_rows += 1;
+                                continue;
+                            }
+                        }
                         // Delete the old row first, then insert the new one
                         // below (full-row replacement semantics). Undo delta
                         // mirrors execute_delete_pk's transactional path.
@@ -22488,6 +22565,22 @@ impl QueryExecutor {
 
                         // Undo/bookkeeping mirrors execute_update_pk.
                         if let Some(tid) = txn_id {
+                            if existing_in_write_set {
+                                // 🔴 0.18.8: the row is this transaction's own and
+                                // in the write_set only — the update stays there
+                                // (a changed integer key moves it, as for any
+                                // buffered row). Written to storage as it was, the
+                                // row stayed there after ROLLBACK.
+                                self.apply_new_row_to_buffered_row(
+                                    &stmt.table,
+                                    schema,
+                                    rid,
+                                    &existing_row,
+                                    updated_row,
+                                )?;
+                                affected_rows += 1;
+                                continue;
+                            }
                             let updated = self.db.txn_coordinator.update_write_set_row(
                                 tid,
                                 &stmt.table,
@@ -22497,10 +22590,12 @@ impl QueryExecutor {
                             if !updated {
                                 let _ = self.db.txn_coordinator.record_write_delta(
                                     tid,
-                                    crate::txn::coordinator::DeltaOperation::Update(
+                                    self.storage_update_delta(
+                                        &schema,
+                                        &stmt.table,
                                         rid,
-                                        stmt.table.clone(),
-                                        std::sync::Arc::new(existing_row.clone()),
+                                        &existing_row,
+                                        &updated_row,
                                     ),
                                 );
                             }
@@ -23248,11 +23343,7 @@ impl QueryExecutor {
                 // PK change fallback (rare): legacy in-place + undo delta.
                 let _ = self.db.txn_coordinator.record_write_delta(
                     tid,
-                    crate::txn::coordinator::DeltaOperation::Update(
-                        row_id,
-                        stmt.table.clone(),
-                        Arc::new(row.clone()),
-                    ),
+                    self.storage_update_delta(&schema, &stmt.table, row_id, &row, &new_row),
                 );
                 pending_updates.push((row_id, row.clone(), new_row));
                 continue;
@@ -23819,6 +23910,78 @@ impl QueryExecutor {
     /// records the savepoint delta. Storage is not touched — the row isn't
     /// committed yet. Shared by the scan path's write_set loop and the
     /// transaction-aware PK fast path.
+    /// 🔴 0.18.8: the undo record of a transactional UPDATE that is written to
+    /// storage at once. A row whose integer primary key changed moved to the
+    /// key of the new one: the record says so, because restoring the old key
+    /// alone left the moved row there as a second row after ROLLBACK.
+    fn storage_update_delta(
+        &self,
+        schema: &crate::types::TableSchema,
+        table: &str,
+        row_id: RowId,
+        row: &Row,
+        new_row: &Row,
+    ) -> crate::txn::coordinator::DeltaOperation {
+        let table_id = self.db.table_registry.get_table_id(table).unwrap_or(0) as u64;
+        match crate::database::pk_key::moved_key(
+            schema,
+            new_row,
+            (table_id << 32) | (row_id & 0xFFFF_FFFF),
+        ) {
+            Some(to) => crate::txn::coordinator::DeltaOperation::Move {
+                from: row_id,
+                to: to & 0xFFFF_FFFF,
+                table_name: table.to_string(),
+                old_value: Arc::new(row.clone()),
+                new_value: Arc::new(new_row.clone()),
+            },
+            None => crate::txn::coordinator::DeltaOperation::Update(
+                row_id,
+                table.to_string(),
+                Arc::new(row.clone()),
+            ),
+        }
+    }
+
+    /// Undo of a [`crate::txn::coordinator::DeltaOperation::Move`]: the row
+    /// goes back to `from` the way it came — an UPDATE of the row now at `to`
+    /// whose primary key is the old one, which closes `to`, re-keys the
+    /// indexes and the caches, and takes nothing else with it. Only a row
+    /// that still is what this transaction wrote there moves back; one another
+    /// writer has changed since stays.
+    fn undo_row_move(
+        &self,
+        from: RowId,
+        to: RowId,
+        table_name: &str,
+        old_row: &Row,
+        new_row: &Arc<Row>,
+    ) {
+        let Ok(schema) = self.db.get_table_schema(table_name) else {
+            return;
+        };
+        let Ok(Some(at_to)) = self.db.get_table_row(table_name, to) else {
+            return;
+        };
+        if at_to != new_row.as_ref().as_slice() {
+            return;
+        }
+        let _ = self.db.update_row_in_table_with_schema(
+            table_name,
+            to,
+            at_to,
+            old_row.clone(),
+            &schema,
+        );
+        TXN_WROTE.with(|m| {
+            let mut m = m.borrow_mut();
+            m.remove(&(table_name.to_string(), to));
+            m.entry((table_name.to_string(), from))
+                .or_default()
+                .push(Arc::new(old_row.clone()));
+        });
+    }
+
     /// Whether a transactional UPDATE changes the PK (fallback-to-in-place
     /// detector; only Integer PKs participate in the row_id==PK invariant).
     fn txn_update_changes_pk(
@@ -23826,9 +23989,9 @@ impl QueryExecutor {
         old_row: &Row,
         new_row: &Row,
     ) -> bool {
-        if schema.is_primary_key_auto_increment() {
-            return false;
-        }
+        // 🔴 0.18.8: an AUTO_INCREMENT table's id counts. It was left out as
+        // "never changes", so its UPDATE was buffered under the OLD key and
+        // COMMIT stored the row there with the new id inside.
         schema
             .primary_key()
             .and_then(|n| schema.get_column(n))
@@ -23973,6 +24136,24 @@ impl QueryExecutor {
         row: &Row,
         new_row: Row,
     ) -> Result<()> {
+        self.apply_new_row_to_buffered_row(&stmt.table, schema, ws_row_id, row, new_row)
+    }
+
+    /// [`Self::apply_new_row_to_write_set_row`] for a row of table `table` —
+    /// also what an upsert inside a transaction applies to the row it
+    /// conflicts with, when that row is the transaction's own.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_new_row_to_buffered_row(
+        &self,
+        table: &str,
+        schema: &crate::types::TableSchema,
+        ws_row_id: RowId,
+        row: &Row,
+        new_row: Row,
+    ) -> Result<()> {
+        // 🔴 0.18.8: a row of the write_set is held to the same keys as every
+        // other (see `pk_key`).
+        crate::database::pk_key::check_rows(table, schema, std::slice::from_ref(&new_row))?;
         // 🔑 Update the write_set entry (not storage — the row isn't committed yet).
         if let Some(tid) = self.current_txn_id() {
             // 🔑 Integer PK changed on a buffered row: relocate the
@@ -24002,7 +24183,7 @@ impl QueryExecutor {
                         if target_rid != ws_row_id
                             && self
                                 .db
-                                .get_table_row(&stmt.table, target_rid)
+                                .get_table_row(&table, target_rid)
                                 .ok()
                                 .flatten()
                                 .is_some()
@@ -24010,11 +24191,11 @@ impl QueryExecutor {
                             return Err(StorageError::InvalidData(format!(
                                 "Duplicate primary key {:?} for table '{}'",
                                 Value::Integer(*new_pk),
-                                stmt.table
+                                table
                             )));
                         }
                         // ... and other buffered rows in this txn.
-                        let ws_now = self.txn_write_set_rows(&stmt.table);
+                        let ws_now = self.txn_write_set_rows(&table);
                         for (other_rid, other_row) in &ws_now {
                             if other_rid != &ws_row_id
                                 && other_row.get(pos) == Some(&Value::Integer(*new_pk))
@@ -24022,7 +24203,7 @@ impl QueryExecutor {
                                 return Err(StorageError::InvalidData(format!(
                                     "Duplicate primary key {:?} for table '{}'",
                                     Value::Integer(*new_pk),
-                                    stmt.table
+                                    table
                                 )));
                             }
                         }
@@ -24036,12 +24217,18 @@ impl QueryExecutor {
                             .txn_coordinator
                             .relocate_write_set_row(
                                 tid,
-                                &stmt.table,
+                                &table,
                                 ws_row_id,
                                 new_rid,
                                 new_row.clone(),
                             )
                             .unwrap_or(false);
+                        // 🔴 0.18.8: the table's counter passes the new key
+                        // (see `advance_auto_increment_past`).
+                        if relocated && schema.is_primary_key_auto_increment() {
+                            self.db
+                                .advance_auto_increment_past(&table, schema, new_rid as i64);
+                        }
                     }
                 }
             }
@@ -24054,16 +24241,14 @@ impl QueryExecutor {
                     tid,
                     crate::txn::coordinator::DeltaOperation::Update(
                         ws_row_id,
-                        stmt.table.clone(),
+                        table.to_string(),
                         std::sync::Arc::new(row.clone()),
                     ),
                 );
-                let _ = self.db.txn_coordinator.update_write_set_row(
-                    tid,
-                    &stmt.table,
-                    ws_row_id,
-                    new_row,
-                );
+                let _ = self
+                    .db
+                    .txn_coordinator
+                    .update_write_set_row(tid, &table, ws_row_id, new_row);
             }
         }
         Ok(())
@@ -24204,11 +24389,7 @@ impl QueryExecutor {
                 let tid = self.current_txn_id().expect("in_txn");
                 let _ = self.db.txn_coordinator.record_write_delta(
                     tid,
-                    crate::txn::coordinator::DeltaOperation::Update(
-                        row_id,
-                        stmt.table.clone(),
-                        Arc::new(row.clone()),
-                    ),
+                    self.storage_update_delta(&schema, &stmt.table, row_id, &row, &new_row),
                 );
                 self.db.update_row_in_table_with_schema(
                     &stmt.table,
@@ -24411,11 +24592,7 @@ impl QueryExecutor {
                 if !updated {
                     let _ = self.db.txn_coordinator.record_write_delta(
                         tid,
-                        crate::txn::coordinator::DeltaOperation::Update(
-                            row_id,
-                            stmt.table.clone(),
-                            Arc::new(row.clone()),
-                        ),
+                        self.storage_update_delta(&schema, &stmt.table, row_id, &row, &new_row),
                     );
                 }
             }
@@ -25003,6 +25180,25 @@ impl QueryExecutor {
 
         let index_name = &stmt.index_name;
 
+        // 🔴 0.18.8: a primary key the table is not stored under is checked
+        // through a column index on the key column. The key's own index stays;
+        // another index on the key column goes, and the key's own is built in
+        // its place.
+        let key_index = meta.index_type == IndexType::Column
+            && self
+                .db
+                .is_indexed_primary_key(&meta.table_name, &meta.column_name);
+        let own_name = format!("{}.{}", meta.table_name, meta.column_name);
+        if key_index && index_name == &own_name
+        /* cmp-gate-allow: index names, not values */
+        {
+            return Err(MoteDBError::InvalidArgument(format!(
+                "index '{index_name}' cannot be dropped: {} is the PRIMARY KEY of {}, and the \
+                 key is checked through this index",
+                meta.column_name, meta.table_name
+            )));
+        }
+
         // Remove from the appropriate DashMap collection
         match meta.index_type {
             IndexType::Vector => {
@@ -25043,6 +25239,25 @@ impl QueryExecutor {
         {
             for path in &paths {
                 crate::database::table::remove_index_files(path);
+            }
+        }
+
+        if key_index {
+            match self
+                .db
+                .create_column_index(&meta.table_name, &meta.column_name)
+            {
+                Ok(()) => debug_log!(
+                    "[drop_index] column index on the primary key of '{}' built in place of \
+                     '{}'",
+                    meta.table_name,
+                    index_name
+                ),
+                Err(e) => warn_log!(
+                    "[drop_index] column index on the primary key of '{}' not built ({e}); it \
+                     is built at the next open()",
+                    meta.table_name
+                ),
             }
         }
 
@@ -25332,11 +25547,14 @@ impl QueryExecutor {
                     )));
                 }
 
-                // Update the AUTO_INCREMENT counter
-                self.db.set_auto_increment_value(&stmt.table, new_value)?;
+                // Update the AUTO_INCREMENT counter — to the value asked for, or
+                // the one above the highest key a row holds (0.18.8).
+                let effective = self
+                    .db
+                    .auto_increment_effective_value(&stmt.table, new_value)?;
 
                 Ok(QueryResult::Definition {
-                    message: format!("Table {} AUTO_INCREMENT set to {}", stmt.table, new_value),
+                    message: format!("Table {} AUTO_INCREMENT set to {}", stmt.table, effective),
                 })
             }
             AlterTableAction::AddColumn {
@@ -25705,6 +25923,17 @@ impl QueryExecutor {
                     // won — keep their value (first-committer-wins on the
                     // read side; the txn being rolled back simply loses).
                 }
+            } else if let crate::txn::coordinator::DeltaOperation::Move {
+                from,
+                to,
+                table_name,
+                old_value,
+                new_value,
+            } = delta
+            {
+                let old_row =
+                    std::sync::Arc::try_unwrap(old_value).unwrap_or_else(|arc| (*arc).clone());
+                self.undo_row_move(from, to, &table_name, &old_row, &new_value);
             }
         }
         Ok(QueryResult::Definition {

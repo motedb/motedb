@@ -703,6 +703,11 @@ pub struct ColSegmentStore {
     /// common steady-state case after flush). Without this, every point query
     /// pays ~20-40ns of Mutex lock/unlock even when the buffer is empty.
     buffered_count: AtomicU64,
+    /// 🔴 0.18.8: the highest row id any append of this session stored (under
+    /// the table's 32 bits), seeded from the segments at open. Read by the
+    /// AUTO_INCREMENT paths to tell, in one load, that an id is above every
+    /// key the table holds (`highest_row_id`).
+    max_row_id_seen: AtomicU64,
     /// 🚀 compact_storage: segment 写入时 zstd 压缩 Fixed/Text 列。
     compact_storage: std::sync::atomic::AtomicBool,
     /// Retired segment ids whose files are not yet physically deleted.
@@ -920,6 +925,7 @@ impl ColSegmentStore {
             in_hash_cache: RwLock::new(std::collections::HashMap::new()),
             point_query_count: AtomicU64::new(0),
             buffered_count: AtomicU64::new(0),
+            max_row_id_seen: AtomicU64::new(0),
             compact_storage: std::sync::atomic::AtomicBool::new(false),
             col_cache_budget_bytes: std::sync::atomic::AtomicUsize::new(
                 DEFAULT_COL_CACHE_BUDGET_BYTES,
@@ -946,12 +952,36 @@ impl ColSegmentStore {
         // restart case: get_or_create_col_segment_store is called on a table
         // that has data on disk from a previous session.
         store.recover_from_disk();
+        store
+            .max_row_id_seen
+            .store(store.max_row_id(), Ordering::Relaxed);
         Ok(store)
     }
 
     /// Lock-free segment snapshot (Arc clone) for read paths.
     fn segs(&self) -> Arc<Vec<Arc<Segment>>> {
         self.segments.load_full()
+    }
+
+    /// 🔴 0.18.8: the highest row id any append stored, under the table's 32
+    /// bits. Takes the write buffer its caller holds: appends to one table
+    /// are thereby ordered exactly as the rows they store are, so a read and
+    /// a plain store keep the maximum — no read-modify-write per row.
+    #[inline]
+    fn note_row_id(&self, _held: &crate::storage::lsm::columnar::ColumnarSSTableBuilder, key: u64) {
+        let row_id = key & 0xFFFF_FFFF;
+        if self.max_row_id_seen.load(Ordering::Relaxed) < row_id {
+            self.max_row_id_seen.store(row_id, Ordering::Relaxed);
+        }
+    }
+
+    /// 🔴 0.18.8: no row of this table is stored under a higher row id than
+    /// this — the segments at open and every append since. A key above it is
+    /// free without asking; one at or below it is asked of the store
+    /// (`has_live_key`). A segment removed since (FORGET, a merge dropping
+    /// tombstones) can leave the answer too high — never too low.
+    pub fn highest_row_id(&self) -> u64 {
+        self.max_row_id_seen.load(Ordering::Relaxed)
     }
 
     /// 🔴 0.18.7: the segment files that could not be opened at recovery, in
@@ -1361,6 +1391,7 @@ impl ColSegmentStore {
         let mut buf = self.write_buf.lock();
         for (key, ts, row) in rows {
             buf.add_values(*key, *ts, false, row)?;
+            self.note_row_id(&buf, *key);
         }
         // 🔑 Inside the write_buf critical section: a store outside the lock
         // could land AFTER a concurrent flush's drain+publish counter update
@@ -1383,6 +1414,7 @@ impl ColSegmentStore {
         self.in_hash_cache.write().clear();
         let mut buf = self.write_buf.lock();
         buf.add_values(key, ts, false, row)?;
+        self.note_row_id(&buf, key);
         self.buffered_count
             .store(buf.num_rows as u64, Ordering::Relaxed);
         drop(buf);
@@ -1422,6 +1454,7 @@ impl ColSegmentStore {
             .store(true, std::sync::atomic::Ordering::Release);
         for (key, ts, row) in rows {
             buf.add_values(*key, *ts, false, row)?;
+            self.note_row_id(&buf, *key);
         }
         self.buffered_count
             .store(buf.num_rows as u64, Ordering::Relaxed);
@@ -1437,6 +1470,7 @@ impl ColSegmentStore {
         self.overlap_possible
             .store(true, std::sync::atomic::Ordering::Release);
         buf.add_values(key, ts, false, row)?;
+        self.note_row_id(&buf, key);
         self.buffered_count
             .store(buf.num_rows as u64, Ordering::Relaxed);
         Ok(())
@@ -1473,6 +1507,9 @@ impl ColSegmentStore {
         }
         for (key, ts, deleted, row) in ops {
             buf.add_values(*key, *ts, *deleted, row)?;
+            if !*deleted {
+                self.note_row_id(&buf, *key);
+            }
         }
         self.buffered_count
             .store(buf.num_rows as u64, Ordering::Relaxed);
@@ -1924,6 +1961,29 @@ impl ColSegmentStore {
         None
     }
 
+    /// 🔴 0.18.8: whether a live row is stored under `key` — what `get`
+    /// answers, without decoding the row. A primary-key check before a batch
+    /// INSERT asks it of every key of the batch: the primary-key cache is
+    /// empty after every `open()` and bounded, and the batch paths that
+    /// trusted it wrote over a row whose key they were inserting again.
+    pub fn has_live_key(&self, key: u64) -> Result<bool> {
+        let segs = if self.buffered_count.load(Ordering::Relaxed) > 0 {
+            let buf = self.write_buf.lock();
+            if let Some(idx) = buf.position_of(key) {
+                return Ok(!buf.deleted[idx]);
+            }
+            self.segs()
+        } else {
+            self.segs()
+        };
+        for seg in segs.iter().rev() {
+            if let Some(idx) = seg.sst.try_find_row_by_key(key)? {
+                return Ok(!seg.sst.row_map.is_deleted(idx));
+            }
+        }
+        Ok(false)
+    }
+
     /// 🚀 A4/C1: 投影点读 — 只解码 col_pos 一列 (向量/文本/定长通用)。
     /// 与 get() 同可见性语义 (buffer 新版本优先/墓碑/跨段逆序), 免掉其它
     /// 列的解码与分配 (ANN rerank 的 k_over 个候选只取向量列; fast_pk
@@ -2015,6 +2075,68 @@ impl ColSegmentStore {
                         .map(|&p| projected_value_at(seg, idx, p, &col_types[p]))
                         .collect(),
                 );
+            }
+        }
+        None
+    }
+
+    /// 🔴 0.18.8: [`Self::get_projected_multi`] and, read in the same
+    /// resolve, the `i64` stored in column `raw` of that row — as a number,
+    /// no `Value` built for it. A lookup by an integer primary key reads its
+    /// projection and checks the row's key column this way.
+    pub fn get_projected_multi_and_i64(
+        &self,
+        key: u64,
+        col_pos: &[usize],
+        raw: usize,
+    ) -> Option<(Vec<crate::types::Value>, Option<i64>)> {
+        let col_types = self.col_types.load();
+        if raw >= col_types.len() || col_pos.iter().any(|&p| p >= col_types.len()) {
+            return None;
+        }
+        let buffered_i64 = |buf: &crate::storage::lsm::columnar::ColumnarSSTableBuilder,
+                            idx: usize|
+         -> Option<i64> {
+            match decode_buffered_value(buf, raw, idx, &col_types[raw]) {
+                crate::types::Value::Integer(v) => Some(v),
+                _ => None,
+            }
+        };
+        let segs = if self.buffered_count.load(Ordering::Relaxed) > 0 {
+            let buf = self.write_buf.lock();
+            if let Some(idx) = buf.position_of(key) {
+                if buf.deleted[idx] {
+                    return None;
+                }
+                let values = col_pos
+                    .iter()
+                    .map(|&p| {
+                        if p < buf.column_buffers.len() {
+                            decode_buffered_value(&buf, p, idx, &col_types[p])
+                        } else {
+                            crate::types::Value::Null
+                        }
+                    })
+                    .collect();
+                let stored = (raw < buf.column_buffers.len())
+                    .then(|| buffered_i64(&buf, idx))
+                    .flatten();
+                return Some((values, stored));
+            }
+            self.segs()
+        } else {
+            self.segs()
+        };
+        for seg in segs.iter().rev() {
+            if let Some(idx) = seg.sst.find_row_by_key(key) {
+                if seg.sst.row_map.is_deleted(idx) {
+                    return None;
+                }
+                let values = col_pos
+                    .iter()
+                    .map(|&p| projected_value_at(seg, idx, p, &col_types[p]))
+                    .collect();
+                return Some((values, seg.read_i64_at_idx(idx, raw, &col_types[raw])));
             }
         }
         None
@@ -6499,7 +6621,7 @@ impl ColSegmentStore {
     /// array — the O(N) load dominated cold-boot time on large tables
     /// (378ms reopen on a 100K-row edge-preset DB).
     pub fn max_row_id(&self) -> u64 {
-        let mut max = 0u64;
+        let mut max = self.max_row_id_seen.load(Ordering::Relaxed);
         for (key, _) in self.write_buf.lock().latest_entries() {
             max = max.max(key & 0xFFFFFFFF);
         }

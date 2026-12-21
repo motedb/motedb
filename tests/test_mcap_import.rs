@@ -159,6 +159,14 @@ fn mcap_import_roundtrip() {
         "hook-derived scalar column (first payload byte)"
     );
 
+    // The key is the message id — channel 1, sequence 0 — as text: it is a
+    // 48-bit number, and a row's key is 32 bits (0.18.8).
+    let uid = one(
+        &db,
+        "SELECT _uid FROM topic__joint_states WHERE log_time = 1700000000000000",
+    );
+    assert_eq!(uid, Value::Text("1099511627776".into()));
+
     // Replay idempotence: same import again → PK collisions tolerated, no dup rows.
     let before = one(&db, "SELECT COUNT(*) FROM topic__joint_states");
     let _ = import_mcap_bytes(&db, &bag, &opts, &mut |_, _, _| Vec::new()).unwrap();
@@ -170,4 +178,126 @@ fn mcap_import_roundtrip() {
     let db = Database::open(dir.path().join("m.mote")).unwrap();
     let v = one(&db, "SELECT data FROM topic__joint_states WHERE log_time >= 1700000000000000 AND log_time < 1700000000001000 LIMIT 1");
     assert_eq!(as_blob(&v), (0u8..28).collect::<Vec<u8>>());
+    // A replay after the reopen is a no-op too: the key is checked through
+    // the key column's index, not only through this session's cache.
+    let _ = import_mcap_bytes(&db, &bag, &opts, &mut |_, _, _| Vec::new()).unwrap();
+    assert_eq!(
+        one(&db, "SELECT COUNT(*) FROM topic__joint_states"),
+        Value::Integer(50)
+    );
+    assert_eq!(
+        one(&db, "SELECT COUNT(*) FROM topic__camera_front"),
+        Value::Integer(30)
+    );
+}
+
+/// A bag whose `/dual` topic is published on two channels, each with the
+/// sequence numbers 0..10.
+fn synth_bag_two_channels() -> Vec<u8> {
+    let mut buf = std::io::Cursor::new(Vec::<u8>::new());
+    {
+        let mut w = WriteOptions::new().create(&mut buf).expect("mcap writer");
+        // Two publishers of one topic: the writer tells channels apart by
+        // their metadata.
+        let a = w
+            .add_channel(0, "/dual", "cdr", &BTreeMap::new())
+            .expect("channel");
+        let b = w
+            .add_channel(
+                0,
+                "/dual",
+                "cdr",
+                &BTreeMap::from([("publisher".to_string(), "2".to_string())]),
+            )
+            .expect("channel");
+        assert_ne!(a, b);
+        for i in 0..10u32 {
+            let t = 1_700_000_000_000_000_000 + i as u64 * 1_000_000;
+            w.write_to_known_channel(
+                &MessageHeader {
+                    channel_id: a,
+                    sequence: i,
+                    log_time: t,
+                    publish_time: t,
+                },
+                &[0u8; 4],
+            )
+            .expect("write a");
+            w.write_to_known_channel(
+                &MessageHeader {
+                    channel_id: b,
+                    sequence: i,
+                    log_time: t,
+                    publish_time: t,
+                },
+                &[1u8; 4],
+            )
+            .expect("write b");
+        }
+        w.finish().expect("finish");
+    }
+    buf.into_inner()
+}
+
+/// A topic published on two channels keeps every message of both: the key is
+/// (channel, sequence), and a message of either channel with one sequence
+/// number is its own row.
+///
+/// 0.18.7: the key was stored under its low 32 bits — the sequence — so the
+/// second channel's first message met the first channel's row under the same
+/// key, and the import stopped with "Duplicate primary key".
+#[test]
+fn two_channels_of_one_topic_lose_no_message() {
+    let bag = synth_bag_two_channels();
+    let dir = TempDir::new().unwrap();
+    let db = Database::create(dir.path().join("m.mote")).unwrap();
+    let opts = McapImportOptions::default();
+    let sum = import_mcap_bytes(&db, &bag, &opts, &mut |_, _, _| Vec::new()).unwrap();
+    assert_eq!(sum.topics.len(), 1);
+    assert_eq!(sum.topics[0].2, 20);
+    assert_eq!(
+        one(&db, "SELECT COUNT(*) FROM topic__dual"),
+        Value::Integer(20)
+    );
+    assert_eq!(
+        one(
+            &db,
+            "SELECT COUNT(*) FROM topic__dual WHERE data = X'01010101'"
+        ),
+        Value::Integer(10)
+    );
+    let _ = import_mcap_bytes(&db, &bag, &opts, &mut |_, _, _| Vec::new()).unwrap();
+    assert_eq!(
+        one(&db, "SELECT COUNT(*) FROM topic__dual"),
+        Value::Integer(20)
+    );
+}
+
+/// A topic table an earlier release made — `_uid INTEGER PRIMARY KEY` — takes
+/// no more messages: a 64-bit id cannot be stored under an integer primary
+/// key. The import says so before it writes anything.
+#[test]
+fn a_table_of_an_earlier_release_is_refused_by_name() {
+    let bag = synth_bag();
+    let dir = TempDir::new().unwrap();
+    let db = Database::create(dir.path().join("m.mote")).unwrap();
+    db.execute(
+        "CREATE TABLE topic__joint_states (_uid INTEGER PRIMARY KEY, log_time TIMESTAMP, \
+         publish_time TIMESTAMP, data BLOB)",
+    )
+    .unwrap();
+    let err = import_mcap_bytes(&db, &bag, &McapImportOptions::default(), &mut |_, _, _| {
+        Vec::new()
+    })
+    .map_err(|e| e.to_string())
+    .unwrap_err();
+    assert!(
+        err.contains("table 'topic__joint_states' was created by an earlier release")
+            && err.contains("_uid INTEGER PRIMARY KEY"),
+        "{err}"
+    );
+    assert_eq!(
+        one(&db, "SELECT COUNT(*) FROM topic__joint_states"),
+        Value::Integer(0)
+    );
 }

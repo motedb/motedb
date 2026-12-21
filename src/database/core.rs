@@ -1960,8 +1960,24 @@ impl MoteDB {
         {
             enum ReplayOp {
                 Row(crate::types::Row),
+                /// 🔴 0.18.8: the new version of a row whose integer primary key
+                /// changed — stored under the key of the new one, the old key
+                /// closed.
+                Moved {
+                    to: u64,
+                    row: crate::types::Row,
+                },
                 Tombstone,
             }
+            // 🔴 0.18.8: an UPDATE moves such a row to the key of its new primary
+            // key; its WAL record names the old key only. Replayed there, the
+            // row came back under a key that is not its own — and above the
+            // tombstone that had closed the old key, as a second row with the
+            // new primary key.
+            let moved_to = |table_name: &str, key: u64, row: &crate::types::Row| -> Option<u64> {
+                let schema = db.table_registry.get_table(table_name).ok()?;
+                crate::database::pk_key::moved_key(&schema, row, key)
+            };
             let mut by_table: std::collections::HashMap<String, Vec<(u64, ReplayOp)>> =
                 std::collections::HashMap::new();
             for records in recovered_records.values() {
@@ -2016,12 +2032,13 @@ impl MoteDB {
                             ..
                         } => {
                             let table_id = db.table_registry.get_table_id(table_name).unwrap_or(0);
-                            (
-                                table_name.clone(),
-                                ((table_id as u64) << 32) | (*row_id & 0xFFFFFFFF),
-                                *txn_id,
-                                ReplayOp::Row(new_data.clone()),
-                            )
+                            let key = ((table_id as u64) << 32) | (*row_id & 0xFFFFFFFF);
+                            let row = new_data.clone();
+                            let op = match moved_to(table_name, key, &row) {
+                                Some(to) => ReplayOp::Moved { to, row },
+                                None => ReplayOp::Row(row),
+                            };
+                            (table_name.clone(), key, *txn_id, op)
                         }
                         WALRecord::UpdateRaw {
                             table_name,
@@ -2039,12 +2056,12 @@ impl MoteDB {
                                 Ok(r) => {
                                     let table_id =
                                         db.table_registry.get_table_id(table_name).unwrap_or(0);
-                                    (
-                                        table_name.clone(),
-                                        ((table_id as u64) << 32) | (*row_id & 0xFFFFFFFF),
-                                        *txn_id,
-                                        ReplayOp::Row(r),
-                                    )
+                                    let key = ((table_id as u64) << 32) | (*row_id & 0xFFFFFFFF);
+                                    let op = match moved_to(table_name, key, &r) {
+                                        Some(to) => ReplayOp::Moved { to, row: r },
+                                        None => ReplayOp::Row(r),
+                                    };
+                                    (table_name.clone(), key, *txn_id, op)
                                 }
                                 Err(_) => continue,
                             }
@@ -2117,6 +2134,17 @@ impl MoteDB {
                             // the ALTER backfill did for already-stored rows.
                             Self::coerce_row_to_schema(&schema, &mut row);
                             store.append_row_ref(key, ts, &row)
+                        }
+                        ReplayOp::Moved { to, mut row } => {
+                            Self::coerce_row_to_schema(&schema, &mut row);
+                            // The old key first, the new one after it: both are
+                            // in one buffer, and newest-wins is by position.
+                            store.append_tombstone(key, ts).and_then(|()| {
+                                let ts = db
+                                    .write_lsn
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                store.append_row_ref(to, ts, &row)
+                            })
                         }
                         ReplayOp::Tombstone => store.append_tombstone(key, ts),
                     };
@@ -2315,6 +2343,14 @@ impl MoteDB {
             }
         }
 
+        // 🔴 0.18.8: a primary key the table is not stored under is checked
+        // through a column index on the key column. Tables from an earlier
+        // release have none — built now, from the rows the table has (the
+        // replay above is done). Read-only opens take no index files.
+        if !config.read_only {
+            db.ensure_primary_key_indexes()?;
+        }
+
         // 🔴 B17: 向量索引 / i-Octree 按表数据重建。这两类索引在运行中只随批量写入
         // 路径落盘（多值 INSERT、checkpoint 刷缓冲时的批量路径），完整落盘只在
         // close() / Drop; 重开时又是从磁盘原样加载，WAL 回放只把行写回列段存储。
@@ -2448,7 +2484,17 @@ impl MoteDB {
         for table_name in db.table_registry.list_tables()? {
             let schema = db.table_registry.get_table(&table_name)?;
             if schema.is_primary_key_auto_increment() {
-                let max_id = db.recover_auto_increment_counter(&table_name, &schema)?;
+                let mut max_id = db.recover_auto_increment_counter(&table_name, &schema)?;
+                // 🔴 0.18.8: the counter must be above every key a row holds.
+                // The persisted value is what the single-row inserts told the
+                // registry at the last checkpoint — rows the WAL brought back
+                // since (a crash without a close) and rows of a multi-row
+                // INSERT or a bulk load, which never told it, were above it,
+                // and the next insert took the key of one of them. The replay
+                // above has put those rows back, so the table answers.
+                if let Some(highest) = db.highest_live_integer_key(&table_name, &schema)? {
+                    max_id = max_id.max(highest);
+                }
                 debug_log!(
                     "[database] 🔄 Recovered AUTO_INCREMENT counter for '{}': next_id = {}",
                     table_name,
@@ -2474,9 +2520,15 @@ impl MoteDB {
                 }
                 // 🔑 ColSegmentStore tables: data lives in segment files, not LSM.
                 // Recover row count from ColSegmentStore if LSM count is 0.
-                if row_counter.load(std::sync::atomic::Ordering::Relaxed) == 0 {
-                    if let Some(store) = db.col_segment_stores.get(&table_name) {
-                        let cnt = store.count_live_rows() as u64;
+                // 🔴 0.18.8: or wherever it is the larger. The WAL redo above put
+                // the log's records — and only those — into the LSM: a table whose
+                // checkpointed rows sat in segments and whose last rows came back
+                // from the log counted just the replayed ones (`COUNT(*)` with the
+                // vectorized executor off said 3 of 5). A legacy table whose rows
+                // are in the LSM and not in a store keeps the LSM's count.
+                if let Some(store) = db.col_segment_stores.get(&table_name) {
+                    let cnt = store.count_live_rows() as u64;
+                    if cnt > row_counter.load(std::sync::atomic::Ordering::Relaxed) {
                         row_counter.store(cnt, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
@@ -2615,23 +2667,79 @@ impl MoteDB {
     /// * `new_value` - New AUTO_INCREMENT starting value
     ///
     /// # Errors
-    /// Returns error if table doesn't exist or doesn't have AUTO_INCREMENT
+    /// Returns error if table doesn't exist, doesn't have AUTO_INCREMENT, or the
+    /// value is out of range
     pub fn set_auto_increment_value(&self, table_name: &str, new_value: i64) -> Result<()> {
-        // Verify table has AUTO_INCREMENT
-        if let Some(counter_ref) = self.table_auto_increment.get(table_name) {
-            counter_ref.store(new_value, std::sync::atomic::Ordering::SeqCst);
-            debug_log!(
-                "[database] ✓ Set AUTO_INCREMENT for '{}' to {}",
-                table_name,
-                new_value
-            );
-            Ok(())
-        } else {
-            Err(MoteDBError::InvalidArgument(format!(
+        self.auto_increment_effective_value(table_name, new_value)
+            .map(|_| ())
+    }
+
+    /// 🔴 0.18.8: what [`Self::set_auto_increment_value`] ends up storing, as
+    /// the next id the table hands out.
+    ///
+    /// A value at or below the highest key a row of the table holds is raised
+    /// to the one above it — as InnoDB does. Until now the counter was set as
+    /// asked: `ALTER TABLE g AUTO_INCREMENT = 5` on a table with ids up to 10
+    /// made the next INSERT write its row over the one with id 5.
+    ///
+    /// The value is asked of the table's schema, not of a counter that exists
+    /// from the first insert on — until now the statement failed with "does not
+    /// have AUTO_INCREMENT" on a table that had seen no insert. It is persisted
+    /// with the next checkpoint as the value the insert path persists (the last
+    /// id handed out): until now it lived in memory only, and `open()` rebuilt
+    /// the counter from the last persisted one.
+    pub(crate) fn auto_increment_effective_value(
+        &self,
+        table_name: &str,
+        new_value: i64,
+    ) -> Result<i64> {
+        let schema = self.table_registry.get_table(table_name)?;
+        if !schema.is_primary_key_auto_increment() {
+            return Err(MoteDBError::InvalidArgument(format!(
                 "Table {} does not have AUTO_INCREMENT",
                 table_name
-            )))
+            )));
         }
+        if !(0..crate::database::pk_key::KEY_COUNT).contains(&new_value) {
+            return Err(MoteDBError::InvalidData(format!(
+                "table '{}': AUTO_INCREMENT = {new_value} is out of range: an integer primary key \
+                 is stored under 32 bits — no key above 4294967295 can be stored",
+                table_name
+            )));
+        }
+        let effective = match self.highest_live_integer_key(table_name, &schema)? {
+            Some(highest) if highest >= new_value => {
+                let Some(above) = highest
+                    .checked_add(1)
+                    .filter(|k| (0..crate::database::pk_key::KEY_COUNT).contains(k))
+                else {
+                    return Err(MoteDBError::InvalidData(format!(
+                        "table '{}': AUTO_INCREMENT = {new_value} cannot be set — every key up to \
+                         4294967295 is in use (an integer primary key is stored under 32 bits)",
+                        table_name
+                    )));
+                };
+                above
+            }
+            _ => new_value,
+        };
+        self.table_auto_increment
+            .entry(table_name.to_string())
+            .or_insert_with(|| {
+                Arc::new(std::sync::atomic::AtomicI64::new(
+                    schema.get_auto_increment_start(),
+                ))
+            })
+            .value()
+            .store(effective, std::sync::atomic::Ordering::SeqCst);
+        self.table_registry
+            .update_auto_increment_counter(table_name, effective - 1)?;
+        debug_log!(
+            "[database] ✓ Set AUTO_INCREMENT for '{}' to {}",
+            table_name,
+            effective
+        );
+        Ok(effective)
     }
 
     /// Load existing vector indexes from disk

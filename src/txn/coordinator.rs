@@ -21,6 +21,17 @@ pub enum DeltaOperation {
     Insert(RowId, String, Arc<Row>),
     /// Update an existing row (store old value for rollback)
     Update(RowId, String, Arc<Row>), // old_value
+    /// 🔴 0.18.8: an UPDATE moved a storage-resident row from `from` to `to`
+    /// — its integer primary key changed. Undo moves it back and closes `to`;
+    /// restoring `from` alone, as an `Update` does, left the moved row there
+    /// as a second row after ROLLBACK.
+    Move {
+        from: RowId,
+        to: RowId,
+        table_name: String,
+        old_value: Arc<Row>,
+        new_value: Arc<Row>,
+    },
     /// Delete a row (store old value for rollback)
     Delete(RowId, String, Arc<Row>), // old_value
     /// Update of a row that was WRITE_SET-BUFFERED when updated (e.g. a
@@ -773,6 +784,13 @@ impl TransactionCoordinator {
                             ));
                         }
                     }
+                    undo_count += 1;
+                }
+                // Storage-resident by construction (a buffered row relocates
+                // inside the write_set and records `UpdateBuffered`): handed
+                // to the caller, which replays it against storage.
+                DeltaOperation::Move { .. } => {
+                    applied.push(delta);
                     undo_count += 1;
                 }
                 DeltaOperation::Delete(row_id, table_name, old_value) => {

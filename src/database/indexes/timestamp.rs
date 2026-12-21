@@ -134,106 +134,12 @@ impl MoteDB {
             None => 0,
         };
 
-        // Use LSM range scan for each known table (O(SSTable_count), not O(N))
+        // Every live row of every table (one pass per table).
         let mut entries_to_index = Vec::new();
-
         for table_name in self.table_registry.list_tables()? {
-            // Schema + first Timestamp column position, shared by both paths.
-            let schema = match self.table_registry.get_table(&table_name) {
-                Ok(s) => s,
-                Err(_) => continue,
-            };
-            let first_ts_col = schema
-                .columns
-                .iter()
-                .position(|c| matches!(c.col_type, crate::types::ColumnType::Timestamp));
-
-            // 🔴 0.18.7: ColSegmentStore 的表按段读时间列（每个 key 取最新版本、跳过
-            // 墓碑）。此前重建只认 `columnar_sstables` 里"整张表一段"的那份旧视图，
-            // 多段的表落到下面的 LSM 扫描上 —— 而列存表的行不在 LSM 里。时间索引文件
-            // 丢了（或者坏了）之后重开再 checkpoint，多段的列存表一行也重建不出来，
-            // `query_timestamp_range` 此后一直查不到它们。
-            // 表的存储是按需建立的（重开之后还没有语句碰过它时, 登记表里没有它的条目）:
-            // 这里取不到就按盘上的段建一个, 不合并。
-            if let Ok(store) = self.get_or_create_col_segment_store(&table_name, &[]) {
-                if let Some(ts_pos) = first_ts_col {
-                    let _ = store.flush_buffer();
-                    let col = schema.columns[ts_pos].position;
-                    for (key, row) in store.scan_projected_filtered(None, &[col], &|_| true) {
-                        if let Some(crate::types::Value::Timestamp(ts)) = row.first() {
-                            let ts_micros = ts.as_micros_u64();
-                            if ts_micros >= min_ts_to_index {
-                                let row_id = (key & 0xFFFFFFFF) as RowId;
-                                entries_to_index.push((ts_micros, row_id));
-                            }
-                        }
-                    }
-                }
-                continue;
-            }
-
-            // 🚀 Columnar fast path: read timestamps directly from FixedSegment
-            if let Some(col_sst) = self.columnar_sstables.get(&table_name) {
-                if let Some(ts_pos) = first_ts_col {
-                    let col_def = &schema.columns[ts_pos];
-                    if let Ok(seg) = col_sst.read_fixed_i64(col_def.position) {
-                        col_sst.load_full_keys()?;
-                        for i in 0..col_sst.num_rows {
-                            if col_sst.row_map.is_deleted(i) {
-                                continue;
-                            }
-                            if let Some(ts_micros) = seg.get_i64(i) {
-                                if ts_micros as u64 >= min_ts_to_index {
-                                    let row_id = (col_sst.row_map.key(i) & 0xFFFFFFFF) as RowId;
-                                    entries_to_index.push((ts_micros as u64, row_id));
-                                }
-                            }
-                        }
-                    }
-                }
-                continue; // skip LSM scan for this table
-            }
-
-            // Fallback: LSM scan
-            let prefix = self.compute_table_prefix(&table_name);
-            let start_key = prefix << 32;
-            let end_key = (prefix + 1) << 32;
-
-            let scan_iter = match self.lsm_engine.scan_range_streaming(start_key, end_key) {
-                Ok(iter) => iter,
-                Err(_) => continue,
-            };
-
-            // 🔑 Schema-aware decode: decode_any decodes every fixed column
-            // as Integer, so Timestamp values never matched and raw-format
-            // rows were silently skipped from the index.
-            let col_types = schema.col_types().to_vec();
-            let ts_pos = match first_ts_col {
-                Some(p) => p,
-                None => continue, // no timestamp column → nothing to index
-            };
-            for result in scan_iter {
-                let (composite_key, value) = match result {
-                    Ok(r) => r,
-                    Err(_) => continue,
-                };
-                let row_id = (composite_key & 0xFFFFFFFF) as RowId;
-                let data_bytes: Vec<u8> = match &value.data {
-                    crate::storage::lsm::ValueData::Inline(bytes) => bytes.to_vec(),
-                    crate::storage::lsm::ValueData::Blob(blob_ref) => {
-                        match self.lsm_engine.resolve_blob(blob_ref) {
-                            Ok(data) => data,
-                            Err(_) => continue,
-                        }
-                    }
-                };
-                if let Ok(row) = crate::storage::row_format::decode(&data_bytes, &col_types) {
-                    if let Some(crate::types::Value::Timestamp(ts)) = row.get(ts_pos) {
-                        let ts_micros = ts.as_micros_u64();
-                        if ts_micros >= min_ts_to_index {
-                            entries_to_index.push((ts_micros, row_id));
-                        }
-                    }
+            for (ts_micros, row_id) in self.live_timestamp_entries(&table_name)? {
+                if ts_micros >= min_ts_to_index {
+                    entries_to_index.push((ts_micros, row_id));
                 }
             }
         }
@@ -254,6 +160,191 @@ impl MoteDB {
         }
 
         Ok(())
+    }
+
+    /// `(timestamp key, row id)` of every live row of `table_name` that has a
+    /// Timestamp value — the table's entries in the timestamp index, read from
+    /// the rows themselves.
+    pub(crate) fn live_timestamp_entries(&self, table_name: &str) -> Result<Vec<(u64, RowId)>> {
+        let schema = match self.table_registry.get_table(table_name) {
+            Ok(s) => s,
+            Err(_) => return Ok(Vec::new()),
+        };
+        let Some(ts_pos) = schema
+            .columns
+            .iter()
+            .position(|c| matches!(c.col_type, crate::types::ColumnType::Timestamp))
+        else {
+            return Ok(Vec::new());
+        };
+        let mut entries = Vec::new();
+
+        // 🔴 0.18.7: ColSegmentStore 的表按段读时间列（每个 key 取最新版本、跳过
+        // 墓碑）。此前重建只认 `columnar_sstables` 里"整张表一段"的那份旧视图，
+        // 多段的表落到下面的 LSM 扫描上 —— 而列存表的行不在 LSM 里。时间索引文件
+        // 丢了（或者坏了）之后重开再 checkpoint，多段的列存表一行也重建不出来，
+        // `query_timestamp_range` 此后一直查不到它们。
+        // 表的存储是按需建立的（重开之后还没有语句碰过它时, 登记表里没有它的条目）:
+        // 这里取不到就按盘上的段建一个, 不合并。
+        if let Ok(store) = self.get_or_create_col_segment_store(table_name, &[]) {
+            let _ = store.flush_buffer();
+            let col = schema.columns[ts_pos].position;
+            for (key, row) in store.scan_projected_filtered(None, &[col], &|_| true) {
+                if let Some(crate::types::Value::Timestamp(ts)) = row.first() {
+                    entries.push((ts.as_micros_u64(), (key & 0xFFFFFFFF) as RowId));
+                }
+            }
+            return Ok(entries);
+        }
+
+        // 🚀 Columnar fast path: read timestamps directly from FixedSegment
+        if let Some(col_sst) = self.columnar_sstables.get(table_name) {
+            let col_def = &schema.columns[ts_pos];
+            if let Ok(seg) = col_sst.read_fixed_i64(col_def.position) {
+                col_sst.load_full_keys()?;
+                for i in 0..col_sst.num_rows {
+                    if col_sst.row_map.is_deleted(i) {
+                        continue;
+                    }
+                    if let Some(ts_micros) = seg.get_i64(i) {
+                        let row_id = (col_sst.row_map.key(i) & 0xFFFFFFFF) as RowId;
+                        entries.push((ts_micros as u64, row_id));
+                    }
+                }
+            }
+            return Ok(entries);
+        }
+
+        // Fallback: LSM scan
+        let prefix = self.compute_table_prefix(table_name);
+        let start_key = prefix << 32;
+        let end_key = (prefix + 1) << 32;
+        let scan_iter = match self.lsm_engine.scan_range_streaming(start_key, end_key) {
+            Ok(iter) => iter,
+            Err(_) => return Ok(entries),
+        };
+        // 🔑 Schema-aware decode: decode_any decodes every fixed column
+        // as Integer, so Timestamp values never matched and raw-format
+        // rows were silently skipped from the index.
+        let col_types = schema.col_types().to_vec();
+        for result in scan_iter {
+            let (composite_key, value) = match result {
+                Ok(r) => r,
+                Err(_) => continue,
+            };
+            let data_bytes: Vec<u8> = match &value.data {
+                crate::storage::lsm::ValueData::Inline(bytes) => bytes.to_vec(),
+                crate::storage::lsm::ValueData::Blob(blob_ref) => {
+                    match self.lsm_engine.resolve_blob(blob_ref) {
+                        Ok(data) => data,
+                        Err(_) => continue,
+                    }
+                }
+            };
+            if let Ok(row) = crate::storage::row_format::decode(&data_bytes, &col_types) {
+                if let Some(crate::types::Value::Timestamp(ts)) = row.get(ts_pos) {
+                    entries.push((ts.as_micros_u64(), (composite_key & 0xFFFFFFFF) as RowId));
+                }
+            }
+        }
+        Ok(entries)
+    }
+
+    /// The tables with a TIMESTAMP column — the tables the timestamp index
+    /// has entries of.
+    pub(crate) fn timestamp_tables(&self) -> Vec<String> {
+        self.table_registry
+            .list_tables()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|t| {
+                self.table_registry
+                    .get_table(t)
+                    .map(|s| {
+                        s.columns
+                            .iter()
+                            .any(|c| matches!(c.col_type, crate::types::ColumnType::Timestamp))
+                    })
+                    .unwrap_or(false)
+            })
+            .collect()
+    }
+
+    /// Whether one of `tables` holds a live row under `row_id` whose
+    /// timestamp key is `ts_key` — whether the index entry `(ts_key, row_id)`
+    /// still stands for a row.
+    fn timestamp_entry_live_in(&self, ts_key: u64, row_id: RowId, tables: &[String]) -> bool {
+        tables.iter().any(|table| {
+            matches!(
+                self.get_table_row(table, row_id),
+                Ok(Some(ref row)) if row
+                    .iter()
+                    .find_map(|v| match v {
+                        crate::types::Value::Timestamp(ts) => Some(ts.as_micros_u64()),
+                        _ => None,
+                    })
+                    == Some(ts_key)
+            )
+        })
+    }
+
+    /// 🔴 0.18.8: take the timestamp entries out of the index that no table
+    /// holds a row for. The index is the database's, keyed by row id alone:
+    /// a DELETE takes its row's entry out, but rows that left another way —
+    /// segments given up by `FORGET MISSING SEGMENTS` — left theirs, and
+    /// `query_timestamp_range` went on answering with their row ids. After a
+    /// reopen those ids are handed out again, and the entries answered for
+    /// the new rows.
+    ///
+    /// Every entry is asked of the tables, so this is called only when the
+    /// database is whole — a row in a segment that cannot be read is not a
+    /// dead one. Returns how many entries were taken out.
+    pub(crate) fn purge_dead_timestamp_entries(&self) -> Result<usize> {
+        let Some(idx) = self.timestamp_index.get_if_init() else {
+            return Ok(0);
+        };
+        let tables = self.timestamp_tables();
+        let mut dead: Vec<(u64, RowId)> = Vec::new();
+        idx.read().for_each_entry(&mut |ts_key, row_id| {
+            if !self.timestamp_entry_live_in(ts_key, row_id, &tables) {
+                dead.push((ts_key, row_id));
+            }
+        })?;
+        if dead.is_empty() {
+            return Ok(0);
+        }
+        let mut index = idx.write();
+        for (ts_key, row_id) in &dead {
+            index.remove_entry(*ts_key, *row_id)?;
+        }
+        Ok(dead.len())
+    }
+
+    /// 🔴 0.18.8: the entries of a table that is being dropped — `entries`
+    /// are its rows', read before the drop ([`Self::live_timestamp_entries`]).
+    /// One that still stands for a row of another table (`other_tables` hold
+    /// the remaining tables with a TIMESTAMP column) stays.
+    pub(crate) fn drop_timestamp_entries(
+        &self,
+        entries: Vec<(u64, RowId)>,
+        other_tables: &[String],
+    ) -> Result<usize> {
+        let Some(idx) = self.timestamp_index.get_if_init() else {
+            return Ok(0);
+        };
+        let mut removed = 0usize;
+        let mut index = idx.write();
+        for (ts_key, row_id) in entries {
+            if !other_tables.is_empty()
+                && self.timestamp_entry_live_in(ts_key, row_id, other_tables)
+            {
+                continue;
+            }
+            if index.remove_entry(ts_key, row_id)? {
+                removed += 1;
+            }
+        }
+        Ok(removed)
     }
 
     /// Query by timestamp range

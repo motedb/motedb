@@ -12,7 +12,7 @@
 //! Layout per topic table (name = `{prefix}{sanitized_topic}`):
 //! ```sql
 //! CREATE TABLE <t> (
-//!   _uid INTEGER PRIMARY KEY,   -- (channel_id << 40) | sequence
+//!   _uid TEXT PRIMARY KEY,      -- (channel_id << 40) | sequence, as text
 //!   log_time TIMESTAMP,         -- MCAP ns → µs
 //!   publish_time TIMESTAMP,
 //!   data BLOB,                  -- raw serialized message
@@ -25,6 +25,15 @@
 //! rows)` records per-topic progress; a re-run of the same file skips
 //! messages at or before the stored watermark (`_uid` PK makes replays
 //! no-ops even without the manifest).
+//!
+//! 🔴 0.18.8: `_uid` is TEXT. It is a 48-bit number (a channel id above 40
+//! bits of sequence), and a row's key is 32 bits: until 0.18.7 the table
+//! declared it `INTEGER PRIMARY KEY` and every id was stored under its low 32
+//! bits — the sequence alone, so a topic published on two channels could not
+//! be imported (the second channel's messages met the first's under the same
+//! key). An integer primary key beyond 32 bits is refused since 0.18.8; a
+//! table from an earlier release cannot take another message, and the import
+//! says so.
 
 use crate::api::Database;
 use crate::types::Value;
@@ -160,7 +169,7 @@ fn flush_batch(db: &Database, st: &mut TopicState) -> crate::Result<()> {
 /// Ensure the topic table exists with (at least) the given extra columns.
 fn ensure_table(db: &Database, st: &TopicState) -> crate::Result<()> {
     let mut cols = String::from(
-        "_uid INTEGER PRIMARY KEY, log_time TIMESTAMP, publish_time TIMESTAMP, data BLOB",
+        "_uid TEXT PRIMARY KEY, log_time TIMESTAMP, publish_time TIMESTAMP, data BLOB",
     );
     for (name, ty) in &st.extra_cols {
         cols.push_str(&format!(", {} {}", sql_ident(name), ty));
@@ -169,6 +178,18 @@ fn ensure_table(db: &Database, st: &TopicState) -> crate::Result<()> {
         "CREATE TABLE IF NOT EXISTS {} ({})",
         st.table, cols
     ))?;
+    // 🔴 0.18.8: a table an earlier release made has `_uid INTEGER PRIMARY KEY`
+    // — no message id fits under it (see the module docs). Said here, before
+    // a batch fails on its first row.
+    if db.column_type_of(&st.table, "_uid") == Some(crate::types::ColumnType::Integer) {
+        return Err(crate::error::StorageError::InvalidData(format!(
+            "table '{}' was created by an earlier release with _uid INTEGER PRIMARY KEY; a \
+             64-bit message id cannot be stored under an integer primary key, so the table \
+             takes no more messages — import into a new table (another prefix), or drop the \
+             table and import the file again",
+            st.table
+        )));
+    }
     let idx = format!("{}_log_time", st.table);
     let _ = db.execute(&format!(
         "CREATE TIMESTAMP INDEX IF NOT EXISTS {idx} ON {}(log_time)",
@@ -248,11 +269,13 @@ where
             continue;
         }
 
+        // The message id, as text (see the module docs): a number, so that
+        // `_uid = '1099511627776'` is the same id it always was.
         let uid = ((msg.channel.id as u64) << 40) | msg.sequence as u64;
         let log_us = (msg.log_time / 1000) as i64;
         let pub_us = (msg.publish_time / 1000) as i64;
         let hex: String = msg.data.iter().map(|b| format!("{b:02x}")).collect();
-        let mut row = format!("({uid}, {log_us}, {pub_us}, X'{hex}'");
+        let mut row = format!("('{uid}', {log_us}, {pub_us}, X'{hex}'");
         // Hook columns must be re-derived per row (callers typically decode
         // every message); on first-sight we reuse the fixing call's values.
         if !st.extra_cols.is_empty() {

@@ -246,16 +246,36 @@ fn test_semi_join_via_in_subquery() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────
-// Numeric edge: large integers, overflow guard.
+// Numeric edge: large integers, and the range of an integer primary key.
 // ─────────────────────────────────────────────────────────────────────────
 #[test]
 fn test_large_integer() {
     let (db, _d) = db();
-    db.execute("CREATE TABLE t(id INT PRIMARY KEY)").unwrap();
-    db.execute("INSERT INTO t VALUES (9223372036854775807)")
+    // A large integer is a value like any other.
+    db.execute("CREATE TABLE t(id INT PRIMARY KEY, n INT)")
+        .unwrap();
+    db.execute("INSERT INTO t VALUES (1, 9223372036854775807)")
         .unwrap(); // i64::MAX
-    let r = q(&db, "SELECT id FROM t");
+    let r = q(&db, "SELECT n FROM t WHERE id = 1");
     assert_eq!(r, vec![vec![Value::Integer(9223372036854775807)]]);
+
+    // A key is stored under 32 bits (v0.18.8): the largest integer that can
+    // be one goes in and is found by it. i64::MAX cannot — refused, naming
+    // the table and the key, and nothing is written. (Until 0.18.7 it went in
+    // under its low 32 bits, as key 2147483647.)
+    db.execute("INSERT INTO t VALUES (4294967295, 1)").unwrap();
+    let r = q(&db, "SELECT id FROM t WHERE id = 4294967295");
+    assert_eq!(r, vec![vec![Value::Integer(4294967295)]]);
+    let err = match db.execute("INSERT INTO t VALUES (9223372036854775807, 2)") {
+        Err(e) => e.to_string(),
+        Ok(_) => panic!("i64::MAX cannot be a key"),
+    };
+    assert!(
+        err.contains("primary key 9223372036854775807 of table 't' is out of range"),
+        "{err}"
+    );
+    let r = q(&db, "SELECT COUNT(*) FROM t");
+    assert_eq!(r, vec![vec![Value::Integer(2)]]);
 }
 
 #[test]

@@ -694,8 +694,15 @@ impl TableRegistry {
             .metadata
             .write()
             .map_err(|e| StorageError::InvalidData(e.to_string()))?;
-        meta.auto_increment_counters
-            .insert(table_name.to_string(), value);
+        // In place once the table has an entry: this runs for every INSERT of
+        // an auto-increment table, and used to allocate a String each time.
+        match meta.auto_increment_counters.get_mut(table_name) {
+            Some(stored) => *stored = value,
+            None => {
+                meta.auto_increment_counters
+                    .insert(table_name.to_string(), value);
+            }
+        }
         // 🔑 hold the write lock while marking — snapshot takes the same
         // lock, so a bump can never interleave between payload-read and
         // flag-clear on the checkpoint side.

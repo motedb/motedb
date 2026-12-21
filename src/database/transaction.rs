@@ -43,6 +43,9 @@ impl MoteDB {
     ) -> Result<RowId> {
         ensure_open!(self);
         let schema = self.table_registry.get_table(table_name)?;
+        // 🔴 0.18.8: an integer primary key the table cannot store by key (see
+        // `pk_key`) — said here, at the statement.
+        crate::database::pk_key::check_rows(table_name, &schema, std::slice::from_ref(&row))?;
 
         // 🔴 0.18.8: said here, at the statement — not at COMMIT, with the
         // transaction's work already buffered (see `refuse_writes_to_table`).
@@ -62,8 +65,24 @@ impl MoteDB {
             .validate_row(&row)
             .map_err(|e| StorageError::InvalidData(format!("Row validation failed: {}", e)))?;
 
+        // 🔴 0.18.8: an AUTO_INCREMENT table's row that carries its own integer
+        // key keeps it. Until now the key was replaced by the next automatic
+        // one — `INSERT INTO g VALUES (50, …)` inside a transaction stored the
+        // row under 4 — and nothing checked whether the key was in use.
+        let explicit_id: Option<i64> = if schema.is_primary_key_auto_increment() {
+            schema
+                .primary_key()
+                .and_then(|n| schema.get_column(n))
+                .and_then(|c| match row.get(c.position) {
+                    Some(Value::Integer(i)) => Some(*i),
+                    _ => None,
+                })
+        } else {
+            None
+        };
+
         // Primary key uniqueness check (same as non-transactional path)
-        if !schema.is_primary_key_auto_increment() {
+        if !schema.is_primary_key_auto_increment() || explicit_id.is_some() {
             if let Some(pk_name) = schema.primary_key() {
                 if let Some(pk_col) = schema.get_column(pk_name) {
                     if let Some(pk_value) = row.get(pk_col.position) {
@@ -156,7 +175,7 @@ impl MoteDB {
         // 🔑 同事务 write_set 查重：缓冲 INSERT 对上面的存储层检查不可见，
         // 第二次插入同一主键若不在此拦截，会按 (table, row_id) 键静默覆盖
         // write_set 里的前一行 —— COMMIT 后只剩一行且无任何报错（BUG #29）。
-        if !schema.is_primary_key_auto_increment() {
+        if !schema.is_primary_key_auto_increment() || explicit_id.is_some() {
             if let Some(pk_name) = schema.primary_key() {
                 if let Some(pk_col) = schema.get_column(pk_name) {
                     if let Some(pk_value) = row.get(pk_col.position) {
@@ -200,17 +219,33 @@ impl MoteDB {
                 })
                 .value()
                 .clone();
-            let id = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if !(0..=i64::MAX - 1000).contains(&id) {
-                return Err(StorageError::AutoIncrementOverflow(table_name.to_string()));
-            }
-            if let Some(pk_col) = schema.primary_key().and_then(|n| schema.get_column(n)) {
-                while row.len() <= pk_col.position {
-                    row.push(Value::Null);
+            if let Some(explicit) = explicit_id {
+                // Same as the statement outside a transaction (see
+                // `insert_row_to_table`): the key is the row id, and the
+                // counter passes it.
+                let _ = counter.fetch_max(explicit + 1, std::sync::atomic::Ordering::Relaxed);
+                if explicit >= 0 {
+                    let _ = self
+                        .table_registry
+                        .update_auto_increment_counter(table_name, explicit);
                 }
-                row[pk_col.position] = Value::Integer(id);
+                if let Some(pk_col) = schema.primary_key().and_then(|n| schema.get_column(n)) {
+                    while row.len() <= pk_col.position {
+                        row.push(Value::Null);
+                    }
+                    row[pk_col.position] = Value::Integer(explicit);
+                }
+                crate::database::pk_key::pk_row_id(explicit)
+            } else {
+                let id = self.next_free_auto_increment_id(table_name, &counter)?;
+                if let Some(pk_col) = schema.primary_key().and_then(|n| schema.get_column(n)) {
+                    while row.len() <= pk_col.position {
+                        row.push(Value::Null);
+                    }
+                    row[pk_col.position] = Value::Integer(id);
+                }
+                id as RowId
             }
-            id as RowId
         } else {
             // 🔑 Non-AUTO_INCREMENT: use PK value as row_id (matching insert_row_to_table).
             // For Integer PKs, this enables O(log N) binary search in ColSegmentStore.
@@ -242,6 +277,9 @@ impl MoteDB {
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             }
         };
+        // 🔴 0.18.8: an internal row id past the last of 2^32 would be the key of another
+        // row at COMMIT (see `pk_key`).
+        crate::database::pk_key::check_internal_row_id(table_name, row_id)?;
 
         // Add to transaction write_set — NOT written to WAL or LSM yet
         let ctx = self.txn_coordinator.get_context(txn_id)?;

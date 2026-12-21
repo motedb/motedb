@@ -26,6 +26,13 @@ impl PkKey {
             crate::types::Value::Float(f) => PkKey::Float(f.to_bits()),
             crate::types::Value::Text(s) => PkKey::Text(s.as_str().to_string().into_boxed_str()),
             crate::types::Value::Bool(b) => PkKey::Bool(*b),
+            // 🔴 0.18.8: a TIMESTAMP or DATE key as its number. Both used to
+            // come out as `Null` — every such key of a table was the same key
+            // to the cache, and the second row of the table was refused as a
+            // duplicate of the first. A column has one type, so the number
+            // cannot meet an Integer key of the same table.
+            crate::types::Value::Timestamp(t) => PkKey::Int(t.as_micros()),
+            crate::types::Value::Date(d) => PkKey::Int(d.days() as i64),
             crate::types::Value::Null => PkKey::Null,
             _ => PkKey::Null,
         }
@@ -135,6 +142,33 @@ mod tests {
     fn test_pk_key_from_integer() {
         let key = PkKey::from_value(&crate::types::Value::Integer(42));
         assert_eq!(key, PkKey::Int(42));
+    }
+
+    #[test]
+    fn test_pk_key_from_timestamp_and_date() {
+        // Two keys of a TIMESTAMP column are two keys — both used to be `Null`.
+        let a = PkKey::from_value(&crate::types::Value::Timestamp(
+            crate::types::Timestamp::from_micros(1_700_000_000_000_000),
+        ));
+        let b = PkKey::from_value(&crate::types::Value::Timestamp(
+            crate::types::Timestamp::from_micros(1_700_000_000_000_001),
+        ));
+        assert_ne!(a, b);
+        assert_ne!(a, PkKey::Null);
+        // The same key written as its micros.
+        assert_eq!(
+            a,
+            PkKey::from_value(&crate::types::Value::Integer(1_700_000_000_000_000))
+        );
+        let d = PkKey::from_value(&crate::types::Value::Date(crate::types::Date::from_days(
+            19723,
+        )));
+        assert_ne!(
+            d,
+            PkKey::from_value(&crate::types::Value::Date(crate::types::Date::from_days(
+                19724
+            )))
+        );
     }
 
     #[test]

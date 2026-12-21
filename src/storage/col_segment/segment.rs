@@ -588,6 +588,37 @@ impl Segment {
         self.read_column_at_idx_with(idx, ci, ct, true)
     }
 
+    /// [`Self::read_column_at_idx`] for the number itself: the `i64` of the
+    /// fixed-width column `ci` at `idx`, with no `Value` built for it — the
+    /// same reads, a lookup by an integer primary key checks its row by this
+    /// number, and a `Value` for it cost a fifth of the point read. `None`:
+    /// NULL, a value of another type, a column the segment does not have, or
+    /// bytes that cannot be read.
+    pub fn read_i64_at_idx(
+        &self,
+        idx: usize,
+        ci: usize,
+        ct: &crate::types::ColumnType,
+    ) -> Option<i64> {
+        use crate::types::Value;
+        if !matches!(self.sst.column_tags.get(ci), Some(t) if t.is_fixed()) {
+            return match self.read_column_at_idx(idx, ci, ct) {
+                Value::Integer(v) => Some(v),
+                _ => None,
+            };
+        }
+        match self.sst.read_fixed_i64_at(ci, idx) {
+            Ok(stored) => stored,
+            Err(_) => {
+                let cached = CachedCol::Fixed(self.read_fixed_cached_arc(ci)?);
+                match decode_cached_value(&cached, idx, ct) {
+                    Value::Integer(v) => Some(v),
+                    _ => None,
+                }
+            }
+        }
+    }
+
     /// Both forms of the single-column read. They differ in a fixed-width
     /// column that is not stored plain (point reads cannot read it by
     /// offset): it is decoded whole, the lenient way — 🔴 0.18.8, a block
