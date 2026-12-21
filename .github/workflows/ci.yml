@@ -265,7 +265,9 @@ jobs:
       # 崩溃之后的索引文件、TIMESTAMP 字面量、列索引与表的一致性、读不出来的列、
       # 段文件损坏等），本机再多约 9 分钟。0.18.8 起再带上 8 个：文本列的偏移表、
       # 严格扫描、段文件校验和、doctor 逐块核对、文件不在的段的了结、全文索引的
-      # 分词器（含降级场景）、被拒绝的写不留痕迹。
+      # 分词器（含降级场景）、被拒绝的写不留痕迹; 8 个: 整数主键的 32 位键、
+      # 批量写入与已有主键、AUTO_INCREMENT 的计数器、改主键的 UPDATE、时间戳索引、
+      # 事务里的 upsert、非整数主键重开之后的约束、崩溃重开之后的行数。
       - name: regression matrix with the vectorized executor off (MOTE_VEC=off)
         if: matrix.os == 'ubuntu-latest'
         env:
@@ -349,6 +351,14 @@ jobs:
             --test test_text_index_tokenizer \
             --test test_text_index_tokenizer_downgrade \
             --test test_refused_write_leaves_nothing \
+            --test test_integer_primary_key_range \
+            --test test_primary_key_duplicates_after_reopen \
+            --test test_auto_increment_counter \
+            --test test_primary_key_change \
+            --test test_timestamp_index_after_forget \
+            --test test_upsert_in_transaction \
+            --test test_primary_key_after_reopen \
+            --test test_row_count_after_crash \
             -- --test-threads=1
       - name: diagnostics (per-binary pass → step summary + annotations)
         if: failure()

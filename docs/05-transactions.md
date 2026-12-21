@@ -72,6 +72,38 @@ After `COMMIT` or `ROLLBACK` they use the indexes again.
 | Rollback to savepoint | `ROLLBACK TO sp1` | `db.rollback_to_savepoint(tx_id, "sp1")` |
 | Release savepoint | `RELEASE sp1` | `db.release_savepoint(tx_id, "sp1")` |
 
+### Primary keys and row ids
+
+- A row inserted in a transaction with an explicit primary key keeps it, on an
+  `AUTO_INCREMENT` table too; a key that is in use — in the table or earlier in
+  the same transaction — fails the statement as a duplicate. Before 0.18.8 the
+  explicit key of an `AUTO_INCREMENT` row was replaced by the next automatic
+  id, and nothing was checked.
+- An `UPDATE` that changes an integer primary key moves the row to the key of
+  the new one. The move is written when the statement runs, so it is visible
+  at once; `ROLLBACK` — SQL, the Rust API, or back to a savepoint — moves the
+  row back and leaves nothing under the new key. Before 0.18.8 the rollback
+  restored the old key and left a second row under the new one, and the
+  `UPDATE` of an `AUTO_INCREMENT` id stored the row under the old key with the
+  new id inside.
+- A row an earlier release left under a key that is not its own is not found
+  by a lookup; the deep check of `doctor` lists it.
+- A primary key that is not an `INT` column is refused a second time after a
+  reopen as well — by `INSERT`, a multi-row `INSERT`, `insert_rows`, `UPDATE`
+  and inside a transaction — and `INSERT OR IGNORE`, `INSERT OR REPLACE` and
+  `ON CONFLICT DO UPDATE` find the row of the last session. Before 0.18.8 the
+  key of such a table was checked against the current session's cache only,
+  so a duplicate went in after a reopen; duplicates that went in then are
+  listed by the deep check of `doctor`.
+- An upsert inside a transaction whose conflicting row is the transaction's
+  own — inserted by it and not yet committed — is applied to that buffered
+  row: nothing reaches storage before `COMMIT`, `ROLLBACK` drops it, and a
+  changed integer key moves the buffered row. Before 0.18.8 the updated row
+  was written to storage at once with no undo record: it stayed after
+  `ROLLBACK`, `DO UPDATE SET id = …` left one row under each key, and
+  `INSERT OR REPLACE` failed with "Duplicate primary key" against the
+  transaction's own row.
+
 ## Savepoint Example
 
 ```rust

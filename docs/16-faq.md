@@ -8,6 +8,12 @@ A: One call writes all the rows and syncs the write-ahead log once, where a stat
 **Q: What should I do if a transaction is stuck?**
 A: `db.transaction_stats().active_transactions` counts them; roll one back with `db.rollback_transaction(tx_id)`. A transaction that overlaps another one's writes is rolled back at commit time — retry it.
 
+**Q: `INSERT` failed with "primary key … is out of range … stored under 32 bits" — `INT` is 64 bits?**
+A: A row of a table with an `INT PRIMARY KEY` is stored under its key, and a table has 2^32 keys: 0 to 4294967295, or -2147483648 to -1 in the same places as 2147483648 to 4294967295. A wider integer is refused before anything is written (v0.18.8; before, it went in under its low 32 bits and was the same row as another key). Keep such keys below 4294967296, or use a `TEXT` primary key. The ids of an `AUTO_INCREMENT` column stop there too.
+
+**Q: After a reopen my `AUTO_INCREMENT` table handed out an id that was already in use / a multi-row `INSERT` wrote over a row.**
+A: That was a bug in releases before 0.18.8: the counter was recovered from the value the last checkpoint persisted, which multi-row inserts, bulk loads and rows the WAL brought back after a crash never told. Since 0.18.8 the counter is always above the highest key a row holds at `open()`, and a counter that is behind anyway skips the keys in use. On an earlier release, run `ALTER TABLE t AUTO_INCREMENT = <highest id + 1>` after every reopen. Since 0.18.8 the same statement can also be used to set the counter on a fresh table, and a value below a key in use is raised above it.
+
 ## Indexes
 
 **Q: Queries are still slow after creating an index?**
@@ -63,6 +69,12 @@ A: Before 0.18.8 the tokenizer was not stored with the index: after a reopen the
 
 **Q: Can I disable WAL?**
 A: No — there is no switch for it; every write goes to `<database>/wal`. What you can choose is when it is synced, with `wal_config.durability_level`: `GroupCommit` (the default) fsyncs before a write is acknowledged, `Periodic` every `interval_ms`, and `NoSync` never fsyncs — benchmarks only.
+
+**Q: `query_timestamp_range` returned ids of rows I gave up with `FORGET MISSING SEGMENTS` / of a table I dropped.**
+A: Before 0.18.8 the timestamp index kept those entries for good, and after a reopen — when the row ids were handed out again — it answered with the new rows. Since 0.18.8 `DROP TABLE` takes the table's entries out, and `FORGET MISSING SEGMENTS` takes out the entries of the rows it gave up once no table has a segment that cannot be read; run it on every such table. On an earlier release, check every id the call returns with `get_row` before using it.
+
+**Q: My table has a `TEXT` / `TIMESTAMP` primary key and two rows with the same key — or its second `INSERT` was refused as a duplicate of the first.**
+A: Before 0.18.8 a table whose primary key is not an `INT` column checked the key against an in-memory cache only, which every reopen emptied: a duplicate went in after a reopen, and `INSERT OR IGNORE` inserted instead of ignoring. A `TIMESTAMP` or `DATE` key could not even be told apart in that cache, so the second row of such a table was refused. Since 0.18.8 the table has a column index on the key column (built at `open()` for tables made earlier) and every write asks it. Duplicates that went in before are listed by `db.doctor_with_options(&DoctorOptions { verify_segment_files: true })` as `table.<t>.keys`; copy them out, delete the extras and insert them again.
 
 ## Debugging
 

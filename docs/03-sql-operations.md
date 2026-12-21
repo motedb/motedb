@@ -45,13 +45,64 @@ db.execute("CREATE TABLE locations (
     coords GEOMETRY,
     category TEXT
 )")?;
+
+// With a primary key: stored under the key, or with ids from the table
+db.execute("CREATE TABLE users (id INT PRIMARY KEY, name TEXT)")?;
+db.execute("CREATE TABLE events (id INT PRIMARY KEY AUTO_INCREMENT, at TIMESTAMP)")?;
 ```
+
+#### Primary keys
+
+- A row of a table with an `INT PRIMARY KEY` is stored under its key: a
+  lookup, an `UPDATE` or a `DELETE` by key is a point read.
+- **A table has 2^32 keys** (v0.18.8). `INT` is 64 bits wide, but the key a row
+  is stored under is 32: a non-negative primary key must be below
+  4294967296, a negative one at least -2147483648. Any other integer is
+  refused before anything is written — by every write path, inside a
+  transaction too — naming the table and the key. Before 0.18.8 such a row
+  went in under the low 32 bits of its key, and 4294967296 was the same row
+  as 0.
+- A negative key and the non-negative key from 2147483648 up with the same low
+  bits are kept in one place (`-1` and `4294967295`, `-2147483648` and
+  `2147483648`): a table holds one of the two, and the second one is refused
+  naming the row it would displace.
+- A lookup by key counts only a row whose primary key is that key. A row an
+  earlier release stored under the low bits of a key beyond the range is not
+  found by it; the deep check of `doctor` lists such rows (see the
+  [API reference](./14-api-reference.md#doctor)).
+- A table without a primary key keeps its rows under ids the database hands
+  out; they are 32 bits wide as well.
+- A primary key that is not an `INT` column — `TEXT`, `FLOAT`, `TIMESTAMP`,
+  `DATE` — is checked through a column index on the key column, which the
+  table comes with (v0.18.8; `SHOW INDEXES` lists it as `<table>.<column>`,
+  see [Column indexes](./07-column-index.md#the-index-of-a-primary-key)). The
+  key therefore holds after a reopen as well. Before 0.18.8 such a table took
+  a duplicate key after every reopen, and a table with a `TIMESTAMP` or
+  `DATE` key refused its second row as a duplicate of the first.
+
+#### AUTO_INCREMENT
+
+- A row whose `AUTO_INCREMENT` key is `NULL` or omitted gets the next id. The
+  counter stays above every key a row of the table holds: after a reopen,
+  after a crash (the rows the WAL brought back), after a multi-row `INSERT`
+  or `insert_rows`, and after an `UPDATE` moved a row to a higher id. A
+  counter that is behind anyway — a database written by an earlier release —
+  skips the keys in use instead of handing one of them out.
+- An explicit value is kept, inside a transaction too and negative too; one
+  that is in use is refused as a duplicate. In a multi-row `INSERT` that has
+  an explicit id among automatic ones, every row takes its id in order, as if
+  the rows were inserted one by one.
+- The ids stop at 4294967296: the insert fails and says so.
+- `ALTER TABLE t AUTO_INCREMENT = N` sets where the counter stands (below).
 
 ### DROP TABLE
 
 ```rust
 db.execute("DROP TABLE users")?;
 ```
+
+The table's rows, indexes and segment files go, and so do its entries in the
+timestamp index that `query_timestamp_range` reads (v0.18.8).
 
 ### CREATE CONTINUOUS VIEW (time-series continuous aggregation)
 
@@ -98,6 +149,7 @@ db.query("SELECT COUNT(*) FROM cv WHERE device = 'a'")?;
 ALTER TABLE t ADD COLUMN payload FLOAT DEFAULT 0.0;
 ALTER TABLE t RENAME COLUMN v TO voltage;
 ALTER TABLE t DROP COLUMN payload;
+ALTER TABLE t AUTO_INCREMENT = 1000;
 ALTER TABLE t FORGET MISSING SEGMENTS;
 ```
 
@@ -115,6 +167,13 @@ ALTER TABLE t FORGET MISSING SEGMENTS;
   segments store columns positionally. Guards: primary key, NOT NULL
   without DEFAULT, and indexed columns are rejected. Physical reclamation
   is deferred to a future vacuum variant.
+- `AUTO_INCREMENT = N` (v0.18.8): where the counter of an `AUTO_INCREMENT`
+  table stands — the next row gets `N`. It works on a table that has seen no
+  insert, and it is kept across a reopen. A value at or below the highest key
+  a row of the table holds is raised to the one above it, as InnoDB does — so
+  it never points at a row; after the rows above it are deleted it can be
+  lowered again, and an empty table starts over at 1. `N` outside the key
+  range (0 to 4294967295) is refused.
 - `FORGET MISSING SEGMENTS` (v0.18.8): gives up the segments of `t` that the
   manifest lists and whose files are not in the table's directory. Until
   they are settled — this way, or by putting the files back and reopening —
@@ -128,8 +187,11 @@ ALTER TABLE t FORGET MISSING SEGMENTS;
   open (restore that file, or delete it, reopen and run it). A file that
   comes back for a given-up segment is not read; remove it. A file put back
   while the database is open is not loaded either — the statement says so;
-  close and open the database to load it. The statement returns a message
-  naming the segments it gave up, or that there was nothing to forget. See
+  close and open the database to load it. The timestamp index that
+  `query_timestamp_range` reads gives up the entries of those rows too — once
+  no table has a segment that cannot be read; until then they stay. The
+  statement returns a message naming the segments it gave up, or that there
+  was nothing to forget. See
   [Transactions](./05-transactions.md#a-segment-file-that-is-missing).
 
 ### Supported Data Types
@@ -160,6 +222,11 @@ db.execute("INSERT INTO users VALUES
     (2, 'Bob', 'bob@example.com', 30, 60000.0, TRUE),
     (3, 'Carol', 'carol@example.com', 28, 55000.0, FALSE)")?;
 ```
+
+A row of the batch whose primary key is already in the table fails the whole
+statement — before anything is written — also right after a reopen, and the
+same holds for `insert_rows` and the bulk paths (v0.18.8: until then the
+batch paths wrote over that row).
 
 #### Insert with Specified Columns
 
@@ -203,7 +270,8 @@ Semantics:
 - The conflict target must be the table's primary key (`ON CONFLICT (id)`).
   There are no secondary unique constraints to conflict on yet.
 - Works inside explicit transactions, including against rows inserted
-  earlier in the same transaction.
+  earlier in the same transaction (v0.18.8: such an upsert used to write
+  through to storage and survive a `ROLLBACK`).
 - `affected_rows` counts inserted + updated rows; skipped rows count 0.
 - Not yet supported on `TIMESERIES` tables.
 
@@ -265,6 +333,13 @@ db.execute("UPDATE users SET age = 31, salary = 65000.0 WHERE id = 2")?;
 // Conditional update
 db.execute("UPDATE users SET is_active = FALSE WHERE age < 20")?;
 ```
+
+An `UPDATE` that sets an integer primary key to another value moves the row to
+the key of the new one, on an `AUTO_INCREMENT` table too (v0.18.8): lookups by
+the new key find it, by the old one do not, and the old key is free again. A
+key another row holds is refused as a duplicate and nothing changes. Inside a
+transaction the row moves when the statement runs, and a `ROLLBACK` moves it
+back.
 
 ### DELETE
 

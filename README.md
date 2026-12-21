@@ -179,8 +179,9 @@ See [`examples/logging.rs`](examples/logging.rs) for a runnable demo.
 
 ## Features
 
-- 🔍 **Operational self-check** — `db.doctor()` / `motedb-cli doctor <path>`: per-item PASS/WARN/FAIL report covering segment files that cannot be opened, are damaged or are missing, table layout, memory budgets, index coverage and integrity, and disk usage. `--verify-segments` reads every block of every segment file against its checksum.
+- 🔍 **Operational self-check** — `db.doctor()` / `motedb-cli doctor <path>`: per-item PASS/WARN/FAIL report covering segment files that cannot be opened, are damaged or are missing, table layout, memory budgets, index coverage and integrity, and disk usage. `--verify-segments` reads every block of every segment file against its checksum and lists the rows no lookup by primary key finds.
 - 🛡 **Checksummed segment files** — every 4 KiB block carries a checksum (v0.18.8); a bad block is reported and blanks only the values it covers instead of coming back as another value. A missing segment file is settled with one statement: `ALTER TABLE t FORGET MISSING SEGMENTS`.
+- 🔑 **Primary keys that hold** (v0.18.8) — an integer primary key a table cannot store is refused before anything is written, a lookup by key counts only the row that has that key, a batch never writes over a row whose key it carries, the `AUTO_INCREMENT` counter stays above every key in use (after a reopen, a crash, a multi-row insert), an `UPDATE` of a key moves the row to it, and a primary key that is not an `INT` column holds after a reopen too.
 
 ### Hybrid search (new in v0.13.1)
 
@@ -247,10 +248,12 @@ motedb import mcap robot.mote recording.mcap        # CLI
 db.import_mcap("recording.mcap", decode={"/joint_states": my_decoder})
 ```
 
-One table per topic (`_uid` PK, `log_time`/`publish_time` TIMESTAMP + auto
-index, raw message `data BLOB`); a per-topic Python decode hook adds typed
-columns (e.g. decoded `emb VECTOR`) at import time. Re-imports are no-ops
-(`_uid` dedup) — crash-safe resumes. Full guide: `docs/21-mcap-import.md`.
+One table per topic (`_uid` TEXT PK — the message id as text, `log_time`/
+`publish_time` TIMESTAMP + auto index, raw message `data BLOB`); a per-topic
+Python decode hook adds typed columns (e.g. decoded `emb VECTOR`) at import
+time. Re-imports are no-ops (`_uid` dedup) — crash-safe resumes. Full guide:
+`docs/21-mcap-import.md` (topic tables made by 0.18.7 or earlier need a new
+import, see *Upgrading* there).
 
 ### Multimodal
 

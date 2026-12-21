@@ -364,6 +364,13 @@ pub fn release_savepoint(&self, tx_id: u64, name: &str) -> Result<()>
 
 ## Batch Operations
 
+Every path here checks the primary keys of its rows against the table — also
+right after a reopen, when the in-memory key cache is empty: a key a row holds
+fails the call as a duplicate before anything is written, a key that cannot be
+stored (see [Primary keys](./03-sql-operations.md#primary-keys)) is refused
+with the same message as everywhere else. Before 0.18.8 the batch paths
+trusted the cache alone and wrote over a row whose key they inserted again.
+
 ### batch_insert_map
 
 Batch insert rows (using HashMap; 10-20x faster than row-by-row insertion).
@@ -755,6 +762,15 @@ indexed like any other, and a range that crosses the epoch — up to
 `i64::MIN..=i64::MAX` — returns every row in it. Before 0.18.7 such a range
 returned no rows.
 
+The index is the database's and holds row ids: the ids of rows of tables with
+a `TIMESTAMP` column, whichever table they belong to. A `DELETE` takes its
+row's entry out, and so (v0.18.8) do the other two ways a row goes:
+`DROP TABLE` takes the table's entries out, and `forget_missing_segments`
+takes out the entries of the rows it gave up — once no table has a segment
+that cannot be read; until then they stay. Before 0.18.8 those entries stayed
+for good, and after a reopen, when the row ids were handed out again, the
+range answered with the new rows.
+
 ## Statistics
 
 ### vector_index_stats
@@ -871,6 +887,7 @@ The checks, by name:
 | `table.<t>.segments` | FAIL | A segment file of table `t` that cannot be opened or is damaged, or that the manifest lists but is missing — the table then takes no new rows. See [Transactions](./05-transactions.md#a-segment-file-that-cannot-be-opened) |
 | `table.<t>.checksums` | WARN | Segment files of table `t` written before 0.18.8, which carry no checksums; `PASS` when every file has them |
 | `table.<t>.given_up` | WARN | A segment file that is back after its segment was given up with `forget_missing_segments`: it is not part of the table, remove it |
+| `table.<t>.keys` | FAIL | Only with `verify_segment_files`: rows of table `t` that a lookup by primary key finds wrong or not at all. With an integer primary key: stored under another key by an `UPDATE` before 0.18.8, or under the low bits of a key beyond 32 bits by an earlier release — copy them out and insert them again under their key. With any other primary key: a key that is on more than one row, as duplicates that went in after a reopen before 0.18.8 — copy them out, delete the extras, insert them again |
 | `durability.<t>.write_buffer` | WARN | More than 10,000 rows only in the write buffer |
 | `memory.<t>.col_cache` | WARN | The column cache of table `t` near its budget |
 | `index.<name>.coverage` | WARN when behind | Entries of a vector index against the rows of its table |
@@ -907,8 +924,10 @@ pub fn forget_missing_segments(&self, table_name: &str) -> Result<Vec<u64>>
 While such a segment is unsettled the table takes no new rows. This writes
 the manifest and nothing else: those segments are no longer part of the
 table, their rows are gone for good, every index of the table is built again
-from the rows that remain, and the table takes writes. Do not put one of the
-files back afterwards. Returns the ids of the segments it gave up, lowest
+from the rows that remain, and the table takes writes. The entries of those
+rows leave the timestamp index as well (see `query_timestamp_range`) once no
+table has a segment that cannot be read. Do not put one of the files back
+afterwards. Returns the ids of the segments it gave up, lowest
 first; nothing to give up is an empty `Vec`, so it is safe to call again.
 
 It fails on a database opened read-only and on a table that does not exist.
@@ -950,7 +969,11 @@ let row_id = db.insert_row_map("users", row)?;
 
 ### get_row_map
 
-Get a row (returns HashMap format).
+Get a row by its row id (returns HashMap format). For a table with an integer
+primary key the row id is the key, and a row is returned only when its
+primary key is that key (v0.18.8): before, a row an earlier release had
+stored under the low bits of a larger key came back for that larger key.
+`get_row` reads the same way.
 
 ```rust
 pub fn get_row_map(
@@ -969,7 +992,12 @@ if let Some(row) = db.get_row_map("users", 1)? {
 
 ### update_row
 
-Update a row by its row id.
+Update a row by its row id. The row must be stored under `row_id` — as
+`get_row` reads it — or the call fails with `Row not found`. When the new row's
+integer primary key differs from the old one's the row moves to the key of the
+new one, and a key another row holds is refused as a duplicate (v0.18.8;
+before, an `AUTO_INCREMENT` row stayed under its old id with the new one
+inside). `delete_row` reads the row the same way before it deletes it.
 
 ```rust
 pub fn update_row(

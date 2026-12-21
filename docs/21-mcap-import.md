@@ -12,7 +12,7 @@ One table per topic:
 
 ```sql
 CREATE TABLE topic__joint_states (
-    _uid         INTEGER PRIMARY KEY,  -- MCAP message id (dedup key)
+    _uid         TEXT PRIMARY KEY,     -- MCAP message id (dedup key), as text
     log_time     TIMESTAMP,            -- auto time index
     publish_time TIMESTAMP,
     data         BLOB                  -- raw message bytes
@@ -20,12 +20,27 @@ CREATE TABLE topic__joint_states (
 )
 ```
 
-- `_uid` is the MCAP message id: **re-importing the same file is a no-op**
-  (crash-safe resumes — an interrupted import can simply be re-run).
+- `_uid` is the MCAP message id, `(channel_id << 40) | sequence` as text:
+  **re-importing the same file is a no-op** (crash-safe resumes — an
+  interrupted import can simply be re-run), after a reopen as well, and a
+  topic published on two channels keeps the messages of both. It is `TEXT`
+  since 0.18.8: the id is a 48-bit number and a row's key is 32 bits — until
+  0.18.7 it was declared `INTEGER` and stored under its low 32 bits, the
+  sequence alone, so a topic published on two channels could not be imported
+  ("Duplicate primary key"). The number is the same; write it in quotes:
+  `WHERE _uid = '1099511627776'`.
 - `log_time` gets an automatic time index: `WHERE log_time BETWEEN …` is a
   range scan, not a full read.
 - `data` keeps the raw payload; decode typed fields at import time (Python,
   below) or in SQL via `LENGTH(data)`-style BLOB functions.
+
+**Upgrading from 0.18.7 or earlier.** A topic table made by an earlier release
+has `_uid INTEGER PRIMARY KEY`; no message id fits under an integer primary
+key since 0.18.8, so that table takes no more messages and the import stops
+with an error naming it. Import into a new table (another `--prefix`), or drop
+the table and import the files again; to keep what the old table holds, copy
+it out first (`SELECT` its columns and `INSERT` them into the new table with
+`_uid` as text).
 
 ## CLI
 

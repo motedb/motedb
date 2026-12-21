@@ -74,6 +74,24 @@ created again under the same name went on being answered from the old index.
 Opening such a database with 0.18.7
 registers it and rebuilds it from the table once.
 
+## The index of a primary key
+
+A table whose `PRIMARY KEY` is not an `INT` column comes with a column index
+on the key column, named `<table>.<column>` (v0.18.8). The key is checked
+through it — every write asks it for the key when the in-memory key cache
+does not know the key — so the key holds after a reopen, and a lookup by the
+key is a point read. Before 0.18.8 no such index existed: a duplicate key
+went in after every reopen, and a lookup by the key scanned the table.
+
+```sql
+DROP INDEX "users.name";   -- refused: name is the PRIMARY KEY of users
+```
+
+Another index on the same column can be dropped; the key's own index is built
+in its place, so that the key is never without one. Opening a database made
+before 0.18.8 builds the index once for every such table it finds without
+one. `SHOW INDEXES` lists it with the others.
+
 A column index can be built on `INT`, `FLOAT`, `BOOL`, `TIMESTAMP`, `DATE`
 and `TEXT` columns. On a `BLOB` or `VECTOR(n)` column the statement fails
 with "a column index cannot be built on …", and on a table or column that

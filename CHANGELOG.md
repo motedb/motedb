@@ -247,14 +247,244 @@
 `tests/test_text_index_tokenizer_downgrade.rs` 2 条（0.18.8 写的库 → v0.18.7 读写一遍 →
 0.18.8 回来, `indexes/` 里没有杂物）; `tests/test_public_api_semantics.rs` 加 1 条。
 
+### 🔴 整数主键按 32 位存: 4294967296 与 0 是同一行
+
+主键是整数列的表拿主键当行号, 而行的键是 `(表号 << 32) | 行号` —— 只有 32 位, `INT` 却是
+64 位。0.18.7 及以前没有任何一处说这件事:
+
+    INSERT INTO t VALUES (4294967296, 1)      成功, 存在键 0 下
+    INSERT INTO t VALUES (0, 2)               Duplicate primary key Integer(0)
+    SELECT * FROM t WHERE id = 0              返回主键为 4294967296 的那一行
+
+- 2147483648 与 -2147483648 是同一个键, 4294967295 与 -1 也是
+- 表里没有任何超范围的行也躲不开: 健康的表上 `WHERE id = 4294967298` 读到主键为 2 的那一行,
+  `UPDATE`、`DELETE`、`get_row(4294967296)`、按主键走的快路径与预编译语句都一样
+- 毫秒时间戳当主键: 相隔 2^32 毫秒（49.7 天）的两个时间戳是同一行
+
+修复（`src/database/pk_key.rs`（新）、`src/database/{crud,transaction,core}.rs`、
+`src/api.rs`、`src/sql/executor/mod.rs`、`src/database/doctor.rs`）:
+
+- 写不进去: 超出范围的整数主键（不小于 2^32, 或小于 -2^31）在写任何东西之前报错 ——
+  每一条写路径同一句话（单行、多行、`INSERT … SELECT`、OR REPLACE / OR IGNORE /
+  ON CONFLICT、`UPDATE`、预编译、`insert_row` / `insert_rows` / `update_row`、事务里、
+  事务里还没提交的行）: 点名表和值, 说得出来是 32 位的事。不留 WAL 记录, 不占主键
+- 范围之内的都能存、都找得到: 不小于 0 小于 2^32, 或不小于 -2^31。负数与 2^31 以上的
+  非负数记在同一个地方 —— 一张表里放不下两种, 后来的那个被拒绝, 报错说出它顶的是哪一行
+- 按主键找一行, 取出来的那一行的主键必须就是这个值; 不是（旧版本写进去的超范围的行, 或
+  同一个键上的另一种写法）就不算找到, 交回普通的执行路径 —— 快路径（不经解析器的、
+  `execute_prepared` 的、`execute_prepared_many` 的）、`get_row` / `get_row_map` /
+  `update_row` / `delete_row` 都这样; 后两个遇到这样的行报 "Row not found"
+- AUTO_INCREMENT 的号到 2^32 为止（0.18.7 的溢出保护在 i64::MAX − 1000, 而 2^32 之后
+  发出去的号与 2^32 之前的行是同一个键）。主键不是整数的表, 行号用完 2^32 时报错 ——
+  此前行号绕回去, 新行占了别的行的键
+- 自增表上负数的显式主键按它自己的位置存: 单行路径本来就存得下, 多行与事务路径把它换成
+  了下一个自动号
+- `doctor_with_options(DoctorOptions { verify_segment_files: true })` 新增
+  `table.<表>.keys`（FAIL）: 按主键查不到的行 —— 旧版本按低 32 位存的超范围主键,
+  0.18.7 改自增主键的 UPDATE 留在别的键下的行（下一节）。读整列, 所以只在深查里
+
+行为变化: 以前"写得进去"的超范围主键现在报错; 以前"查得到"的、低 32 位撞上的行现在
+查不到。`update_row` / `delete_row` 对这样的行报 "Row not found"。
+
+性能（release, 与上一个提交交替各跑 5 轮取最小值; 两个二进制之间 ±5% 是噪声）: 按主键
+点查、投影里不带主键列的（`SELECT v FROM g WHERE id = ?`, 20 万行的表）多读一列 —— 键列在
+同一次定位里读成一个 `i64`, 不建 `Value`（`ColSegmentStore::get_projected_multi_and_i64`）:
+0.472 → 0.528 µs（+12%）。`SELECT *`、`get_row`、`UPDATE … WHERE id = ?`、单行 INSERT
+不变（主键列本来就读）。
+
+回归（已发布的 0.18.7 源码上 0 通过 / 7 失败）: `tests/test_integer_primary_key_range.rs`;
+lib 单测 4 条（键与位置的一一对应、改主键时的目标键、没有整数主键的表行号用完、doctor 认出
+按主键查不到的行）。
+
+### 🔴 AUTO_INCREMENT 的计数器落在表后面: 下一条 INSERT 把已有的行写掉
+
+0.18.7 及以前, 四条路把计数器落在表里最大的键后面, 没有任何一处查; 下一条 INSERT 把号
+发给已经在表里的行, 那一行被静默写掉:
+
+- 一条多行 `INSERT`、`insert_rows`、百行以上的批量之后关库重开: 只有单行路径把号记给
+  登记册, 而 checkpoint 存的是登记册 —— 计数器停在第一条单行 INSERT 之后
+- 不关库就退出: 重开时计数器是上一个 checkpoint 存的值, WAL 带回来的行都在它之上
+- `ALTER TABLE g AUTO_INCREMENT = 5`, 表里号到 10: 计数器照设
+- `UPDATE g SET id = 100 WHERE id = 1`: 计数器不跟上
+
+修复（`src/database/{crud,core}.rs`、`src/storage/col_segment/store.rs`）:
+
+- `open()` 时计数器不低于表里最大的活键 —— 从最高的键往下读到第一行, 键从行本身读
+  （键空间的上半段负数与非负数同位）。批量路径把号记给登记册
+- `ALTER TABLE … AUTO_INCREMENT = n`: n 不高于最大的活键时抬到它之上（同 InnoDB）, 所以
+  删掉末尾的行之后能降回去, 空表从 1 重来。此前这条语句在没插过行的表上报 "does not
+  have AUTO_INCREMENT"（计数器要等第一条 INSERT 才有）, 设的值只在内存里 —— 不插行就
+  关库重开, 下一个号不是它
+- 改了自增主键的 UPDATE 把计数器带过去
+- 兜底: 发号时号不高于表里最高的键就问一句存储, 在用的号跳过去 —— 每条发号路径（单行、
+  多行、事务、百行以上的批量）。号高于最高的键时只读一个原子量
+  （`ColSegmentStore::highest_row_id`）; 全是自动号的多行语句把号按一段取, 一段都在最高
+  的键之上就直接发, 不逐个问
+- 事务里的显式主键是那一行的号, 在用的号被拒绝（此前换成下一个自动号, 也不查）
+
+性能: `open()` 快了。批量灌进去的自增表此前重开时落到"扫整张表找最大的号"的慢路径上
+（批量路径不把号记给登记册）: 20 万行的自增表 29.2 → 17.0 ms, 同一个库里再加 5 万行带
+时间戳的表 32.0 → 17.8 ms（空库 12 ms 是底线）。
+
+回归（0.18.7 源码上 2 通过 / 8 失败 —— 通过的两条: 子进程入口空跑, 和一条守着"显式的号
+与自动的号同在一句, 每一行按顺序取自己的号"的）: `tests/test_auto_increment_counter.rs`
+10 条; lib 单测 1 条（计数器落后时跳号）。
+
+### 🔴 批量写入认不出已经在表里的主键
+
+单行 INSERT 判断主键在不在, 问的是存储; 批量的几条路只信主键缓存 —— 而缓存每次
+`open()` 之后都是空的, 还有上限。0.18.7: 关库重开之后 `INSERT INTO t VALUES (500, 60),
+(5, 99)` 报成功, 主键为 5 的那一行被换掉; `insert_rows`、`INSERT … SELECT`、百行以上
+带显式主键的批量一样。同一批里 2147483648 与 -2147483648（同一个键的两种写法）后者顶掉
+前者。
+
+修复（`src/database/crud.rs`、`src/storage/col_segment/store.rs`）: 批量的每条路都问存储
+（`ColSegmentStore::has_live_key`）: 报重复, 这一批一行不写。键比表里最高的还大的不用问
+（追加的常见情形）; 批里没有整数主键（全是自动号的批量）不查。
+
+性能（同上）: `insert_rows` 200 行一批 —— 显式主键追加在最高的键之上（常见情形, 不问
+存储）与自增表的不变; 显式主键落在已有的范围之内, 每行问一次存储: 0.690 → 0.751 µs/行
+（+9%）。多行 `INSERT`（50 行一句）不变。
+
+回归（0.18.7 源码上 1 通过 / 3 失败 —— 通过的那条守着"全是新键的一批照常写得进去"）:
+`tests/test_primary_key_duplicates_after_reopen.rs`。
+
+### 🔴 改主键的 UPDATE: 自增表的行不搬家; 回滚留下副本; 崩溃重放写回旧键
+
+- 自增表: `UPDATE g SET id = 100 WHERE id = 1` 之后行不搬 —— 留在键 1 下、带着号 100:
+  按新号查不到, 同一个号出现两行, 旧号从此插不进去。事务里的 COMMIT 也这样存
+  （0.18.7 把它缓冲在旧键下）
+- 事务里回滚（SQL 的、API 的、回到保存点的）: 旧键恢复了, 新键下那一份留着 —— 一行变两行
+- 不关库就退出: WAL 记录只说旧键, 重放把新版本写回旧键 —— 旧键"复活", 新键那份还在,
+  表里两行同一个主键, 这个主键从此插不进去（非自增表同样）
+
+修复（`src/database/{crud,core}.rs`、`src/database/pk_key.rs`、`src/txn/coordinator.rs`、
+`src/sql/executor/mod.rs`）:
+
+- 自增表与别的整数主键表走同一条路: 唯一性查存储, 旧键打墓碑、新键写行, 索引与缓存跟着
+  搬; 事务里改号的那一句落在存储上（与别的表一样）, 事务里刚插进来还没提交的行在
+  write_set 里搬, 并守同一个键的范围
+- 回滚记录新的一种 `DeltaOperation::Move`: 把行搬回去 —— 关掉新键、旧键写回、索引跟着,
+  只在那一行还是这个事务写下的样子时
+- WAL 重放认得"新版本的主键在别的键上"（`pk_key::moved_key`）: 先关旧键, 再在新键下写
+
+行为变化: 自增表上改 id 的 UPDATE 现在把行搬到新号下。
+
+回归（0.18.7 源码上 1 通过 / 4 失败 —— 通过的那条是子进程入口空跑）:
+`tests/test_primary_key_change.rs`（搬家、崩溃之后、三种回滚、事务里提交 —— 自增表与非
+自增表各一遍）; `tests/test_integer_primary_key_range.rs` 再加 1 条（write_set 里的行）。
+
+### 🔴 事务里的 upsert 碰到本事务自己刚插的行: 回滚之后那一行留在表里
+
+`INSERT … ON CONFLICT DO UPDATE`、`INSERT OR REPLACE` 在事务里找到冲突的行时, 分不清它是
+事务开始之前就在表里的, 还是本事务刚插进去、还只在 write_set 里的 —— 一律把更新后的行
+直接写进存储, 不留回滚记录（`src/sql/executor/mod.rs`）。0.18.7:
+
+    BEGIN;  INSERT INTO g VALUES (4, 4);
+    INSERT INTO g VALUES (4, 44) ON CONFLICT (id) DO UPDATE SET v = 44;  ROLLBACK
+    SELECT * FROM g            →  … (4, 44)      一个被回滚的事务的行
+
+- `DO UPDATE SET v = 44, id = 200`: 旧键下和新键下各一行, 同一个主键 200, 主键 4 从此插不进去
+- `INSERT OR REPLACE INTO g VALUES (4, 44)`: 报 "Duplicate primary key Integer(4)"（撞上了
+  自己缓冲的那一行）; 回滚时撤回记录把 (4, 4) 插回表里
+- 回到保存点: 同样留痕
+
+修复: upsert 碰到的是本事务自己的行（在 write_set 里找到的）, 更新就留在 write_set 里 ——
+改了整数主键的在里面搬家, 与别的缓冲行同一条路; `OR REPLACE` 的新行顶替缓冲行。提交时
+一起落盘, 回滚 / 回到保存点时一起丢。碰到事务之前就在表里的行照旧写在存储上。
+
+回归（0.18.7 源码上 0 通过 / 4 失败）：`tests/test_upsert_in_transaction.rs` 4 条（回滚、提交、回到
+保存点、事务之前就在表里的行; 每条三种写法各一遍）。
+
+### 🔴 主键不是整数列的表: 重开之后不约束; 时间戳、日期主键装不下第二行
+
+主键不是 `INT` 列的表（`TEXT` / `FLOAT` / `TIMESTAMP` / `DATE`）的行不存在键下, 靠主键缓存和
+主键列上的列索引约束 —— 而 0.18.7 及以前没有那个索引: 每一条拒绝重复键的路径在缓存未命中时
+问的都是它, 没有就什么都不问（`CREATE TABLE` 的注释说靠行号二分查找, 那只找得到"键就是行号"
+的行）。缓存每次 `open()` 之后是空的、还有上限。于是:
+
+- 重开之后单行 `INSERT`、多行 `INSERT`、`insert_rows`、`UPDATE` 到一个在用的键、事务里的
+  `INSERT` 都报成功 —— 一个键两行; 同一个会话里也只对缓存装得下的键成立
+- `INSERT OR IGNORE`、`INSERT OR REPLACE`、`ON CONFLICT DO UPDATE` 找得到旧行, 但每一行都把
+  整张表扫一遍
+- 时间戳、日期主键的表第二行被拒绝（"Duplicate primary key"）: 主键缓存的键把 `TIMESTAMP` /
+  `DATE` 都当成 `Null`
+- 按时间戳主键查（`WHERE k = <微秒>`）答空的: 两条快路径把整数写法的时间戳当成整数主键, 拿
+  微秒的低 32 位当行号
+- MCAP 导入: 合成主键 `(channel_id << 40) | sequence` 声明成 `INTEGER PRIMARY KEY`, 存在低
+  32 位（只剩 sequence）下 —— 一个 topic 两个 channel 时导入停在 "Duplicate primary key";
+  0.18.8 的范围守卫下连第一个 channel 都导不进去
+
+修复（`src/database/{pk_key,pk_cache,crud,table,core,doctor}.rs`、`src/api.rs`、
+`src/sql/executor/mod.rs`、`src/mcap_import.rs`）:
+
+- `CREATE TABLE` 给这样的表建主键列上的列索引（名字 `<表>.<列>`, `SHOW INDEXES` 列得出）;
+  `open()` 给旧表补建一次（只读打开不建）; 每条写路径在缓存未命中时问它 —— 批量路径此前只信
+  缓存
+- 键自己的索引删不掉（`DROP INDEX "t.k"` 报错说出它是主键的）; 用户在键列上另建的索引删得
+  掉, 删掉之后键自己的那一个补上
+- 主键缓存的键认 `TIMESTAMP` / `DATE`（按微秒 / 天数）
+- 两条快路径（不经解析器的、执行器里 `WHERE 主键 = 字面量` 的）先把写法归到键列的类型上
+- doctor 深查的 `table.<表>.keys` 也报"一个键在不止一行上"—— 0.18.8 之前进去的副本
+- MCAP 导入的 `_uid` 改成 `TEXT PRIMARY KEY`, 值不变（同一个号的十进制文本,
+  `WHERE _uid = '1099511627776'`）; 旧版本建的表（`_uid INTEGER PRIMARY KEY`）导不进去, 导入
+  报错点名那张表和两条出路（`docs/21-mcap-import.md`）
+
+行为变化: 这样的表多一个索引文件, 写入多一次索引查找; 按键查从整表扫描变成点读; MCAP 导入的
+`_uid` 是 TEXT, 旧版本导的表要重新导入。
+
+回归（已发布的 0.18.7 源码上 2 通过 / 4 失败 —— 通过的两条: 一条守着整数主键的表不建索引,
+一条守着 OR IGNORE / upsert 找得到旧行）: `tests/test_primary_key_after_reopen.rs` 6 条（四种
+键各一遍: 重开之后每条写路径拒绝在用的键、OR IGNORE 与两种 upsert、按键查、时间戳与日期主键
+装得下不止一行、键的索引列得出且删不掉）; lib 单测 3 条（doctor 报一个键两行、`open()` 给没有
+索引的表补上、缓存认时间戳与日期）; `tests/test_mcap_import.rs` 加 2 条改 1 条（0.18.7 上
+0 通过 / 3 失败）; `tests/test_bug_hunt_v76.rs` 的 `test_large_integer` 按新约定改写（大整数是
+普通的值, 能当键的最大整数是 4294967295, `i64::MAX` 被拒绝）。
+
+### 🔴 崩溃重开之后自增表的 COUNT(*) 只数 WAL 带回来的行
+
+向量化执行器关闭时 `COUNT(*)` 读行数计数器。自增表的计数器在 `open()` 时先数 LSM 里的行,
+不为 0 就用那个数 —— 而 WAL 重放只把日志里的记录写进 LSM, 那是表的一部分。checkpoint 存下 3 行
+之后又插 2 行、改 1 行、不关库就退出: 重开后 `COUNT(*)` 说 3, 表里是 5 行; 到下一次
+checkpoint 把重放回来的行写进段、再重开才改回来。
+
+修复（`src/database/core.rs`）: 行数取 LSM 与列存存储两个数里较大的那个 —— 行还在 LSM 里的
+老表照旧数 LSM。
+
+回归（0.18.7 源码上 `MOTE_VEC=off`: 2 通过 / 1 失败 —— 通过的两条是子进程入口空跑, 和一条守着
+没有主键的表的; 开启模式下 `COUNT(*)` 真扫一遍, 这条测试本来就不暴露这个错）:
+`tests/test_row_count_after_crash.rs` 3 条。
+
+### 🔴 时间戳索引里留下已经不在的行
+
+`query_timestamp_range` 读的索引是整个库的, 只按行号记。`DELETE` 会把自己那一行的条目
+摘掉; 另外两条让行消失的路不摘 —— 了结掉的段里的行, `DROP TABLE` 掉的表。0.18.7（后者）
+与 0.18.8 开发版（前者）: `query_timestamp_range` 照旧答那些行号; 让掉 / 删掉之后关库重开,
+行号从剩下的行往上重新发, 旧条目就替新行回答 —— 按旧时间查, 返回一行时间完全不同的新行。
+
+修复（`src/database/indexes/timestamp.rs`、`src/database/table.rs`、`src/index/btree.rs`）:
+
+- `DROP TABLE` 摘掉自己那一张表的条目（表的行还在时读出来）; 另一张表同号同时刻的行留着
+- `FORGET MISSING SEGMENTS`: 库里完整了（没有哪张表还有读不出来的段）就把不在任何表里的
+  条目摘掉; 另一张表还有读不出来的段时留着 —— 读不出来的行不算没了
+- 每张表的活行的时间戳条目读法并成一处（`live_timestamp_entries`, checkpoint 的重建也
+  用它）; `BTree::for_each_entry` 逐叶遍历, 不把整棵树抄一遍
+
+回归: `tests/test_timestamp_index_after_forget.rs` 4 条 —— 上一个本地提交的源码上 0 通过 /
+4 失败; 其中 `DROP TABLE` 的两条在已发布的 0.18.7 源码上 0 通过 / 2 失败（那里还没有
+了结语句）。
+
 ### 其它
 
-- 文档: `docs/05-transactions.md`（打不开的段、文件不在的段、校验和、文本偏移四节）、
-  `docs/14-api-reference.md`（`doctor_with_options`、`forget_missing_segments`、
-  `create_text_index_with_tokenizer`）、`docs/09-text-index.md`（分词器配置）、
-  `docs/03-sql-operations.md`（`ALTER TABLE … FORGET MISSING SEGMENTS`）、
-  `docs/16-faq.md`、`README.md`
-- 关闭模式的回归矩阵（`MOTE_VEC=off`）+8 个套件
+- 文档: `docs/05-transactions.md`（打不开的段、文件不在的段、校验和、文本偏移、主键与
+  行号五节）、`docs/14-api-reference.md`（`doctor_with_options`、
+  `forget_missing_segments`、`create_text_index_with_tokenizer`、批量写入的主键、
+  `query_timestamp_range`、`get_row_map` / `update_row`）、`docs/09-text-index.md`
+  （分词器配置）、`docs/03-sql-operations.md`（主键、AUTO_INCREMENT、
+  `ALTER TABLE … AUTO_INCREMENT`、`ALTER TABLE … FORGET MISSING SEGMENTS`）、
+  `docs/07-column-index.md`（主键的索引一节）、`docs/21-mcap-import.md`（`_uid` 是 TEXT、
+  从旧版本升级）、`docs/16-faq.md`、`README.md`
+- 关闭模式的回归矩阵（`MOTE_VEC=off`）+16 个套件
 
 ## [0.18.7] — 2026-12-18
 
