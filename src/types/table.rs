@@ -268,6 +268,63 @@ pub struct TableSchema {
     /// TTL retention policy (None = keep forever)
     #[serde(default)]
     pub ttl: Option<TTLDuration>,
+    /// 🔴 0.18.8: every row of this table was written through the primary key
+    /// check of 0.18.8 or later (`pk_key::check_rows`), so a row sits under
+    /// its own key and nowhere else — set when the table is created
+    /// (`TableRegistry::create_table`). A table of an earlier release decodes
+    /// with `false`: its rows may sit under the low bits of a key beyond the
+    /// range, so a lookup by key reads the key column to be sure
+    /// (`pk_key::place_is_the_key`).
+    #[serde(default)]
+    pub(crate) keys_guarded: bool,
+}
+
+/// 🔴 0.18.8: the `TableSchema` shape of 0.18.0–0.18.7 — `ColumnDef` with
+/// `dropped`, no `keys_guarded`. bincode is positional: the modern shape
+/// reads one byte too many from these bytes, so the catalog open path
+/// retries through this mirror (see `catalog::registry`). Upgraded with
+/// `keys_guarded = false`.
+#[derive(Debug, Deserialize, Serialize)]
+pub(crate) struct TableSchemaV0187 {
+    pub(crate) name: String,
+    pub(crate) columns: Vec<ColumnDef>,
+    pub(crate) indexes: Vec<IndexDef>,
+    pub(crate) primary_key_column: Option<String>,
+    #[serde(default)]
+    pub(crate) primary_key_auto_increment: bool,
+    #[serde(default)]
+    pub(crate) auto_increment_start: Option<i64>,
+    #[serde(default)]
+    pub(crate) episode_config: Option<EpisodeConfig>,
+    #[serde(default)]
+    pub(crate) table_type: TableType,
+    #[serde(default)]
+    pub(crate) timeseries_column: Option<String>,
+    #[serde(default)]
+    pub(crate) ttl: Option<TTLDuration>,
+}
+
+impl From<TableSchemaV0187> for TableSchema {
+    fn from(l: TableSchemaV0187) -> Self {
+        let mut s = TableSchema {
+            name: l.name,
+            columns: l.columns,
+            indexes: l.indexes,
+            primary_key_column: l.primary_key_column,
+            primary_key_auto_increment: l.primary_key_auto_increment,
+            auto_increment_start: l.auto_increment_start,
+            episode_config: l.episode_config,
+            column_map: HashMap::new(),
+            column_names_cache: None,
+            cached_col_types: Vec::new(),
+            table_type: l.table_type,
+            timeseries_column: l.timeseries_column,
+            ttl: l.ttl,
+            keys_guarded: false,
+        };
+        s.rebuild_column_map();
+        s
+    }
 }
 
 /// 🔖 B2（0.18）: 0.17 及更早的 `ColumnDef` 序列化形状（无 `dropped`）。
@@ -339,6 +396,7 @@ impl From<TableSchemaV017> for TableSchema {
             table_type: l.table_type,
             timeseries_column: l.timeseries_column,
             ttl: l.ttl,
+            keys_guarded: false,
         };
         s.rebuild_column_map();
         s
@@ -384,6 +442,7 @@ impl From<TableSchemaLegacyV013> for TableSchema {
             table_type: l.table_type,
             timeseries_column: l.timeseries_column,
             ttl: l.ttl,
+            keys_guarded: false,
         };
         s.rebuild_column_map();
         s
@@ -416,6 +475,40 @@ mod v017_shape_tests {
         let upgraded: Vec<ColumnDef> = decoded.into_iter().map(ColumnDef::from).collect();
         assert_eq!(upgraded[0].name, "a");
         assert!(!upgraded[0].dropped);
+    }
+
+    /// 🔴 0.18.8: the 0.18.0–0.18.7 shape (no `keys_guarded`) fails the
+    /// modern decode, decodes through the V0187 mirror, and upgrades with
+    /// `keys_guarded = false` — a lookup by key on such a table goes on
+    /// reading the key column. The modern shape round-trips `true`.
+    #[test]
+    fn v0187_shape_decodes_and_upgrades() {
+        let old = TableSchemaV0187 {
+            name: "t".into(),
+            columns: vec![ColumnDef::new("id".into(), ColumnType::Integer, 0)],
+            indexes: Vec::new(),
+            primary_key_column: Some("id".into()),
+            primary_key_auto_increment: true,
+            auto_increment_start: None,
+            episode_config: None,
+            table_type: TableType::Standard,
+            timeseries_column: None,
+            ttl: None,
+        };
+        let bytes = bincode::serialize(&old).unwrap();
+        assert!(bincode::deserialize::<TableSchema>(&bytes).is_err());
+        let decoded: TableSchemaV0187 = bincode::deserialize(&bytes).unwrap();
+        let upgraded = TableSchema::from(decoded);
+        assert!(!upgraded.keys_guarded);
+        assert_eq!(upgraded.primary_key_column.as_deref(), Some("id"));
+        assert!(upgraded.primary_key_auto_increment);
+        assert_eq!(upgraded.column_count(), 1);
+
+        let mut fresh = upgraded.clone();
+        fresh.keys_guarded = true;
+        let bytes = bincode::serialize(&fresh).unwrap();
+        let reloaded: TableSchema = bincode::deserialize(&bytes).unwrap();
+        assert!(reloaded.keys_guarded);
     }
 }
 
@@ -456,6 +549,7 @@ impl TableSchema {
             timeseries_column: None,
             ttl: None,
             episode_config: None,
+            keys_guarded: false,
         }
     }
 

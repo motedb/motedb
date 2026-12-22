@@ -10,14 +10,15 @@
 //!   table mig_vec: 20 rows (id INT PK, v VECTOR(3)) — best effort; older
 //!                  versions with different vector SQL just skip it (the
 //!                  matrix test tolerates its absence).
-//! Usage: gen_format_fixture <out_dir>   (writes <out_dir>/db/)
+//! Usage: gen_format_fixture <out_dir>   (writes <out_dir>/db.mote/)
 
 use motedb::Database;
 use std::path::Path;
 
 fn main() {
     let out = std::env::args().nth(1).expect("usage: gen_format_fixture <out_dir>");
-    let db_path = Path::new(&out).join("db");
+    // The directory the matrix test opens (tests/test_format_migration.rs).
+    let db_path = Path::new(&out).join("db.mote");
     let _ = std::fs::remove_dir_all(&db_path);
     let db = Database::create(&db_path).expect("create");
 

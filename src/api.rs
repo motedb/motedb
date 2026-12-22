@@ -154,10 +154,10 @@ pub struct Database {
     reg_key: Option<std::path::PathBuf>,
 }
 
-#[cfg(test)]
 impl Database {
-    /// The engine behind this handle — for the crate's own tests, which
-    /// exercise engine internals through the public API's object.
+    /// The engine behind this handle — for the crate's own modules (the MCAP
+    /// importer rebuilds a table through it) and its tests, which exercise
+    /// engine internals through the public API's object.
     pub(crate) fn engine(&self) -> &MoteDB {
         &self.inner
     }
@@ -3155,7 +3155,9 @@ impl Database {
     /// earlier release beyond the range is kept under the key's low bits, and
     /// a negative key shares its place with a non-negative one. The key column
     /// is among the values read, or is read beside them in the same resolve —
-    /// as a number, and not part of the answer.
+    /// as a number, and not part of the answer. A table created by 0.18.8 or
+    /// later has no such row below 2^31 (`pk_key::place_is_the_key`): there
+    /// the key column is not read.
     fn projected_row_of_key(
         store: &crate::storage::col_segment::ColSegmentStore,
         key: u64,
@@ -3174,6 +3176,11 @@ impl Database {
                     .map(|vals| (vals, true))
             }
         };
+        if crate::database::pk_key::place_is_the_key(schema, pk) {
+            return store
+                .get_projected_multi(key, positions)
+                .map(|vals| (vals, true));
+        }
         match positions.iter().position(|&p| p == pos) {
             Some(i) => store.get_projected_multi(key, positions).map(|vals| {
                 let is_the_row = crate::database::pk_key::row_has_pk(&vals, i, pk);

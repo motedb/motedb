@@ -63,6 +63,106 @@ struct RegistryMetadataV017 {
     auto_increment_counters: HashMap<String, i64>,
 }
 
+/// 🔴 0.18.8: the registry shape of 0.18.0–0.18.7 (`TableSchemaV0187`: no
+/// `keys_guarded`). No release from 0.18.8 on writes it; the mirror is how
+/// 0.18.8 reads every database that an earlier release wrote.
+#[derive(Debug, Deserialize, Serialize)]
+struct RegistryMetadataV0187 {
+    tables: HashMap<String, crate::types::TableSchemaV0187>,
+    #[serde(default)]
+    index_map: HashMap<String, (String, String)>,
+    #[serde(default)]
+    next_table_id: u32,
+    #[serde(default)]
+    table_ids: HashMap<String, u32>,
+    #[serde(default)]
+    id_to_name: HashMap<u32, String>,
+    #[serde(default)]
+    auto_increment_counters: HashMap<String, i64>,
+}
+
+impl From<RegistryMetadataV0187> for RegistryMetadata {
+    fn from(v: RegistryMetadataV0187) -> Self {
+        RegistryMetadata {
+            tables: v
+                .tables
+                .into_iter()
+                .map(|(k, s)| (k, TableSchema::from(s)))
+                .collect(),
+            index_map: v.index_map,
+            next_table_id: v.next_table_id,
+            table_ids: v.table_ids,
+            id_to_name: v.id_to_name,
+            auto_increment_counters: v.auto_increment_counters,
+        }
+    }
+}
+
+impl From<RegistryMetadataV017> for RegistryMetadata {
+    fn from(v: RegistryMetadataV017) -> Self {
+        RegistryMetadata {
+            tables: v
+                .tables
+                .into_iter()
+                .map(|(k, s)| (k, TableSchema::from(s)))
+                .collect(),
+            index_map: v.index_map,
+            next_table_id: v.next_table_id,
+            table_ids: v.table_ids,
+            id_to_name: v.id_to_name,
+            auto_increment_counters: v.auto_increment_counters,
+        }
+    }
+}
+
+impl From<RegistryMetadataV013> for RegistryMetadata {
+    fn from(v: RegistryMetadataV013) -> Self {
+        RegistryMetadata {
+            // Episodes are derived data — None is the faithful value for a
+            // pre-v0.14 schema.
+            tables: v
+                .tables
+                .into_iter()
+                .map(|(k, s)| (k, TableSchema::from(s)))
+                .collect(),
+            index_map: v.index_map,
+            next_table_id: v.next_table_id,
+            table_ids: v.table_ids,
+            id_to_name: v.id_to_name,
+            auto_increment_counters: v.auto_increment_counters,
+        }
+    }
+}
+
+/// Decode the bytes of the catalog: in the current shape, or — bincode being
+/// positional, so that a shape cannot read the bytes of another — through
+/// the mirror of the shape that wrote them, newest first. A catalog no
+/// mirror reads is reported with the error of the current shape.
+fn decode_catalog(data: &[u8]) -> Result<RegistryMetadata> {
+    let modern_err = match bincode::deserialize::<RegistryMetadata>(data) {
+        Ok(m) => return Ok(m),
+        Err(e) => e.to_string(),
+    };
+    bincode::deserialize::<RegistryMetadataV0187>(data)
+        .ok()
+        .map(RegistryMetadata::from)
+        .or_else(|| {
+            bincode::deserialize::<RegistryMetadataV017>(data)
+                .ok()
+                .map(RegistryMetadata::from)
+        })
+        .or_else(|| {
+            bincode::deserialize::<RegistryMetadataV013>(data)
+                .ok()
+                .map(RegistryMetadata::from)
+        })
+        .ok_or_else(|| {
+            StorageError::Serialization(format!(
+                "the catalog is in the shape of no release this version knows ({modern_err})"
+            ))
+        })
+}
+
 /// Table registry for managing table schemas
 pub struct TableRegistry {
     /// Metadata (protected by RwLock)
@@ -126,53 +226,10 @@ impl TableRegistry {
                 .flatten(),
         };
         let metadata = if let Some(data) = existing {
-            let mut meta: RegistryMetadata = match bincode::deserialize(&data) {
-                Ok(m) => m,
-                // 🔒 v0.12/v0.13 catalog: TableSchema lacked `episode_config`,
-                // so the modern positional decode misaligns. Retry through
-                // the legacy mirror and convert (episodes are derived data —
-                // None is the faithful value for a pre-v0.14 schema).
-                // 🔖 B2（0.18）: 现代形状新增 ColumnDef.dropped —— 0.14–0.17
-                // 目录先走 V017 镜像（有 episode_config、无 dropped）。
-                Err(modern_err) => {
-                    match bincode::deserialize::<RegistryMetadataV017>(&data) {
-                        Ok(v017) => RegistryMetadata {
-                            tables: v017
-                                .tables
-                                .into_iter()
-                                .map(|(k, v)| (k, TableSchema::from(v)))
-                                .collect(),
-                            index_map: v017.index_map,
-                            next_table_id: v017.next_table_id,
-                            table_ids: v017.table_ids,
-                            id_to_name: v017.id_to_name,
-                            auto_increment_counters: v017.auto_increment_counters,
-                        },
-                        // 🔒 v0.12/v0.13 catalog: TableSchema lacked
-                        // `episode_config`, so the modern positional decode
-                        // misaligns. Retry through the legacy mirror and
-                        // convert (episodes are derived data — None is the
-                        // faithful value for a pre-v0.14 schema).
-                        Err(_) => match bincode::deserialize::<RegistryMetadataV013>(&data) {
-                            Ok(legacy) => RegistryMetadata {
-                                tables: legacy
-                                    .tables
-                                    .into_iter()
-                                    .map(|(k, v)| (k, TableSchema::from(v)))
-                                    .collect(),
-                                index_map: legacy.index_map,
-                                next_table_id: legacy.next_table_id,
-                                table_ids: legacy.table_ids,
-                                id_to_name: legacy.id_to_name,
-                                auto_increment_counters: legacy.auto_increment_counters,
-                            },
-                            Err(_) => {
-                                return Err(StorageError::Serialization(modern_err.to_string()))
-                            }
-                        },
-                    }
-                }
-            };
+            // 🔒 0.18.0–0.18.7: no `keys_guarded`; 🔖 B2（0.18）: 0.14–0.17 have
+            // no `dropped`; 🔒 v0.12/v0.13: no `episode_config`. Each has its
+            // mirror in `decode_catalog`, newest first.
+            let mut meta: RegistryMetadata = decode_catalog(&data)?;
 
             // Rebuild column maps after deserialization
             for schema in meta.tables.values_mut() {
@@ -235,6 +292,11 @@ impl TableRegistry {
 
         // Rebuild column map
         schema.rebuild_column_map();
+
+        // 🔴 0.18.8: from here on every row of the table goes through
+        // `pk_key::check_rows` — the table's rows sit under their own keys.
+        // A schema built by hand (`TableSchema::new`) says `false` until here.
+        schema.keys_guarded = true;
 
         // Register indexes
         for index in &schema.indexes {
@@ -894,5 +956,86 @@ mod tests {
             let schema = registry.get_table("persistent").unwrap();
             assert_eq!(schema.column_count(), 1);
         }
+    }
+
+    fn id_column() -> ColumnDef {
+        ColumnDef::new("id".into(), ColumnType::Integer, 0)
+    }
+
+    /// 🔴 0.18.8: a table is guarded from its creation — the flag is in the
+    /// catalog, so it survives a reopen — while a schema built by hand is
+    /// not. The paths that change a table in place keep it.
+    #[test]
+    fn a_table_is_guarded_from_its_creation_and_stays_so() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let schema = TableSchema::new("t".into(), vec![id_column()]).with_primary_key("id".into());
+        assert!(!schema.keys_guarded);
+        {
+            let registry = TableRegistry::new(temp_dir.path()).unwrap();
+            registry.create_table(schema).unwrap();
+            assert!(registry.get_table("t").unwrap().keys_guarded);
+            registry
+                .add_column("t", "v", ColumnType::Integer, None, true)
+                .unwrap();
+            registry.rename_column("t", "v", "w").unwrap();
+            assert!(registry.get_table("t").unwrap().keys_guarded);
+        }
+        let registry = TableRegistry::new(temp_dir.path()).unwrap();
+        assert!(registry.get_table("t").unwrap().keys_guarded);
+    }
+
+    /// 🔴 0.18.8: the catalog of 0.18.0–0.18.7 — the current shape cannot
+    /// read it, the V0187 mirror can. Its tables are not guarded: a table
+    /// created after the upgrade is, and the reopen reads both in the new
+    /// shape.
+    #[test]
+    fn a_catalog_of_0_18_7_opens_and_its_tables_are_not_guarded() {
+        use crate::types::{TableSchemaV0187, TableType};
+        let temp_dir = tempfile::tempdir().unwrap();
+        let old_meta = RegistryMetadataV0187 {
+            tables: HashMap::from([(
+                "old".to_string(),
+                TableSchemaV0187 {
+                    name: "old".into(),
+                    columns: vec![id_column()],
+                    indexes: Vec::new(),
+                    primary_key_column: Some("id".into()),
+                    primary_key_auto_increment: true,
+                    auto_increment_start: None,
+                    episode_config: None,
+                    table_type: TableType::Standard,
+                    timeseries_column: None,
+                    ttl: None,
+                },
+            )]),
+            index_map: HashMap::new(),
+            next_table_id: 2,
+            table_ids: HashMap::from([("old".to_string(), 1)]),
+            id_to_name: HashMap::from([(1, "old".to_string())]),
+            auto_increment_counters: HashMap::from([("old".to_string(), 50)]),
+        };
+        let bytes = bincode::serialize(&old_meta).unwrap();
+        assert!(bincode::deserialize::<RegistryMetadata>(&bytes).is_err());
+        fs::write(temp_dir.path().join("catalog.bin"), &bytes).unwrap();
+
+        let registry = TableRegistry::new(temp_dir.path()).unwrap();
+        let old = registry.get_table("old").unwrap();
+        assert!(!old.keys_guarded);
+        assert!(old.primary_key_auto_increment);
+        assert_eq!(old.column_count(), 1);
+        assert_eq!(registry.get_auto_increment_counter("old"), Some(50));
+        assert_eq!(registry.get_table_id("old").unwrap(), 1);
+        assert_eq!(registry.get_table_name_by_id(1).unwrap(), "old");
+
+        registry
+            .create_table(TableSchema::new("new".into(), vec![id_column()]))
+            .unwrap();
+        assert_eq!(registry.get_table_id("new").unwrap(), 2);
+        assert!(registry.get_table("new").unwrap().keys_guarded);
+
+        let registry = TableRegistry::new(temp_dir.path()).unwrap();
+        assert!(!registry.get_table("old").unwrap().keys_guarded);
+        assert!(registry.get_table("new").unwrap().keys_guarded);
+        assert_eq!(registry.get_table_id("new").unwrap(), 2);
     }
 }

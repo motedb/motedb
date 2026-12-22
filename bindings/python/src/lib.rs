@@ -1209,7 +1209,12 @@ impl PyDatabase {
     /// `(log_time_ns: int, raw: bytes)` and returns a dict of extra columns
     /// (values: int/float/str/bytes/list[float]) — ROS2 CDR/protobuf
     /// decoding stays at the Python boundary.
-    #[pyo3(signature = (path, *, include=None, exclude=None, prefix="topic", decode=None))]
+    ///
+    /// `migrate_legacy_tables=True` (0.18.8): a topic table that a release
+    /// before 0.18.8 made is rebuilt in place, keeping every row, instead of
+    /// being refused. The rows are copied twice — time, and twice the disk in
+    /// between. The summary's `migrated_tables` lists what was rebuilt.
+    #[pyo3(signature = (path, *, include=None, exclude=None, prefix="topic", decode=None, migrate_legacy_tables=false))]
     fn import_mcap(
         &self,
         py: Python<'_>,
@@ -1218,6 +1223,7 @@ impl PyDatabase {
         exclude: Option<Vec<String>>,
         prefix: &str,
         decode: Option<pyo3::Bound<'_, PyAny>>,
+        migrate_legacy_tables: bool,
     ) -> PyResult<PyObject> {
         self.db
             .execute("SELECT 1")
@@ -1281,6 +1287,7 @@ impl PyDatabase {
             prefix: prefix.to_string(),
             include: include.unwrap_or_default(),
             exclude: exclude.unwrap_or_default(),
+            migrate_legacy_tables,
             ..Default::default()
         };
         // No decode hooks → the whole import runs GIL-free; with hooks the
@@ -1320,6 +1327,8 @@ impl PyDatabase {
         }
         out.set_item("topics", topics).ok();
         out.set_item("filtered_out", summary.filtered_out).ok();
+        out.set_item("migrated_tables", summary.migrated_tables).ok();
+        out.set_item("resumed_migrations", summary.resumed_migrations).ok();
         Ok(out.into_any().unbind())
     }
 

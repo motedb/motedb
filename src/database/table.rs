@@ -63,6 +63,10 @@ impl MoteDB {
                 }
             }
         }
+        // 🔴 0.18.8: a table dropped since the WAL was last cut — or one whose records
+        // the WAL still holds — is not made again under its name before the WAL is cut.
+        self.cut_wal_before_recreating(&schema.name)?;
+
         // Register table in catalog (acquires metadata.write() lock)
         self.table_registry.create_table(schema.clone())?;
         // 🔓 Lock released here
@@ -112,6 +116,24 @@ impl MoteDB {
             }
         }
 
+        Ok(())
+    }
+
+    /// 🔴 0.18.8: cuts the WAL when `name` was dropped since it was last cut, or
+    /// when the WAL still holds records of a table of that name that is gone
+    /// (see [`Self::dropped_in_wal`]): the records name the table, and the next
+    /// replay would put the dropped table's rows into the new one. Every table
+    /// goes through [`Self::create_table`], but one — the continuous views'
+    /// system table is registered in the catalog directly, and calls this.
+    pub(crate) fn cut_wal_before_recreating(&self, name: &str) -> Result<()> {
+        if self
+            .dropped_in_wal
+            .lock()
+            .map(|dropped| dropped.contains(name))
+            .unwrap_or(false)
+        {
+            self.checkpoint()?;
+        }
         Ok(())
     }
 
@@ -181,6 +203,11 @@ impl MoteDB {
         //    from writing new data while we're cleaning up. Operations on this
         //    table will get "table not found" from this point forward.
         self.table_registry.drop_table(table_name)?;
+        // 🔴 0.18.8: its records are in the WAL until it is cut; a table made again
+        // under the name before that would take them (`dropped_in_wal`).
+        if let Ok(mut dropped) = self.dropped_in_wal.lock() {
+            dropped.insert(table_name.to_string());
+        }
 
         // 2. Delete row data from LSM (tombstones for compaction to reclaim)
         let table_prefix = self.compute_table_prefix(table_name);

@@ -48,6 +48,15 @@ pub struct MoteDB {
     /// Next row ID (lock-free atomic counter)
     pub(crate) next_row_id: Arc<AtomicU64>,
 
+    /// 🔴 0.18.8: tables dropped since the WAL was last cut, and tables the WAL
+    /// still has records of although they are gone (found when the WAL is
+    /// replayed at `open`). A WAL record names its table by name: a table made
+    /// again under such a name before the next cut took the old records at the
+    /// next replay — the rows of the dropped table came back, as garbage under
+    /// another schema. [`Self::create_table`] cuts the WAL first for such a
+    /// name; a checkpoint empties the set.
+    pub(crate) dropped_in_wal: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+
     /// Global write LSN — monotonically increasing counter used as the unified
     /// timestamp for all LSM Value writes. Initialized to max(current_time_micros,
     /// max_row_id + 1) on open, guaranteeing it exceeds any pre-existing timestamp.
@@ -651,6 +660,7 @@ impl MoteDB {
             lsm_engine: lsm_engine.clone(),
             timestamp_index,
             next_row_id: next_row_id.clone(),
+            dropped_in_wal: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             write_lsn: write_lsn.clone(),
             write_lock: Arc::new(parking_lot::Mutex::new(())),
             autocommit_locks: Arc::new(
@@ -954,6 +964,9 @@ impl MoteDB {
             lsm_engine: self.lsm_engine.clone(),
             timestamp_index: self.timestamp_index.clone(),
             next_row_id: self.next_row_id.clone(),
+            // The same set: a checkpoint run by a background thread cuts the
+            // same WAL.
+            dropped_in_wal: self.dropped_in_wal.clone(),
             write_lsn: self.write_lsn.clone(),
             write_lock: self.write_lock.clone(),
             autocommit_locks: self.autocommit_locks.clone(),
@@ -1113,19 +1126,23 @@ impl MoteDB {
         let timestamp_storage = indexes_dir.join("timestamp.idx");
         let timestamp_index =
             crate::database::indexes::timestamp::LazyTsIndex::new(timestamp_storage.clone());
-        let persisted_count = if timestamp_storage.exists() {
-            timestamp_index.ensure()?.read().len()
-        } else {
-            0
-        };
+        // 🔴 0.18.8: opened here so that the first statement finds it — the lazy
+        // handle is empty until then. No longer counted: its length was taken as
+        // the highest row id, and it holds an entry per row with a timestamp of
+        // EVERY table, keyed or not.
+        if timestamp_storage.exists() {
+            timestamp_index.ensure()?;
+        }
 
-        let mut max_row_id = if persisted_count > 0 {
-            // Estimate max_row_id from persisted count
-            // Since row_ids are sequential starting from 0, max is count-1
-            (persisted_count - 1) as u64
-        } else {
-            0
-        };
+        // 🔴 0.18.8: the highest INTERNAL row id — the row id of a table that keeps
+        // its rows under such ids (no integer primary key). The row id of a table
+        // with an integer primary key is the key itself and is not counted.
+        // Read here from the WAL and further down from the segments. Until now
+        // every row id counted: one row under key 4294967295 anywhere, and after
+        // a reopen the counter stood at 2^32 — every table without an integer
+        // primary key was out of ids (0.18.7 wrapped round and wrote over its
+        // first rows; `pk_key` turns that into an error).
+        let mut max_row_id: u64 = 0;
 
         // Open LSM-Tree storage engine
         if !config.strict_clean_open {
@@ -1139,6 +1156,15 @@ impl MoteDB {
         // for correct composite key construction.
         let table_registry = Arc::new(TableRegistry::new_with_meta(&db_path, meta_store.clone())?);
         table_registry.ensure_default_table_id()?;
+        // Whether the rows of `table_name` live under internal ids — the WAL records
+        // of the others do not count towards the row id counter.
+        let uses_internal_ids = |table_name: &str| -> bool {
+            table_registry
+                .get_table(table_name)
+                .map(|s| crate::database::pk_key::integer_pk_position(&s).is_none())
+                // A table the catalog does not know: counted, to be on the safe side.
+                .unwrap_or(true)
+        };
 
         // Replay WAL records into LSM Engine using stable table_id
         debug_log!("[database] 恢复 WAL 记录到 LSM Engine...");
@@ -1147,8 +1173,19 @@ impl MoteDB {
         // Phase 1: Analysis — determine which transactions committed
         let mut committed_txns: std::collections::HashSet<u64> = std::collections::HashSet::new();
         let mut active_txns: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        // 🔴 0.18.8: tables the WAL still has records of that are gone — dropped
+        // before the crash. The records are skipped below; they stay in the WAL
+        // until it is cut, and a table made again under the name before that
+        // would take them (see `dropped_in_wal`).
+        let mut dropped_in_wal: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         for records in recovered_records.values() {
             for record in records {
+                if let Some(name) = record.table_name() {
+                    if table_registry.get_table(name).is_err() {
+                        dropped_in_wal.insert(name.to_string());
+                    }
+                }
                 match record {
                     WALRecord::Begin { txn_id, .. } => {
                         active_txns.insert(*txn_id);
@@ -1214,12 +1251,15 @@ impl MoteDB {
                     };
                     match record {
                         WALRecord::Insert {
+                            table_name,
                             row_id,
                             data,
                             txn_id,
                             ..
                         } => {
-                            max_row_id = max_row_id.max(*row_id);
+                            if uses_internal_ids(table_name) {
+                                max_row_id = max_row_id.max(*row_id);
+                            }
                             if committed(txn_id) {
                                 apply(*row_id, None, ts_of(data))?;
                             }
@@ -1231,7 +1271,9 @@ impl MoteDB {
                             txn_id,
                             ..
                         } => {
-                            max_row_id = max_row_id.max(*row_id);
+                            if uses_internal_ids(table_name) {
+                                max_row_id = max_row_id.max(*row_id);
+                            }
                             if committed(txn_id) {
                                 let new_ts =
                                     decode_raw(table_name, raw_data).and_then(|r| ts_of(&r));
@@ -1668,6 +1710,7 @@ impl MoteDB {
             row_commit_ts: Arc::new(DashMap::new()),
             row_commit_clock: Arc::new(AtomicU64::new(1)),
             next_row_id,
+            dropped_in_wal: Arc::new(std::sync::Mutex::new(dropped_in_wal)),
             write_lsn,
             write_lock: Arc::new(parking_lot::Mutex::new(())),
             autocommit_locks: Arc::new(
@@ -1817,9 +1860,18 @@ impl MoteDB {
             // Without this, the non-AUTO_INCREMENT row_id counter resets to 0/1
             // after reopen, causing key collisions and data loss (the 3-cycle
             // count=2 bug — cycle 3 reused row_id 1 instead of allocating 2).
+            // 🔴 0.18.8: only the tables that keep their rows under internal ids. The
+            // row id of a table with an integer primary key is the key itself — it
+            // was counted too, and one big key anywhere left no id for the others.
             let max_seg_row_id = db
                 .col_segment_stores
                 .iter()
+                .filter(|e| {
+                    db.table_registry
+                        .get_table(e.key())
+                        .map(|s| crate::database::pk_key::integer_pk_position(&s).is_none())
+                        .unwrap_or(true)
+                })
                 .map(|e| e.value().max_row_id())
                 .max()
                 .unwrap_or(0);

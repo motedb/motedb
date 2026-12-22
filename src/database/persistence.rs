@@ -734,6 +734,10 @@ impl MoteDB {
             let wal_dir = self.path.join("wal");
             if let Ok(wal_size) = super::helpers::dir_size(&wal_dir) {
                 if wal_size == 0 {
+                    // 🔴 0.18.8: nothing in the WAL — nothing of a dropped table in it.
+                    if let Ok(mut dropped) = self.dropped_in_wal.lock() {
+                        dropped.clear();
+                    }
                     return Ok(());
                 }
             }
@@ -829,6 +833,10 @@ impl MoteDB {
             //   the segment files are written. The WAL exists only for crash
             //   recovery of unflushed write_buf data.
             self.wal.checkpoint_all()?;
+            // 🔴 0.18.8: the WAL is cut — no record of a dropped table is left in it.
+            if let Ok(mut dropped) = self.dropped_in_wal.lock() {
+                dropped.clear();
+            }
             // Persist write_lsn so restarts survive clock regression.
             // 🔑 F2: fold the DIRTY catalog payload into the same rewrite —
             // two separate whole-file rewrites cost 2×2 fsyncs.

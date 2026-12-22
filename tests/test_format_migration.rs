@@ -121,11 +121,99 @@ fn matrix_case(tag: &str) {
     // itself (write once, read twice).
     let db = Database::open(&db_dir).expect("{tag}: reopen after migration");
     check(tag, &db);
+
+    // The migrated table goes on as a table of this release: a row goes in
+    // under its key and is found by it — also by a lookup that does not
+    // select the key column, which 0.18.8 answers from the key alone only
+    // when the table says its rows sit under their own keys. A migrated
+    // table does not say so; its rows are checked all the same.
+    db.execute("INSERT INTO mig (id, f, s, ts) VALUES (51, 25.5, 'row51', 1700000051000000)")
+        .unwrap_or_else(|e| panic!("{tag}: insert after migration: {e}"));
+    let r = db
+        .execute("SELECT f, s FROM mig WHERE id = 51")
+        .unwrap_or_else(|e| panic!("{tag}: lookup after migration: {e}"))
+        .materialize()
+        .unwrap();
+    let (_, rows) = r.select_rows().unwrap();
+    assert_eq!(rows.len(), 1, "{tag}: the new row is found by its key");
+    assert_eq!(
+        rows[0][1],
+        motedb::types::Value::Text("row51".into()),
+        "{tag}"
+    );
+    // A key that is no row's finds nothing — neither the new row nor another.
+    let r = db
+        .execute("SELECT f FROM mig WHERE id = 4294967347")
+        .unwrap()
+        .materialize()
+        .unwrap();
+    assert!(
+        r.select_rows().unwrap().1.is_empty(),
+        "{tag}: key past the range"
+    );
+    drop(db);
+
+    // The row is where a reopen finds it.
+    let db = Database::open(&db_dir).expect("{tag}: reopen after the write");
+    let r = db
+        .execute("SELECT COUNT(*), MAX(id) FROM mig")
+        .unwrap()
+        .materialize()
+        .unwrap();
+    let (_, rows) = r.select_rows().unwrap();
+    assert_eq!(rows[0][0], motedb::types::Value::Integer(51), "{tag}");
+    assert_eq!(rows[0][1], motedb::types::Value::Integer(51), "{tag}");
 }
 
 #[test]
 fn format_migration_matrix() {
-    for tag in ["v0.12.9", "v0.13.0", "v0.14.0", "v0.15.2"] {
+    for tag in ["v0.12.9", "v0.13.0", "v0.14.0", "v0.15.2", "v0.18.7"] {
         matrix_case(tag);
+    }
+}
+
+/// 0.18.8 changed the catalog's shape (a table says whether its rows sit
+/// under their own keys). A database 0.18.7 wrote opens through the mirror of
+/// the earlier shape: its tables say nothing, a table created after says so.
+/// If the fixture is missing the case above already said so — here the
+/// absence is a failure, this release is the one the mirror is for.
+#[test]
+fn a_database_of_0_18_7_opens() {
+    let src = fixture("v0.18.7")
+        .expect("tests/fixtures/formats/v0.18.7 (scripts/gen_format_fixtures.sh v0.18.7)");
+    let tmp = TempDir::new().unwrap();
+    let db_dir = tmp.path().join("db");
+    std::fs::create_dir_all(&db_dir).unwrap();
+    copy_dir(&src, &db_dir);
+    let db = Database::open(&db_dir).expect("v0.18.7: open failed");
+    check("v0.18.7", &db);
+    // The catalog in the new shape is read back as it was written.
+    db.execute("CREATE TABLE after (id INT PRIMARY KEY, v INT)")
+        .unwrap();
+    db.execute("INSERT INTO after VALUES (1, 1)").unwrap();
+    db.checkpoint().unwrap();
+    drop(db);
+    let db = Database::open(&db_dir).expect("v0.18.7: reopen in the new shape");
+    check("v0.18.7", &db);
+    let r = db
+        .execute("SELECT v FROM after WHERE id = 1")
+        .unwrap()
+        .materialize()
+        .unwrap();
+    assert_eq!(
+        r.select_rows().unwrap().1,
+        vec![vec![motedb::types::Value::Integer(1)]]
+    );
+    let listed: Vec<String> = db
+        .query("SHOW TABLES")
+        .unwrap()
+        .iter()
+        .map(|r| match &r[0] {
+            motedb::types::Value::Text(t) => t.as_str().to_string(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    for name in ["mig", "mig_vec", "after"] {
+        assert!(listed.iter().any(|t| t == name), "v0.18.7: {listed:?}");
     }
 }

@@ -664,6 +664,30 @@ impl MoteDB {
             }
         }
 
+        // ── 🔴 0.18.8: the row id space of the tables that keep their rows under
+        // internal ids — the tables without an integer primary key. They share
+        // one counter of 2^32 ids; ids are not reused within a run, and a
+        // reopen starts above the highest one in use. Said here before it runs
+        // out (`pk_key::row_ids_exhausted`), while there is room to act.
+        let mut internal_tables = 0usize;
+        let mut highest_internal_id = 0u64;
+        for e in self.col_segment_stores.iter() {
+            let keeps_internal_ids = self
+                .table_registry
+                .get_table(e.key())
+                .map(|s| crate::database::pk_key::integer_pk_position(&s).is_none())
+                .unwrap_or(true);
+            if keeps_internal_ids {
+                internal_tables += 1;
+                highest_internal_id = highest_internal_id.max(e.value().max_row_id());
+            }
+        }
+        checks.push(row_id_space(
+            internal_tables,
+            highest_internal_id,
+            self.next_row_id.load(std::sync::atomic::Ordering::Relaxed),
+        ));
+
         // ── Memory rollup ──
         checks.push(DoctorCheck {
             name: "memory.col_cache_total".into(),
@@ -700,5 +724,70 @@ impl MoteDB {
             db_path: self.path.display().to_string(),
             checks,
         }
+    }
+}
+
+/// 🔴 0.18.8: the `row_ids.space` check — `tables` tables keep their rows
+/// under internal ids, the highest id in use is `highest`, the counter is at
+/// `counter`. WARN when under a twentieth of the ids is left, FAIL when the
+/// highest id in use is the last one: a reopen hands out nothing then.
+fn row_id_space(tables: usize, highest: u64, counter: u64) -> DoctorCheck {
+    let space = crate::database::pk_key::KEY_COUNT as u64;
+    let left = space.saturating_sub(highest.saturating_add(1));
+    let said = format!(
+        "{tables} table(s) keep their rows under internal ids — no integer primary key — and \
+         share one counter of {space} ids; the highest id in use is {highest} ({:.2} %), the \
+         counter is at {counter}. Ids are not reused within a run; a reopen starts above the \
+         highest id in use, which leaves {left}",
+        highest as f64 * 100.0 / space as f64
+    );
+    let (status, detail) = if left == 0 {
+        (
+            DoctorStatus::Fail,
+            format!("{said} — none: after a reopen these tables take no more rows"),
+        )
+    } else if left < space / 20 {
+        (
+            DoctorStatus::Warn,
+            format!("{said} — under a twentieth of the space"),
+        )
+    } else {
+        (DoctorStatus::Pass, said)
+    };
+    DoctorCheck {
+        name: "row_ids.space".into(),
+        status,
+        detail,
+    }
+}
+
+#[cfg(test)]
+mod row_id_space_tests {
+    use super::*;
+
+    /// 🔴 0.18.8: said while there is room, WARN under a twentieth, FAIL when
+    /// the highest id in use is the last one.
+    #[test]
+    fn the_row_id_space_is_said_before_it_runs_out() {
+        let space = crate::database::pk_key::KEY_COUNT as u64;
+        let empty = row_id_space(0, 0, 1);
+        assert_eq!(empty.status, DoctorStatus::Pass);
+        assert!(empty.detail.contains("0 table(s)"), "{}", empty.detail);
+
+        let room = row_id_space(2, 1_000, 1_001);
+        assert_eq!(room.status, DoctorStatus::Pass);
+        assert!(room.detail.contains("2 table(s)"), "{}", room.detail);
+        assert!(
+            room.detail.contains("which leaves 4294966295"),
+            "{}",
+            room.detail
+        );
+
+        let near = row_id_space(1, space - 1 - space / 40, space);
+        assert_eq!(near.status, DoctorStatus::Warn);
+
+        let full = row_id_space(1, space - 1, space);
+        assert_eq!(full.status, DoctorStatus::Fail);
+        assert!(full.detail.contains("which leaves 0"), "{}", full.detail);
     }
 }

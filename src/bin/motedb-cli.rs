@@ -74,7 +74,8 @@ fn doctor_command(args: &[String]) -> Result<()> {
     }
 }
 
-/// `motedb import mcap <db> <file.mcap> [--include substr]... [--exclude substr]... [--prefix p]`
+/// `motedb import mcap <db> <file.mcap> [--include substr]... [--exclude substr]... [--prefix p]
+/// [--migrate-legacy-tables]`
 fn import_mcap_command(args: &[String]) -> Result<()> {
     let mut db_path: Option<&String> = None;
     let mut file_path: Option<&String> = None;
@@ -94,6 +95,11 @@ fn import_mcap_command(args: &[String]) -> Result<()> {
                 opts.prefix = args[i + 1].clone();
                 i += 2;
             }
+            // 🔴 0.18.8: rebuild a topic table an earlier release made, in place.
+            "--migrate-legacy-tables" => {
+                opts.migrate_legacy_tables = true;
+                i += 1;
+            }
             _ if db_path.is_none() => {
                 db_path = Some(&args[i]);
                 i += 1;
@@ -112,7 +118,8 @@ fn import_mcap_command(args: &[String]) -> Result<()> {
     }
     let (Some(db_path), Some(file_path)) = (db_path, file_path) else {
         return Err(StorageError::InvalidData(
-            "usage: motedb import mcap <db> <file.mcap> [--include s] [--exclude s] [--prefix p]"
+            "usage: motedb import mcap <db> <file.mcap> [--include s] [--exclude s] [--prefix p] \
+             [--migrate-legacy-tables]"
                 .into(),
         ));
     };
@@ -129,6 +136,12 @@ fn import_mcap_command(args: &[String]) -> Result<()> {
     }
     if summary.filtered_out > 0 {
         println!("  ({} messages filtered out)", summary.filtered_out);
+    }
+    for table in &summary.migrated_tables {
+        println!("  rebuilt in place (made by an earlier release): {table}");
+    }
+    for table in &summary.resumed_migrations {
+        println!("  rebuild finished — a rebuild that had stopped: {table}");
     }
     Ok(())
 }

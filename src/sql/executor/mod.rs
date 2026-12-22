@@ -24152,8 +24152,9 @@ impl QueryExecutor {
         new_row: Row,
     ) -> Result<()> {
         // 🔴 0.18.8: a row of the write_set is held to the same keys as every
-        // other (see `pk_key`).
-        crate::database::pk_key::check_rows(table, schema, std::slice::from_ref(&new_row))?;
+        // other — and, this being an UPDATE, it may not lose its key (see
+        // `pk_key`).
+        crate::database::pk_key::check_updated_rows(table, schema, std::slice::from_ref(&new_row))?;
         // 🔑 Update the write_set entry (not storage — the row isn't committed yet).
         if let Some(tid) = self.current_txn_id() {
             // 🔑 Integer PK changed on a buffered row: relocate the
@@ -25189,9 +25190,9 @@ impl QueryExecutor {
                 .db
                 .is_indexed_primary_key(&meta.table_name, &meta.column_name);
         let own_name = format!("{}.{}", meta.table_name, meta.column_name);
-        if key_index && index_name == &own_name
-        /* cmp-gate-allow: index names, not values */
-        {
+        // The exemption sits inside the condition: the gate reads line by
+        // line, and rustfmt moves any other comment off the line.
+        if key_index /* cmp-gate-allow: index names, not values */ && index_name == &own_name {
             return Err(MoteDBError::InvalidArgument(format!(
                 "index '{index_name}' cannot be dropped: {} is the PRIMARY KEY of {}, and the \
                  key is checked through this index",
@@ -25354,6 +25355,11 @@ impl QueryExecutor {
             ];
             let mut schema = crate::types::TableSchema::new("_mote_continuous_views".into(), cols);
             schema.primary_key_column = Some("name".into());
+            // 🔴 0.18.8: made again under its name after a DROP — the WAL is cut
+            // first, as it is for any table (`MoteDB::create_table`): its records
+            // would come back into it at the next replay.
+            self.db
+                .cut_wal_before_recreating("_mote_continuous_views")?;
             self.db.table_registry.create_table(schema)?;
         }
 

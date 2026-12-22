@@ -14,6 +14,12 @@
 //! has that key ([`row_has_pk`]). A negative key and a non-negative one from
 //! 2^31 up are kept in the same place: a table cannot hold both, and whichever
 //! comes second is refused.
+//!
+//! The check costs a read of the key column on a lookup that does not select
+//! it. A table created by 0.18.8 or later says so in the catalog
+//! (`TableSchema::keys_guarded`): every row of it went through the check, so
+//! below 2^31 — where a key has one spelling — the row under a key is its row
+//! without looking ([`place_is_the_key`]).
 
 use crate::types::{Row, RowId, TableSchema, Value};
 use crate::{Result, StorageError};
@@ -42,7 +48,7 @@ pub(crate) fn moved_key(schema: &TableSchema, row: &[Value], old_key: u64) -> Op
         return None;
     };
     let place = pk_row_id(*pk);
-    (place != old_key & 0xFFFF_FFFF).then(|| (old_key & !0xFFFF_FFFFu64) | place)
+    (place != old_key & 0xFFFF_FFFF).then_some((old_key & !0xFFFF_FFFFu64) | place)
 }
 
 /// Whether a row with this integer primary key can be stored: a non-negative
@@ -70,13 +76,16 @@ pub(crate) fn auto_increment_exhausted(table: &str, id: i64) -> StorageError {
 }
 
 /// The error of an internal row id (a table without an integer primary key)
-/// past the last one a table has. Ids are handed out above the highest one in
-/// use when the database is opened.
+/// past the last one there is. Ids are not reused within a run; opening the
+/// database starts the counter above the highest id in use — which leaves
+/// nothing when that is the last id. `doctor` says how many are left
+/// (`row_ids.space`).
 pub(crate) fn row_ids_exhausted(table: &str, id: RowId) -> StorageError {
     StorageError::InvalidData(format!(
         "table '{table}': row ids exhausted at {id} — a row's key is stored under 32 bits, and \
-         no id is left; close and open the database, which hands out ids above the highest one \
-         in use"
+         this run has handed out every id. Ids are not reused within a run: close and open the \
+         database, which starts above the highest id in use; when that is the last id, the \
+         tables that keep their rows under internal ids are full (doctor: row_ids.space)"
     ))
 }
 
@@ -124,18 +133,61 @@ pub(crate) fn row_has_pk(row: &[Value], pk_pos: usize, pk: i64) -> bool {
     matches!(row.get(pk_pos), Some(Value::Integer(v)) if *v == pk)
 }
 
+/// 🔴 0.18.8: whether the row stored under the key of `pk` is the row of `pk`
+/// without looking at the key column. True of a table created by 0.18.8 or
+/// later — no row of it was ever written under a key that is not its own,
+/// nor without one ([`check_rows`]) — and of a key below 2^31, which has one
+/// spelling. From 2^31 up a negative key shares the place, so the key column
+/// is read all the same.
+#[inline]
+pub(crate) fn place_is_the_key(schema: &TableSchema, pk: i64) -> bool {
+    schema.keys_guarded && (0..1i64 << 31).contains(&pk)
+}
+
 /// 🔴 0.18.8: refuse, before anything is written, a row whose integer primary
-/// key cannot be stored. Until now such a row went in under its low 32 bits,
-/// and every read, update and delete by another key with those bits found it.
+/// key cannot be stored, and — on a table that does not assign its keys — a
+/// row without one. Until now such a row went in under its low 32 bits, and
+/// every read, update and delete by another key with those bits found it; a
+/// row without a key went in under an internal row id, which is a number a
+/// key spells all the same.
 pub(crate) fn check_rows(table_name: &str, schema: &TableSchema, rows: &[Row]) -> Result<()> {
+    check_rows_with(table_name, schema, rows, false)
+}
+
+/// 🔴 0.18.8: [`check_rows`] for the new version of a row — an UPDATE. A NULL
+/// key is refused on an AUTO_INCREMENT table here too: on INSERT it asks for
+/// a key, and an UPDATE that sets it leaves the row where it is, without one.
+pub(crate) fn check_updated_rows(
+    table_name: &str,
+    schema: &TableSchema,
+    rows: &[Row],
+) -> Result<()> {
+    check_rows_with(table_name, schema, rows, true)
+}
+
+fn check_rows_with(
+    table_name: &str,
+    schema: &TableSchema,
+    rows: &[Row],
+    updated: bool,
+) -> Result<()> {
     let Some(pos) = integer_pk_position(schema) else {
         return Ok(());
     };
+    let key_may_be_assigned = !updated && schema.is_primary_key_auto_increment();
     for row in rows {
-        if let Some(Value::Integer(pk)) = row.get(pos) {
-            if !pk_is_storable(*pk) {
-                return Err(pk_out_of_range(table_name, *pk));
+        match row.get(pos) {
+            Some(Value::Integer(pk)) => {
+                if !pk_is_storable(*pk) {
+                    return Err(pk_out_of_range(table_name, *pk));
+                }
             }
+            _ if !key_may_be_assigned => {
+                return Err(StorageError::InvalidData(format!(
+                    "NULL primary key is not allowed for table '{table_name}'"
+                )));
+            }
+            _ => {}
         }
     }
     Ok(())

@@ -11,7 +11,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-if [ $# -gt 0 ]; then TAGS=("$@"); else TAGS=(v0.12.9 v0.13.0 v0.14.0 v0.15.2); fi
+if [ $# -gt 0 ]; then TAGS=("$@"); else TAGS=(v0.12.9 v0.13.0 v0.14.0 v0.15.2 v0.18.7); fi
 OUT="tests/fixtures/formats"
 WORKROOT="$(mktemp -d /tmp/motedb-fixtures.XXXXXX)"
 trap 'git worktree list >/dev/null 2>&1; for t in "${TAGS[@]}"; do git worktree remove --force "$WORKROOT/$t" 2>/dev/null || true; done; rm -rf "$WORKROOT"' EXIT

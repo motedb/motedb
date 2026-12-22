@@ -1520,8 +1520,14 @@ impl MoteDB {
         // will fail validation below with a clear error).
         Self::coerce_row_to_schema(schema, &mut new_row);
         // 🔴 0.18.8: the new row's integer primary key must be one the table can
-        // store by key (see `pk_key`) — before the WAL record.
-        crate::database::pk_key::check_rows(table_name, schema, std::slice::from_ref(&new_row))?;
+        // store by key, and it must have one (see `pk_key`) — before the WAL
+        // record. Until now `UPDATE … SET id = NULL` left the row where it was,
+        // without a key, under a number a key spells.
+        crate::database::pk_key::check_updated_rows(
+            table_name,
+            schema,
+            std::slice::from_ref(&new_row),
+        )?;
         // 🔑 Validate the new row against schema (same as INSERT/batch INSERT).
         // Without this, UPDATE t SET int_col = 3.5 bypasses type checking
         // and stores a Float bit pattern as Integer → garbage on read.
@@ -4704,7 +4710,7 @@ impl MoteDB {
     /// a primary key the table is not stored under is checked through
     /// (`pk_key::indexed_pk_position`). Without such an index (a key column a
     /// column index cannot hold) nothing is asked: false.
-    fn primary_key_is_in_store(
+    pub(crate) fn primary_key_is_in_store(
         &self,
         table_name: &str,
         pk_name: &str,
