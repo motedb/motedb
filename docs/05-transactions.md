@@ -88,6 +88,8 @@ After `COMMIT` or `ROLLBACK` they use the indexes again.
   new id inside.
 - A row an earlier release left under a key that is not its own is not found
   by a lookup; the deep check of `doctor` lists it.
+- An `UPDATE` may not take the row's key away: `SET id = NULL` is refused
+  inside a transaction as well, on an `AUTO_INCREMENT` table too (v0.18.8).
 - A primary key that is not an `INT` column is refused a second time after a
   reopen as well — by `INSERT`, a multi-row `INSERT`, `insert_rows`, `UPDATE`
   and inside a transaction — and `INSERT OR IGNORE`, `INSERT OR REPLACE` and

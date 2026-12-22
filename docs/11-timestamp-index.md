@@ -119,6 +119,13 @@ Returns the ids of the rows in the range — for the table above, the 401 ids
 of rows 100 to 500. The bounds may be negative (timestamps before 1970), and
 a range that crosses the epoch returns its rows as well.
 
+The index is the database's, and an entry is a timestamp and a row id without
+its table: with several tables that have a `TIMESTAMP` column, the call
+returns the id once for every row under it, from whichever table. Read the
+rows from the table in question with `get_row(table, id)` — it returns `None`
+for the other tables. SQL does not use this index; a range predicate on a
+`TIMESTAMP` column is answered from the table itself.
+
 ## Combining with a Filter on Another Column
 
 ```sql

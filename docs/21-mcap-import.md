@@ -37,10 +37,29 @@ CREATE TABLE topic__joint_states (
 **Upgrading from 0.18.7 or earlier.** A topic table made by an earlier release
 has `_uid INTEGER PRIMARY KEY`; no message id fits under an integer primary
 key since 0.18.8, so that table takes no more messages and the import stops
-with an error naming it. Import into a new table (another `--prefix`), or drop
-the table and import the files again; to keep what the old table holds, copy
-it out first (`SELECT` its columns and `INSERT` them into the new table with
-`_uid` as text).
+with an error naming it. Three ways on:
+
+- Ask for the table to be rebuilt in place — `--migrate-legacy-tables` (CLI),
+  `migrate_legacy_tables=True` (Python), `McapImportOptions {
+  migrate_legacy_tables: true, .. }` (Rust). Every row stays, and its key is
+  the same number as text, so a file imported before is recognised by a
+  replay. There is no `RENAME TABLE`, so the rows of the table are copied
+  twice: on a large table that takes time, and twice the disk in between.
+  A rebuild that is interrupted loses nothing — the copy is made whole before
+  the old table is dropped — and the next import that touches the table
+  finishes it; `resumed_migrations` in the summary names such tables. A
+  column index of the table is made again; a full-text, vector or spatial
+  index cannot be (its tokenizer, its metric, are not in the catalog), so a
+  table with one is not rebuilt until the index is dropped — make it again
+  after the import.
+- Import into a new table (another `--prefix`), keeping the old table as it
+  is.
+- Drop the table and import the files again — when the ids do not have to
+  continue.
+
+The old `_uid` values are 64-bit numbers stored under their low 32 bits, so a
+topic that two channels published lost the second channel's messages already
+in the earlier release; a rebuild keeps what the table holds.
 
 ## CLI
 
@@ -56,6 +75,7 @@ motedb import mcap robot.mote recording.mcap \
 | `--include SUBSTR` | import only topics whose name contains SUBSTR (repeatable) |
 | `--exclude SUBSTR` | drop matching topics (wins over include) |
 | `--prefix P` | table-name prefix (default `topic` → `topic__<name>`) |
+| `--migrate-legacy-tables` | rebuild a topic table made by a release before 0.18.8 in place, keeping every row |
 
 ## Python (with typed decode)
 
@@ -74,9 +94,12 @@ summary = db.import_mcap(
     exclude=["diagnostics"],
     prefix="topic",
     decode={"/joint_states": decode_joint},  # topic-substring → callable
+    migrate_legacy_tables=True,  # 0.18.8: rebuild tables of earlier releases
 )
 for t in summary["topics"]:
     print(t["topic"], "->", t["table"], t["rows"], "rows")
+print(summary["migrated_tables"])        # rebuilt by this import
+print(summary["resumed_migrations"])     # a rebuild that had stopped, finished
 ```
 
 The `decode` callback receives `(log_time_ns, raw_bytes)` and returns a dict
@@ -94,6 +117,7 @@ let opts = McapImportOptions {
     include: vec!["joint_states".into()],
     exclude: vec![],
     batch_rows: 1000,
+    migrate_legacy_tables: false, // true: rebuild tables of earlier releases
 };
 // The 4th argument is a per-message decode hook (like Python's):
 // FnMut(topic: &str, log_time_ns: u64, raw: &[u8]) -> HookColumns.

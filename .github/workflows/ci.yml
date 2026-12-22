@@ -359,6 +359,11 @@ jobs:
             --test test_upsert_in_transaction \
             --test test_primary_key_after_reopen \
             --test test_row_count_after_crash \
+            --test test_row_without_a_key \
+            --test test_row_id_counter_after_reopen \
+            --test test_mcap_import \
+            --test test_format_migration \
+            --test test_drop_and_recreate_after_crash \
             -- --test-threads=1
       - name: diagnostics (per-binary pass → step summary + annotations)
         if: failure()

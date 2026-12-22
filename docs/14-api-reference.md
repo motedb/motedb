@@ -762,14 +762,23 @@ indexed like any other, and a range that crosses the epoch — up to
 `i64::MIN..=i64::MAX` — returns every row in it. Before 0.18.7 such a range
 returned no rows.
 
-The index is the database's and holds row ids: the ids of rows of tables with
-a `TIMESTAMP` column, whichever table they belong to. A `DELETE` takes its
-row's entry out, and so (v0.18.8) do the other two ways a row goes:
-`DROP TABLE` takes the table's entries out, and `forget_missing_segments`
+The index is the database's — one file — and holds row ids without a table:
+the ids of rows of every table with a `TIMESTAMP` column, whichever table
+they belong to. A range returns an id once, however many of those tables have
+a row under it, so read the rows from the table in question
+(`get_row(table, id)`), and expect `None` from the others. SQL does not use
+this index: a range predicate on a `TIMESTAMP` column is answered from the
+table's own order.
+
+An entry belongs to a table only through the row under its id, which is why
+the index waits for the whole database to drop what is gone. A `DELETE` takes
+its row's entry out at once, and so (v0.18.8) do the other two ways a row
+goes: `DROP TABLE` takes the table's entries out, and `forget_missing_segments`
 takes out the entries of the rows it gave up — once no table has a segment
-that cannot be read; until then they stay. Before 0.18.8 those entries stayed
-for good, and after a reopen, when the row ids were handed out again, the
-range answered with the new rows.
+that cannot be read; until then they stay, because a row in a segment that
+cannot be read is not a dead one. Before 0.18.8 those entries stayed for
+good, and after a reopen, when the row ids were handed out again, the range
+answered with the new rows.
 
 ## Statistics
 
@@ -888,6 +897,7 @@ The checks, by name:
 | `table.<t>.checksums` | WARN | Segment files of table `t` written before 0.18.8, which carry no checksums; `PASS` when every file has them |
 | `table.<t>.given_up` | WARN | A segment file that is back after its segment was given up with `forget_missing_segments`: it is not part of the table, remove it |
 | `table.<t>.keys` | FAIL | Only with `verify_segment_files`: rows of table `t` that a lookup by primary key finds wrong or not at all. With an integer primary key: stored under another key by an `UPDATE` before 0.18.8, or under the low bits of a key beyond 32 bits by an earlier release — copy them out and insert them again under their key. With any other primary key: a key that is on more than one row, as duplicates that went in after a reopen before 0.18.8 — copy them out, delete the extras, insert them again |
+| `row_ids.space` | WARN under a twentieth left, FAIL at none | The tables that keep their rows under internal ids (no `INT` primary key) and how far the highest id in use is along the 4294967296 ids they share. Ids are not reused while the database is open; opening it starts above the highest one in use. WARN: plan for it — a table with an `INT` primary key is stored under its keys and does not draw from the counter. FAIL: after a reopen those tables take no more rows |
 | `durability.<t>.write_buffer` | WARN | More than 10,000 rows only in the write buffer |
 | `memory.<t>.col_cache` | WARN | The column cache of table `t` near its budget |
 | `index.<name>.coverage` | WARN when behind | Entries of a vector index against the rows of its table |

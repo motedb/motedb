@@ -69,9 +69,26 @@ db.execute("CREATE TABLE events (id INT PRIMARY KEY AUTO_INCREMENT, at TIMESTAMP
 - A lookup by key counts only a row whose primary key is that key. A row an
   earlier release stored under the low bits of a key beyond the range is not
   found by it; the deep check of `doctor` lists such rows (see the
-  [API reference](./14-api-reference.md#doctor)).
-- A table without a primary key keeps its rows under ids the database hands
-  out; they are 32 bits wide as well.
+  [API reference](./14-api-reference.md#doctor)). The check reads the key
+  column beside the answer when the lookup does not select it — on a table of
+  an earlier release. A table created by 0.18.8 or later says in the catalog
+  that every row of it sits under its own key (no row without one is written
+  into it, see below), and a lookup for a key below 2147483648 reads nothing
+  but the columns asked for.
+- An `UPDATE` cannot take the row's key away: `SET id = NULL` is refused, on
+  an `AUTO_INCREMENT` table too (v0.18.8; before, such a table kept the row
+  where it was, with `NULL` in the key column). `INSERT … VALUES (NULL, …)`
+  on an `AUTO_INCREMENT` table still assigns the next id.
+- A table without a primary key — or with one that is not an `INT` column —
+  keeps its rows under ids the database hands out; they are 32 bits wide as
+  well. Every such table draws from one counter of 4294967296 ids, and an id
+  is not reused while the database is open; opening it starts the counter
+  above the highest id in use. `doctor` says how much of the space is in use
+  (`row_ids.space`), and an insert past the last id is refused with
+  "row ids exhausted". Since 0.18.8 the counter counts only these tables:
+  before, the key of every table with an integer primary key counted too, so
+  one row under a large key anywhere left no id for the others after a
+  reopen.
 - A primary key that is not an `INT` column — `TEXT`, `FLOAT`, `TIMESTAMP`,
   `DATE` — is checked through a column index on the key column, which the
   table comes with (v0.18.8; `SHOW INDEXES` lists it as `<table>.<column>`,
@@ -103,6 +120,16 @@ db.execute("DROP TABLE users")?;
 
 The table's rows, indexes and segment files go, and so do its entries in the
 timestamp index that `query_timestamp_range` reads (v0.18.8).
+
+A table made again under the same name starts empty, whatever the write-ahead
+log still holds (v0.18.8). A log record names its table, and the records of a
+dropped table stay in the log until the next checkpoint cuts it. When a table
+was made again under the name before that and the process crashed, the reopen
+replayed them into the new table: the dropped rows came back, as garbage under
+other columns. `CREATE TABLE` now runs a checkpoint first when the name was
+dropped since the log was last cut — the step that was left to do by hand.
+The same holds inside an open transaction: its rows reach the log at commit,
+so the checkpoint in between touches nothing of it.
 
 ### CREATE CONTINUOUS VIEW (time-series continuous aggregation)
 
@@ -136,7 +163,10 @@ db.query("SELECT COUNT(*) FROM cv WHERE device = 'a'")?;
   skipped, ties keep the first-seen row.
 - Definitions persist in the system table `_mote_continuous_views`
   (`name`, `base_table`, `select_json`, `watermark` = last refresh time);
-  `CHECKPOINT` + reopen keeps views queryable.
+  `CHECKPOINT` + reopen keeps views queryable. The system table is made by
+  the first `CREATE CONTINUOUS VIEW` after it was dropped — and, as with any
+  table made again under its name (v0.18.8), the log is cut first, so the
+  views the drop removed do not come back after a crash.
 - Guards: single-table `FROM` only; the base table must exist and must not
   be another continuous view (recursion); `TIME_BUCKET` is required;
   duplicate names and `CREATE` inside a transaction are rejected.

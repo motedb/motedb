@@ -290,7 +290,8 @@
 点查、投影里不带主键列的（`SELECT v FROM g WHERE id = ?`, 20 万行的表）多读一列 —— 键列在
 同一次定位里读成一个 `i64`, 不建 `Value`（`ColSegmentStore::get_projected_multi_and_i64`）:
 0.472 → 0.528 µs（+12%）。`SELECT *`、`get_row`、`UPDATE … WHERE id = ?`、单行 INSERT
-不变（主键列本来就读）。
+不变（主键列本来就读）。（更正: 这 +12% 是当天的噪声 —— 后面"按键点查不再多读一列"
+那一节在另一天重测, 读与不读键列是 0.478 / 0.487 µs, 分不出差别。）
 
 回归（已发布的 0.18.7 源码上 0 通过 / 7 失败）: `tests/test_integer_primary_key_range.rs`;
 lib 单测 4 条（键与位置的一一对应、改主键时的目标键、没有整数主键的表行号用完、doctor 认出
@@ -474,17 +475,181 @@ checkpoint 把重放回来的行写进段、再重开才改回来。
 4 失败; 其中 `DROP TABLE` 的两条在已发布的 0.18.7 源码上 0 通过 / 2 失败（那里还没有
 了结语句）。
 
+### 🔴 按键点查不再多读一列: 目录里记下"这张表的行都在自己的键下"
+
+上面"整数主键按 32 位存"那一节的代价: 按键点查、投影里不带主键列的, 多读一列核对
+（+12%）—— 因为旧版本的表里可能有不 在自己键下的行。0.18.8 建的表没有这样的行: 每一条
+写路径都先过 `pk_key::check_rows`。所以目录里每张表多一个标记（`TableSchema::keys_guarded`,
+crate 私有）: 建表时置上（`TableRegistry::create_table` —— 所有落盘的表都从这里来）, 随目录
+落盘。标记在、且键小于 2^31（一个位置只有一种写法的那一半）时, 点查不再读键列
+（`pk_key::place_is_the_key`）; 从 2^31 起照旧读 —— 负数键与非负键共用一个位置。旧版本的表
+没有标记, 照旧核对。
+
+- 标记成立的前提是"没有键的行"也写不进这样的表 —— 自增表上的 `UPDATE … SET id = NULL`
+  此前留得下, 现在拒绝（下面一节）
+- `ADD` / `DROP` / `RENAME COLUMN` 原地改 schema, 标记跟着走; 引擎没有改主键、改列类型、
+  `RENAME TABLE` 的语句, 没有哪条路能把一张有标记的表变成"行不在自己键下"的表
+
+**目录格式变了。**
+
+- 0.18.0–0.18.7 的目录形状（`TableSchema` 十个字段, `ColumnDef` 带 `dropped`）多了一个解码
+  镜像 `TableSchemaV0187` / `RegistryMetadataV0187`: 现代形状读不了旧字节就回退到它, 升级
+  上来的表标记是"否"。解码链并成一处（`decode_catalog`）: 现代 → 0.18.0–0.18.7 → 0.14–0.17 →
+  0.12–0.13, 哪个都读不了时报"the catalog is in the shape of no release this version knows"
+- **0.18.8 写过目录的库, 0.18.7 及更早打不开** —— 与 0.18.0 加 `dropped` 字段时一样: 老版本
+  把新形状读成不认识的形状, 报错, 不写任何东西（用 v0.18.7 的代码打开 0.18.8 建过表的库
+  核对过: "Serialization error: io error"; 之后 0.18.8 再打开, 表和行都在）。0.18.8 在第一次
+  `CREATE` / `ALTER` / `DROP TABLE`、或者有东西要落的 checkpoint 时写目录; 在此之前 0.18.7
+  还打得开。**升级前备份** —— 回退就是回到那份备份
+- 迁移矩阵（`tests/test_format_migration.rs`）加上 v0.18.7 的真实库（`tests/fixtures/formats/v0.18.7`,
+  用 v0.18.7 源码自己生成; `scripts/gen_format_fixtures.sh` 的默认清单也加了）: 每个版本的库
+  迁移之后再写一行、按键查、重开核对; 另一条: 0.18.7 的库打开、建新表、写成新形状、重开。
+  把 V0187 镜像摘掉, 这两条都在 v0.18.7 这一步失败
+- 生成脚本写的目录此前是 `db/`, 测试找的是 `db.mote/` —— 改齐, 文档里"重新生成 fixture"
+  的那条命令现在真能用
+
+性能（release; 上一个提交与本版各编一个二进制, 交替各跑 5 轮取最小）: 按主键点查、投影里
+不带主键列的（`SELECT v FROM t WHERE id = k`, 20 万行的表）: 上一个提交 0.478 µs, 本版
+0.487 µs —— 分不出差别（中位数都是 0.491）。上一节记下的 +12% 是当天的噪声, 不是核对
+的开销, 那里已更正; 这一节改的是结构: 新表的点查不再依赖"读键列核对"。路径带着计数器
+核对过（临时代码, 已撤）: `WHERE id = 1`、`= 2` 和不存在的 `= 5` 走不读键列的那条,
+`= 2147483648` 照旧读。开库: 空库 12.9 → 12.3 ms, 20 万行的自增表 15.9 → 15.8 ms。写路径
+此刻由 fsync 主导（单行 INSERT 1.9–4.1 ms 一句, 轮间摆动 ±50%）, 两个二进制分不出差别。
+
+回归: `tests/test_format_migration.rs` 2 条（v0.18.7 的库 —— 把镜像摘掉 0 通过 / 2 失败）;
+lib 单测 3 条（0.18.7 形状的字节解码并升级、建表即标记且 `ALTER` 之后重开还在、0.18.7 的
+目录打开 —— 现代形状读不了、镜像读得了、旧表无标记新表有）。
+
+### 🔴 行号计数器数了所有表: 大键旁边的表重开之后没有行号
+
+主键不是整数列的表（和没有主键的表）把行存在内部行号下, 号从一个计数器领。重开时计数器从
+"最大的行号 + 1"开始 —— 0.18.7 数的是**所有表**的行号, 而整数主键表的行号就是主键本身;
+时间戳索引里的条目数也被当成行号数的估计:
+
+    CREATE TABLE big (id INT PRIMARY KEY, v INT);   INSERT INTO big VALUES (4294967295, 1);
+    CREATE TABLE t (k TEXT PRIMARY KEY, v INT);     INSERT INTO t VALUES ('a', 1), ('b', 2), ('c', 3);
+    -- 关库重开
+    INSERT INTO t VALUES ('d', 4), ('e', 5), ('f', 6);
+
+    0.18.7: 成功 —— 计数器在 2^32, 'd' 'e' 'f' 绕回 0、1、2, 'a' 'b' 'c' 没了, 什么也不说
+    此后:   "row ids exhausted at 4294967296"
+
+不那么极端的一样错: 别的表里有 200 行带时间戳的行, 重开之后 `t` 的新行领到 201 而不是 3 ——
+每张这样的表都从别的表的行号往后数, 32 位的空间白白让出去。
+
+修复（`src/database/core.rs`）: 计数器只数"行存在内部行号下"的表 —— WAL 记录按表过滤, 段文件
+的最大行号按表过滤, 时间戳索引条目数的估计去掉（索引照旧在开库时打开, 第一条语句就找得到
+它）。
+
+配套: `doctor()` 新增 `row_ids.space` —— 这样的表有几张、最大的在用行号到哪儿、计数器在
+哪儿; 剩不到二十分之一是 WARN, 一个不剩是 FAIL（重开之后这些表不再收行）。"row ids
+exhausted" 的话也改准了: 重开从在用的最大号之上开始, 那已是最后一个号时这些表就是满了。
+
+行为变化: 只有这样的库看得出区别 —— 整数主键表里有大键、或者带时间戳的行多, 旁边又有靠
+内部行号的表。重开之后它们的表又能收行了。
+
+回归: `tests/test_row_id_counter_after_reopen.rs` 3 条 —— 0.18.7 源码与上一个提交上各
+0 通过 / 3 失败（0.18.7 上第一处断言就是 `'a' 'b' 'c'` 没了; `row_ids.space` 那一条是老版本
+没有这一项）。
+
+### 🔴 自增表上 `UPDATE … SET id = NULL`: 行留在原地, 键成了 NULL
+
+`INSERT` 的各条路径（单行、多行、批量、事务里）早就拒绝 NULL 主键, 非自增表上的
+`UPDATE … SET id = NULL` 也拒绝（键列的 NOT NULL 校验）。自增表上没有: 0.18.7 和上一个提交上
+语句返回成功, 行留在原来的行号下, 键列成了 NULL —— 按键找不到它, 按它碰巧占着的那个行号
+反倒找得到。上面那个标记（"这张表的行都在自己的键下"）从此不能成立。
+
+修复（`src/database/pk_key.rs`）: "行得有键"与"键存得下"在同一处说 —— `check_rows` 对非自增
+的整数主键表拒绝没有键的行（各路径此前自己那句留着, 事务里也走它）; 新增
+`check_updated_rows`, `UPDATE` 的两条路径（存储里的行、事务里还没提交的行）走它: 自增表上也
+不许把键改没。自增表 `INSERT … VALUES (NULL, …)` 照旧是"分配一个"。
+
+回归: `tests/test_row_without_a_key.rs` 2 条 —— 0.18.7 源码与上一个提交上各 1 通过 / 1 失败
+（自增表那条）; 第一条守着此前就有的拒绝。
+
+### 🔴 删掉的表、同名的新表、崩溃: WAL 里旧表的记录重放进新表
+
+WAL 记录按表名找表。`DROP TABLE t` 之后它的记录还在日志里, 直到下一次 checkpoint 截断;
+这之前用同一个名字建表, 崩溃之后重开, 重放把旧表的记录写进新表:
+
+    INSERT INTO t VALUES (1), (2), (3)
+    DROP TABLE t
+    CREATE TABLE t (a TEXT)
+    INSERT INTO t VALUES ('new')          -- 崩溃
+    重开:  SELECT a FROM t  →  '', '', '', 'new'
+
+同样的列时删掉的三行回来了; 换了列时回来的是按新列型解出来的垃圾行。删掉之后崩溃、重开、
+再建表 —— 一样: 重开时那些记录因为表不在被跳过, 但还留在日志里。
+
+修复（`src/database/core.rs`、`src/database/table.rs`、`src/database/persistence.rs`）: 自
+上一次截断 WAL 以来删掉过的表名记在一个集合里（`dropped_in_wal`）; `open()` 重放 WAL 时,
+记录在、表却已经不在的名字也记进去; checkpoint 截断 WAL 之后清空。`create_table` 遇到集合
+里的名字先 checkpoint（`cut_wal_before_recreating`）—— 就是此前只能靠手工的那一步（删表之后
+`CHECKPOINT`, 再建表）; 别的名字照旧。
+
+- 在一个没提交的事务里建表也一样: `CREATE TABLE` 这条路不拿写锁（条带锁只管事务外的
+  INSERT / UPDATE / DELETE）, 事务里的行到提交时才进 WAL, 中间这一次 checkpoint 碰不到它们
+- 同一个漏洞还有第二扇门: 连续视图的定义在系统表 `_mote_continuous_views` 里, `CREATE
+  CONTINUOUS VIEW` 发现它不在时直接在目录里建 —— 不经过 `create_table`。删掉系统表（视图
+  就都没了）、再建一个视图、崩溃、重开: 旧视图的定义回来了, 删掉的视图又能查。那一处走同一条
+  规则。只摘掉那一句, 在其余都修好的树上: 这一条失败（`cv_old` 回来了）, 别的照过
+
+行为变化: 只有"删表之后、checkpoint 之前又用同一个名字建表"看得出区别 —— 那一次
+`CREATE TABLE`（或者删掉系统表之后的第一次 `CREATE CONTINUOUS VIEW`）多一次 checkpoint。
+下一节 MCAP 的重建走的是同一条规则（它删表、再按同一个名字建表）: 重建之后崩溃, 重开是
+重建后的表, 不多不少。
+
+回归: `tests/test_drop_and_recreate_after_crash.rs` 13 条 —— 0.18.7 源码与上一个提交上各
+8 通过 / 5 失败（同列的三行回来、换列的垃圾行、重开之后再建、事务里建、连续视图的系统表）;
+其余是子进程入口和一条守着的。`tests/test_mcap_import.rs` 再加 1 条（重建之后崩溃; 新 API）。
+
+### MCAP: 旧版本的 topic 表可以就地重建（`migrate_legacy_tables`）
+
+0.18.8 起 topic 表的 `_uid` 是 TEXT; 0.18.7 及以前做的是 `_uid INTEGER PRIMARY KEY`, 装不下
+消息号, 导入到它就停下（见上面"主键不是整数列的表"一节）。现在可以要导入器把它重建:
+`McapImportOptions { migrate_legacy_tables: true }`, Python
+`db.import_mcap(…, migrate_legacy_tables=True)`, CLI `--migrate-legacy-tables`。默认关着 ——
+原样报错。
+
+- 每一行都在, 键还是原来那个数、写成了文本 —— 重放认得之前导入过的消息
+- 没有 `RENAME TABLE`, 所以行要过第二张表（`_mote_mcap_migrating_<表>`）: 先把副本抄全, 才删
+  旧表、照新样子建表、抄回来、删中转表。大表要时间, 中间占两份盘
+- 停在半路不丢东西: 抄到一半停了 → 旧表还在, 下次从头再来; 旧表删了之后停了 → 副本是全的,
+  下一次要这张表的导入照副本把表做出来 —— 没要重建的导入也做完它（那些行不能一直留在中转表
+  里）, 然后照常拒绝别的旧表; 表做出来了、之后有人往里写过 → 表里的行留着, 副本里它缺的
+  补进去。`summary.resumed_migrations` 点名这样的表; 这条路不重建表上的列索引, 手动重建
+- 表上的列索引重建。全文、向量、空间索引建不回来（分词器、度量不在目录里, 换个参数重建出来
+  的索引答得不一样却不吭声）: 有这种索引的表不重建, 报错点名 —— 删掉索引、导入、再建
+- 旧表: `tests/fixtures/mcap_legacy_v0.18.7`（v0.18.7 自己的导入器生成,
+  `scripts/gen_mcap_legacy_fixture.rs`: 两个 topic 表 + 一个带解码列的）
+- 重建删表、再按同一个名字建表 —— WAL 里旧表的记录的处理见上一节; 重建之后崩溃、重开,
+  是重建后的表（`a_rebuild_then_a_crash_leaves_no_record_of_the_old_table_to_replay`）
+
+回归: `tests/test_mcap_import.rs` +3 条 —— 新 API, 上一个提交与 0.18.7 上编不过
+（`McapImportOptions` 没有 `migrate_legacy_tables` 字段）; `a_table_of_an_earlier_release_is_refused_by_name`
+是上一轮的, 照旧。
+
 ### 其它
 
-- 文档: `docs/05-transactions.md`（打不开的段、文件不在的段、校验和、文本偏移、主键与
-  行号五节）、`docs/14-api-reference.md`（`doctor_with_options`、
-  `forget_missing_segments`、`create_text_index_with_tokenizer`、批量写入的主键、
-  `query_timestamp_range`、`get_row_map` / `update_row`）、`docs/09-text-index.md`
-  （分词器配置）、`docs/03-sql-operations.md`（主键、AUTO_INCREMENT、
-  `ALTER TABLE … AUTO_INCREMENT`、`ALTER TABLE … FORGET MISSING SEGMENTS`）、
-  `docs/07-column-index.md`（主键的索引一节）、`docs/21-mcap-import.md`（`_uid` 是 TEXT、
-  从旧版本升级）、`docs/16-faq.md`、`README.md`
-- 关闭模式的回归矩阵（`MOTE_VEC=off`）+16 个套件
+- 上一轮的一处失误: `DROP INDEX` 那行比较的豁免注释被 rustfmt 挤到了下一行, 而
+  `check_sql_cmp` 是逐行看的 —— 上一个提交上这个门禁实际是 41 > 40。注释挪进条件里, 现在
+  40 / 40
+- 文档: `docs/03-sql-operations.md`（主键: 32 位的键、按键点查何时读键列、`UPDATE` 与 NULL
+  键、主键的索引、AUTO_INCREMENT、`ALTER TABLE … AUTO_INCREMENT`、
+  `ALTER TABLE … FORGET MISSING SEGMENTS`、内部行号的空间、`DROP TABLE` 与同名的新表、
+  连续视图的系统表）、
+  `docs/05-transactions.md`
+  （打不开的段、文件不在的段、校验和、文本偏移、主键与行号五节; `UPDATE` 不许把键拿走）、
+  `docs/14-api-reference.md`（`doctor_with_options`、`forget_missing_segments`、
+  `create_text_index_with_tokenizer`、批量写入的主键、`query_timestamp_range`（返回的行号
+  不带表）、`get_row_map` / `update_row`、`row_ids.space`）、`docs/11-timestamp-index.md`
+  （同上）、`docs/09-text-index.md`（分词器配置）、`docs/07-column-index.md`（主键的索引
+  一节）、`docs/21-mcap-import.md`（`_uid` 是 TEXT、`migrate_legacy_tables`、从旧版本
+  升级）、`docs/16-faq.md`（"row ids exhausted"、删表又建同名表、0.18.7 打不开 0.18.8 的
+  库、点查是否还读键）、`README.md`
+- 关闭模式的回归矩阵（`MOTE_VEC=off`）+21 个套件（最后加的五个: `test_row_without_a_key`、
+  `test_row_id_counter_after_reopen`、`test_mcap_import`、`test_format_migration`、
+  `test_drop_and_recreate_after_crash`）
 
 ## [0.18.7] — 2026-12-18
 
