@@ -201,6 +201,15 @@ db.checkpoint()?;
 `close()` uses to make sure the indexes are complete. A missing timestamp
 index is rebuilt from the table's data, whatever the table is stored as.
 
+A `TIMESERIES … TTL` table is purged at every checkpoint (and at open): the
+expired rows are deleted the way `DELETE` deletes — each one leaves the row
+cache, the primary-key cache and every index, and has its log record — in
+batches of 10,000 rows, so a large purge does not hold all of its rows at
+once. Column indexes on the table cost it about nothing extra
+(v0.18.8). Before 0.18.8 the purge wrote the tombstones alone: a purged row
+stayed in the row cache and in the indexes, and its primary key could not be
+inserted again until the database was reopened.
+
 ### close
 
 Close the database (explicit call; normally handled automatically by Drop).

@@ -187,7 +187,11 @@ ALTER TABLE t FORGET MISSING SEGMENTS;
   existing columns never move). The table's segments are written again so
   that every row gets the new column — its `DEFAULT` where there is one — so
   on a table with a segment that cannot be opened or is missing it fails like
-  every other write (see [Transactions](./05-transactions.md)).
+  every other write (see [Transactions](./05-transactions.md)). With `NOT
+  NULL` and no `DEFAULT` the rows that are already there hold NULL in the new
+  column (they are not rewritten), and an `INSERT` that leaves the column out
+  is refused from then on — give it a `DEFAULT`, or add it before the first
+  row.
 - `RENAME COLUMN`: pure schema-level rename (columns are stored by
   position). Columns with indexes are rejected for now (index naming is
   `table_col`; cascade is future work).
@@ -196,7 +200,9 @@ ALTER TABLE t FORGET MISSING SEGMENTS;
   slots persist NULL placeholders; the physical width never shrinks because
   segments store columns positionally. Guards: primary key, NOT NULL
   without DEFAULT, and indexed columns are rejected. Physical reclamation
-  is deferred to a future vacuum variant.
+  is deferred to a future vacuum variant. `DESCRIBE t` and the CLI's
+  `.schema t` list the columns that remain (v0.18.8: they listed the dropped
+  ones too, while `SELECT` on one of them said `Column not found`).
 - `AUTO_INCREMENT = N` (v0.18.8): where the counter of an `AUTO_INCREMENT`
   table stands — the next row gets `N`. It works on a table that has seen no
   insert, and it is kept across a reopen. A value at or below the highest key
@@ -315,11 +321,18 @@ table. Expired data is purged at database open and at every checkpoint.
 db.execute("CREATE TABLE readings (ts TIMESTAMP, v FLOAT) TIMESERIES(ts) TTL 86400")?;
 ```
 
-Granularity is per columnar **segment** (standard time-series practice): a
-segment is dropped once its newest row passes the cutoff. Because time-series
-data arrives roughly in time order, flush generations cluster by time and
-expired data lands in fully-expired segments. Manual per-range purging is
-available via `DELETE FROM t WHERE ts < value` (same granularity).
+A row goes once its `ts` is older than the cutoff (now minus the TTL). The
+purge deletes row by row, the way `DELETE` does: the tombstone, a log record,
+the row cache, the primary-key cache and every index on the table, the
+timestamp index included. A device whose old reading expired can write again
+under the same key, and neither a point read nor an index answers with the
+purged row (v0.18.8: the purge used to write the tombstones alone — the key
+stayed taken and a point read gave the row back until the database was
+reopened). It goes in batches of 10,000 rows, and a column index on the
+table costs it about nothing extra: 50,000 expired rows purge in about 0.6 s
+with or without one (v0.18.8; before, a column index made it over a
+minute — one index page was written per row). Manual per-range purging is
+available too: `DELETE FROM t WHERE ts < value`.
 
 ### EXPLAIN
 
@@ -710,6 +723,21 @@ transaction too.
 
 Regression: `tests/test_limit_offset_semantics.rs`.
 
+## Prepared statements after DDL
+
+`execute_prepared` parses a statement once and keeps it by its text. One of
+the form `SELECT … FROM t WHERE <primary key> = ?`, `UPDATE t SET … WHERE
+<primary key> = ?` or `DELETE FROM t WHERE <primary key> = ?` also keeps what
+it worked out about the table — the schema, where the columns sit — to take a
+short path. Since v0.18.8 that is worked out again whenever the catalog
+changes: a table created or dropped, a column added, dropped or renamed.
+
+Before, it was kept for as long as the statement stayed in the cache, so
+after `DROP TABLE t; CREATE TABLE t (id INT PRIMARY KEY, name TEXT, v INT);`
+a cached `SELECT v FROM t WHERE id = ?` answered with `name` — whatever sat
+at v's old position — and a cached `UPDATE … SET v = ?` wrote there, without
+a word. Regression: `tests/test_prepared_after_ddl.rs`.
+
 ## Parameterized LIMIT / OFFSET
 
 ```rust,ignore
@@ -722,6 +750,17 @@ Python: `db.query("SELECT ... LIMIT ? OFFSET ?", params=[10, 20])`.
 Limits: set-operation results (UNION/EXCEPT/INTERSECT) do not support
 parameterized LIMIT/OFFSET (plain SELECTs fully do); parameters must be
 non-negative integers.
+
+## Expressions
+
+Parentheses, unary operators and `CASE` nest at most 10 levels deep. A chain
+of one operator — `a + b + c …`, `a || b || c …`, comparisons joined with
+`<->` — has at most 50 operators at one level; longer is refused with
+`Expression nesting too deep` (v0.18.8). `AND` and `OR` chains have no such
+limit: a `WHERE id = 1 OR id = 2 OR …` of thousands of terms is collected and
+balanced while it is parsed, and answers like any other (before, a chain of a
+few hundred terms exhausted the stack and the process was aborted — not an
+error, a crash). A long list of values is still best written as `IN (…)`.
 
 ## Python Hybrid Retrieval / Arrow
 

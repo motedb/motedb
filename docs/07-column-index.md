@@ -121,6 +121,19 @@ rows and batches alike, by `execute`, `insert_rows` or the Rust API's
 `insert_row` / `update_row` / `delete_row`. A row whose value in the indexed
 column is `NULL` is simply not in the index.
 
+A deleted row has to leave the index too, and the tree drops an entry by
+rewriting the leaf page that holds it (the page is appended to the index
+file, which is rewritten compactly when the index is flushed — at
+`CHECKPOINT`, on `close()`). A statement that deletes many rows — a `DELETE`
+with thousands of matches, the purge of a TTL table, the commit of a
+transactional `DELETE` — hands each leaf its entries in one pass and writes
+the page once, however many rows go; a single-row `DELETE` rewrites the one
+page of its entry. Before 0.18.8 every row rewrote its page: deleting 10,000
+rows of a 150,000-row table took 11.6 s with a column index on `device`
+(0.12 s without it) and grew the index file by 39 MB; the TTL purge of
+50,000 rows took 65 s. Now the same `DELETE` takes as long as the one
+without the index, and the purge of 50,000 rows 0.6 s.
+
 A write into an index can fail — most plainly when the disk is full. The row
 itself is stored either way, so from that moment the index and the table
 disagree, and an index that misses rows cannot tell a query so. Therefore a

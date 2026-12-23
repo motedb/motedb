@@ -14,6 +14,21 @@ A: A row of a table with an `INT PRIMARY KEY` is stored under its key, and a tab
 **Q: `INSERT` failed with "row ids exhausted" — the table has an `INT` primary key?**
 A: The message names a table that keeps its rows under ids the database hands out — no `INT` primary key, or one that is not an `INT` column. Every such table draws from one counter of 4294967296 ids, and an id is not reused while the database is open: close and open it, which starts the counter above the highest id in use. `doctor()` says how far that is (`row_ids.space`). An `INT PRIMARY KEY` table is stored under its keys and never draws from the counter — since 0.18.8. Before, the counter counted the keys of those tables too, so after a reopen it started at the largest key anywhere, and a table next to a large key was out of ids at once (0.18.7 wrapped round and wrote over its first rows).
 
+**Q: A `TIMESERIES` table with a TTL refuses an insert with "Duplicate primary key" for a key that is not in the table.**
+A: The key's old row expired and was purged at a checkpoint. Before 0.18.8 the purge wrote the tombstones and nothing else: the row stayed in the row cache and in the primary-key cache, so a point read gave it back and an insert of its key was refused until the database was reopened. Since 0.18.8 the purge deletes the way `DELETE` does — caches and indexes included. On an earlier release, reopen the database.
+
+**Q: A `DELETE` of many rows, or the checkpoint of a TTL table, takes minutes — and the table has a column index.**
+A: Before 0.18.8 every deleted row rewrote the leaf page of its entry in each column index (the tree drops an entry by rewriting its page, about 4 KB appended per row), and on macOS each of those writes waited behind the log's fsync. Deleting 10,000 rows took 11.6 s with an index on the column (0.12 s without), the TTL purge of 50,000 rows 65 s. Since 0.18.8 a statement — a purge batch, the commit of a transactional `DELETE` too — hands each leaf its entries once and writes the page once: the same `DELETE` takes as long as without the index, the purge of 50,000 rows 0.6 s.
+
+**Q: After `DROP TABLE` and `CREATE TABLE` under the same name, a prepared `SELECT` returns the wrong column.**
+A: Before 0.18.8 `execute_prepared` kept what it had worked out about the table — column positions, the schema — for as long as the statement stayed in its cache, whichever table went by that name since. Since 0.18.8 that is worked out again whenever the catalog changes (a table made or dropped, a column added, dropped or renamed). On an earlier release, close and open the database.
+
+**Q: A query with a very long `OR` list aborts the process ("has overflowed its stack").**
+A: Before 0.18.8 a chain of operators built a tree one level deeper per term, and a few hundred terms exhausted the stack. Since 0.18.8 `AND` / `OR` chains of any length are balanced; a chain of another operator (`+`, `||`, …) is limited to 50 per level and a longer one is an error (`Expression nesting too deep`), not a crash. Write long value lists as `IN (…)`.
+
+**Q: `motedb-cli db.mote < script.sql` never finishes, or the shell crashed on a Chinese text.**
+A: Both before 0.18.8: the shell read the end of its input as an empty line and looped at a full core, and a text value over 50 bytes was cut in the middle of a character. Since 0.18.8 the shell exits on the end of its input (closing the database) and shows every text.
+
 **Q: I dropped a table, created it again under the same name, and after a crash the new table had rows I never wrote into it.**
 A: Before 0.18.8 the write-ahead log kept the dropped table's records until the next checkpoint, and a record finds its table by name: a crash in between replayed them into the new table — the dropped rows came back, or came back as garbage under other columns. Since 0.18.8 `CREATE TABLE` runs a checkpoint first when the name was dropped since the log was last cut — and so does the first `CREATE CONTINUOUS VIEW` after the system table `_mote_continuous_views` was dropped. On an earlier release, run `CHECKPOINT` between `DROP TABLE` and `CREATE TABLE`.
 

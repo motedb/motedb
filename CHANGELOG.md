@@ -629,6 +629,164 @@ WAL 记录按表名找表。`DROP TABLE t` 之后它的记录还在日志里, �
 （`McapImportOptions` 没有 `migrate_legacy_tables` 字段）; `a_table_of_an_earlier_release_is_refused_by_name`
 是上一轮的, 照旧。
 
+### 🔴 TTL 清掉的行留在缓存和索引里: 它的主键插不回去, 点读读得回来
+
+`TIMESERIES(ts) TTL n` 的表, 过期的行在开库和每次 checkpoint 时清掉。0.18.7 和此后的 HEAD 清理时
+直接往段里写墓碑, 到此为止 —— 而 DELETE 做的远不止写墓碑, 清理把它之后的每一步都跳了:
+
+    CREATE TABLE readings (id INT PRIMARY KEY, ts TIMESTAMP, device TEXT) TIMESERIES(ts) TTL 86400;
+    INSERT INTO readings VALUES (1, '2020-01-01T00:00:00', 'a'), (2, '2999-01-01T00:00:00', 'b');
+    SELECT * FROM readings;                  -- 1, 2（两行读进行缓存）
+    CHECKPOINT;                              -- 清掉 1
+    INSERT INTO readings VALUES (1, '2999-01-02T00:00:00', 'c');
+        "Duplicate primary key Integer(1) for table 'readings'" —— 直到重开
+    db.get_row("readings", 1)                -- 清掉的那一行回来了
+    db.query_timestamp_range(2020 年)         -- 还有 1; 列索引里 device = 'a' 也还指着它
+
+行缓存里那一行还在, 所以按主键查重的点读找得到它; 主键缓存、列索引、时间戳索引里的条目没有人摘。
+按设备号做主键的时序表 —— 最常见的写法 —— 一个设备的旧读数过期之后, 这个设备在这次运行里再也
+写不进去。
+
+修复（`src/database/crud.rs`）: `gc_timeseries` 扫出过期行的键之后, 逐批读回、交给
+`delete_rows_batch` —— 墓碑、WAL、行缓存、主键缓存、每一种索引（列、向量、全文、空间、时间戳）、
+行数, 与 `DELETE` 是同一段代码。表上有一个读不出来的段时, 清理与别的写一样停下（此前只写墓碑,
+不经过那道检查）。
+
+行为变化: 清理时每一行写一条 WAL 记录（随后的 checkpoint 截掉它）。文档里"TTL 按段清理"的那一句
+与代码不符（代码按行删, 0.18.7 就如此）, 改齐了。
+
+代价: 0.18.7 的清理只写墓碑, 快, 也错; 走 DELETE 的路之后表上有列索引时一度很慢（清 5 万行 65 秒）——
+DELETE 自己也这么慢, 见下面"删很多行时列索引按页合并着写"一节。一并修了: 现在 0.6 秒。
+
+回归: `tests/test_ttl_purge.rs` 6 条 —— 0.18.7 源码与上一个提交上各 2 通过 / 4 失败; 通过的两条
+是子进程入口和一条守着的（清掉的行崩溃之后也在外面）。
+
+### 🔴 预编译语句的快路径记着表原来的样子: 删表又建同名表之后读错列
+
+`execute_prepared` 把 SQL 解析一次、按文本缓存; 形如 `SELECT <列> FROM t WHERE <主键> = ?` 的再记
+一份快路径元数据: 表当时的 schema、要投影的列位置、`SET` 的列位置。0.18.7 和此后的 HEAD 上这份
+元数据一直用到语句被挤出缓存, 中间的 DDL 不碰它:
+
+    CREATE TABLE t (id INT PRIMARY KEY, v INT);
+    INSERT INTO t VALUES (1, 7);
+    execute_prepared("SELECT v FROM t WHERE id = ?", [1])           -- 记下: v 在第 1 列
+    DROP TABLE t;
+    CREATE TABLE t (id INT PRIMARY KEY, name TEXT, v INT);           -- v 挪到第 2 列
+    INSERT INTO t VALUES (1, 'n', 7);
+    execute_prepared("SELECT v FROM t WHERE id = ?", [1])
+        列名 v, 值 'n' —— 读的是新表的第 1 列, 什么也不说
+    execute_prepared("UPDATE t SET v = ? WHERE id = ?", [9, 1])
+        "Column count mismatch: expected 2, got 3" —— 拿旧 schema 去核对新表的行
+    新表列数相同、列型不同时（`t (id INT PRIMARY KEY, name TEXT)`）: 校验过得去, 整数写进 TEXT 列
+    ALTER TABLE t RENAME COLUMN v TO w 之后的 `SELECT v …` 照旧按旧名字答 —— 那一列已经不在了
+
+修复: 目录每变一次布局（建表、删表、加列、删列、改列名）换一代（`TableRegistry::generation`）;
+快路径的元数据记着自己是哪一代算的, 对不上就丢掉重算（`api.rs`）。算的过程中布局又变了（代数
+前后不一致）就不缓存, 走普通路径。
+
+回归: `tests/test_prepared_after_ddl.rs` 5 条 —— 0.18.7 源码与上一个提交上各 1 通过 / 4 失败
+（列挪位读错列、改列名之后照旧答、UPDATE 报错、列数相同列型不同时整数写进 TEXT 列）; 通过的那条
+守着重开之后一切照新表算。
+
+### 🔴 1970 年之前的时间戳: 日期函数和 TIME_BUCKET 都差一
+
+`YEAR` / `MONTH` / `DAY` / `HOUR` / `MINUTE` / `SECOND` / `DAY_OF_WEEK` / `TIME_BUCKET` 把微秒换成
+秒、换成天时用的是向零截断的除法。1970 之前的时间戳是负数: 带小数秒的被截掉一秒 —— 午夜之后不到
+一秒里的, 日期成了第二天。0.18.7 和此后的 HEAD 上:
+
+    SELECT YEAR('1969-12-31T23:59:59.5'), MONTH(t), DAY(t)   → 1970, 1, 1   （应是 1969, 12, 31）
+    SELECT HOUR(t), MINUTE(t), SECOND(t)                      → 0, 0, 0      （应是 23, 59, 59）
+    SELECT DAY_OF_WEEK('1969-06-15T08:09:10.75')              → 1            （那天是星期天: 7）
+    SELECT TIME_BUCKET('1m', '1969-12-31T23:59:59.5')         → 0            （应是 1969-12-31T23:59）
+
+`Timestamp::to_iso`、列索引、`query_timestamp_range` 对负时间戳都是对的（向下取整）; 这些函数现在
+也是（`micros_to_days` / `micros_to_secs`）。`DATE_DIFF` 的差按秒向零截断, 不在这次改动里。
+
+回归: `tests/test_dates_before_1970.rs` 4 条 —— 0.18.7 源码与上一个提交上各 0 通过 / 4 失败。
+
+### 🔴 很长的 OR / AND 链、算术链: 栈溢出, 进程中止
+
+括号、一元运算符、CASE 的嵌套在解析时有层数上限; 运算符链没有 —— `a OR b OR c …` 在解析里是一个
+循环, 解析本身不递归, 造出来的树却是斜的: 一千项就是一千层, 之后每一处递归走这棵树的地方（规划、
+求值、向量化执行器、释放）按层吃栈。0.18.7 和此后的 HEAD 上不是一个错误, 是崩溃:
+
+    SELECT 1 WHERE 1 = 2 OR 1 = 2 OR …（1000 项）
+        thread 'main' has overflowed its stack — 进程中止
+    SELECT 1 + 1 + 1 + …（5000 项）        同上
+
+调试版里 8 MB 的主线程上一千项 OR 就到头, 测试线程（2 MB）上一条 150 项的 AND 链就到头。
+
+修复（`src/sql/parser.rs`）:
+
+- 同一个逻辑运算符的整条链解析时收齐、搭成平衡的树: 一千项十层, 十万项十七层。AND、OR 可结合,
+  结果不变; 两项、三项的链形状与此前相同
+- 其余运算符链（算术、比较、拼接、向量距离）在一层里最多 50 项（`MAX_OPERATOR_CHAIN`）, 再长报
+  "Expression nesting too deep" —— 与括号同一个错。长的 `IN (…)`、CASE、函数参数本来就是平的, 不受
+  影响
+
+回归: `tests/test_long_operator_chains.rs` 4 条 —— 0.18.7 源码与上一个提交上测试进程中止
+（SIGABRT）; 两项守着几十项的算术链、拼接链照常求值。
+
+### CLI: 输完不退出; 长的中文 panic; 列宽; 列出已经删掉的列
+
+- `motedb-cli db.mote < script.sql` 输完之后 shell 不退出: stdin 读到 EOF（交互模式下按 Ctrl-D 一样）
+  被当成一个空行, 回到循环开头再读 —— 一个 CPU 核跑满, 不停打提示符, 库一直开着, 直到被杀。现在
+  EOF 就退出, 库正常关上
+- 结果里有一个超过 50 字节、带汉字的文本, CLI 就 panic 退出（101）: 截断用的 `&s[..47]` 切在字符
+  中间。现在切在字符边界上
+- 表格的列宽此前另算（文本按字节、时间戳按 19）, 与打出来的不是同一个字符串: 汉字的列宽出三倍,
+  时间戳的行比边框宽。现在每一格先画出来, 按终端列宽定宽（汉字、emoji 占两列）
+- `.schema t` 与 `DESCRIBE t` 列出已经 `DROP COLUMN` 的列, 而 `SELECT` 它报 Column not found。现在
+  只列还在的列
+
+回归: `tests/test_cli_shell.rs` 6 条 —— 0.18.7 的二进制与上一个提交上各 1 通过 / 5 失败; 通过的那条
+守着普通结果此前就对齐。
+
+### 删很多行时列索引按页合并着写: DELETE 11.6 秒 → 0.13 秒, TTL 清理 65 秒 → 0.6 秒
+
+表上有列索引时, 每删一行都要把它在索引里的那一项拿掉。B+ 树拿掉一个键的做法是读出键所在的叶子页、
+去掉这个键、把整页 (~4 KB) 追加到索引文件末尾（下次落盘时重写紧凑）。插入早就有排序批量入口
+`insert_batch_sorted`（每个叶子页只写一次）, 删除没有: `remove_row_from_indexes` 一行一行地调
+`delete`。0.18.7 和此后的 HEAD 上:
+
+    CREATE TABLE readings (id INT PRIMARY KEY, device TEXT, v INT);   -- 15 万行, device = dev{id % 50}
+    CREATE INDEX device_idx ON readings(device);
+    DELETE FROM readings WHERE id >= 100000 AND id < 110000;          -- 1 万行
+        有索引 11.6 秒, 索引文件 +39 MB; 没建索引 0.12 秒
+
+比"多写一万页"更糟的是每一页都写得慢。release 构建下逐次计时: `write()` 写 3952 字节, 中位数 2.8 ms,
+一半以上在 1–4 ms —— 从另一个文件描述符往同一个文件追加同样大小只要 15 µs。差别在 WAL: 默认的
+组提交每一批都 `sync_all`, macOS 上它是 `fcntl(F_FULLFSYNC)`。用原始的 write 探针验证: 同一进程里
+另一个文件正在做 `F_FULLFSYNC` 时, 本进程对别的文件的普通缓冲写有 15% 被卡 3 ms（普通 `fsync`
+没有这个效应）。删除期间 WAL 的 fsync 几乎总在进行, 索引页的写就一次次撞上它。TTL 清理改成与
+DELETE 同一条路之后（上一节）继承了这一点。
+
+修复:
+
+- `GenericBTree::delete_batch_sorted`（`src/index/btree_generic.rs`）: 与 `insert_batch_sorted`
+  对称 —— 排好序的一批键, 每个叶子页访问一次、写一次; 内部页不动（删除本来就是惰性的）; 返回每个
+  键原来的值
+- `ColumnValueIndex::delete_many`: 一批 (值, 行号) —— 内存写缓冲、墓碑、B+ 树、查询缓存失效, 与逐个
+  `delete` 逐项相同, 一次做完
+- `delete_rows_batch`（SQL 的多行 DELETE、TTL 清理、数据集淘汰）与事务提交时的批量删除（每 16384
+  行一块）: 先删行, 每张表的列索引条目收齐后按索引一次下树。先删行、后摘条目: 中途出错时留下的
+  是"指向已删行的条目"（查得到行号, 取不出行）, 不会是"活着的行不在索引里"
+
+| release, 同一台机器        | 改之前      | 改之后                     |
+|--------------------|----------|--------------------------|
+| DELETE 1 万行, 有列索引  | 11.6 s   | 0.13–0.15 s（没索引 0.13 s） |
+| TTL 清理 5 万行, 有列索引 | 65 s     | 0.61 s                   |
+| TTL 清理 20 万行, 有列索引 | 67–225 s  | 3.5–4.7 s                |
+
+结果不变: 逐行删、一条语句删、事务里删给出同一张表和同样的索引答案。
+
+回归: `tests/test_delete_many_indexed.rs` 3 条 —— 0.18.7 源码与上一个提交上各 2 通过 / 1 失败: 失败的那条
+量索引文件的增长（删 1 万行, 索引文件长了 21,468,028 字节）; 通过的两条守着结果: 逐行删、一条语句
+删、事务里删、改了被索引的列之后, 242 个查询（三列的点查、范围、NULL、IN、计数、全表）与测试
+自己按规则算出来的存留行逐条相同, checkpoint 重开、再删一轮之后也相同; 事务提交之后索引里没有那些行, 回滚之后还在。B+ 树单测
+`test_delete_batch_sorted_matches_per_key_delete`: 随机键集上批量删（夹杂逐个删、不存在的键、重复的
+键）与逐个删等价 —— 内存里、落盘后、重开之后、删空之后。
+
 ### 其它
 
 - 上一轮的一处失误: `DROP INDEX` 那行比较的豁免注释被 rustfmt 挤到了下一行, 而
@@ -647,9 +805,16 @@ WAL 记录按表名找表。`DROP TABLE t` 之后它的记录还在日志里, �
   一节）、`docs/21-mcap-import.md`（`_uid` 是 TEXT、`migrate_legacy_tables`、从旧版本
   升级）、`docs/16-faq.md`（"row ids exhausted"、删表又建同名表、0.18.7 打不开 0.18.8 的
   库、点查是否还读键）、`README.md`
-- 关闭模式的回归矩阵（`MOTE_VEC=off`）+21 个套件（最后加的五个: `test_row_without_a_key`、
-  `test_row_id_counter_after_reopen`、`test_mcap_import`、`test_format_migration`、
-  `test_drop_and_recreate_after_crash`）
+- 文档里两处没说的, 补齐（`docs/03-sql-operations.md`）: `ADD COLUMN … NOT NULL` 没有 DEFAULT 时已有
+  的行是 NULL, 之后的 INSERT 不给这一列就被拒; `DROP COLUMN` 之后 `DESCRIBE` / `.schema` 只列还在的
+  列。TTL 一节补了清理的代价（分批、有列索引时不多花时间）, 新增"预编译语句与 DDL"一节;
+  `docs/07-column-index.md`（删除怎么维护索引、按页合并着写）、`docs/14-api-reference.md`（checkpoint
+  清 TTL 表、清掉一行都做什么）、`docs/16-faq.md` 五问（TTL 之后主键插不回去、预编译语句读错列、
+  长 OR 链中止、CLI 不退出或 panic、有列索引时 DELETE / TTL 清理很慢）
+- 表达式: 一层里最多 50 个运算符（见上面"很长的 OR / AND 链"一节）
+- 关闭模式的回归矩阵（`MOTE_VEC=off`）+27 个套件（最后加的六个: `test_ttl_purge`、
+  `test_prepared_after_ddl`、`test_dates_before_1970`、`test_long_operator_chains`、`test_cli_shell`、
+  `test_delete_many_indexed`）
 
 ## [0.18.7] — 2026-12-18
 
