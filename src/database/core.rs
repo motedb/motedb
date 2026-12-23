@@ -1089,6 +1089,26 @@ impl MoteDB {
         // Use config instead of hardcoded default
         let num_partitions = config.num_partitions;
 
+        // 🔴 0.18.8: every partition file the log has, or no open. A database
+        // opened with fewer partitions than it was written with read the files
+        // `0..num_partitions` only: what the others still held — every row
+        // acknowledged since the last checkpoint, after a crash — was never
+        // replayed, without an error, and the next checkpoint let it go.
+        let beyond = crate::txn::wal::partitions_beyond(&wal_path, num_partitions)?;
+        if let Some(&highest) = beyond.last() {
+            let mut at_least = num_partitions.max(1) as u32;
+            while at_least <= highest as u32 {
+                at_least *= 2;
+            }
+            return Err(StorageError::InvalidData(format!(
+                "the write-ahead log holds partition files up to partition {highest}, beyond \
+                 num_partitions = {num_partitions}: the database was written with more \
+                 partitions, and opening it with fewer would drop what those files still hold. \
+                 Open it with num_partitions = {at_least} (or any higher power of two) and run \
+                 CHECKPOINT or close() before lowering the setting"
+            )));
+        }
+
         // Open or create WAL (pass user config — fixes config loss on reopen)
         let wal_config = crate::txn::wal::WALConfig::from(config.wal_config.clone());
         // 🔒 B1 共享只读: 只读打开（缺失分区不落文件、无后台线程; 干净
@@ -1115,7 +1135,19 @@ impl MoteDB {
         // transactions are written atomically via batch_append(). Uncommitted records
         // (crash mid-batch) are detected by checksum verification and skipped.
         // TimeSeries data is replayed separately into the columnar store below.
-        let recovered_records = wal.recover()?;
+        // 🔴 0.18.8: partitions in number order — the same at every open.
+        // `recover()` hands back a HashMap: its order changed from open to
+        // open, and every loop below replays one partition after another
+        // (timestamps are given out in replay order, newest wins). A key's
+        // records sit in its own partition, so they keep their order either
+        // way. What this settles is the WAL 0.18.7 left behind: a multi-row
+        // INSERT wrote its whole batch to partition 0 and the DELETE of one of
+        // its rows to the row's own partition — with partition 0 replayed
+        // last, the deleted row was back.
+        let recovered_records: std::collections::BTreeMap<
+            crate::types::PartitionId,
+            Vec<WALRecord>,
+        > = wal.recover()?.into_iter().collect();
 
         // 🔑 P1 lazy-file layout: open the persisted timestamp index ONLY if
         // the file exists (missing ⟺ no TIMESTAMP-first row was ever indexed

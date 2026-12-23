@@ -483,6 +483,21 @@ impl WALRecord {
         }
     }
 
+    /// 🔴 0.18.8: the partition a data record belongs to — the one its key
+    /// routes to. Transaction markers have none.
+    pub(crate) fn partition(&self) -> Option<PartitionId> {
+        match self {
+            WALRecord::Insert { partition, .. }
+            | WALRecord::InsertRaw { partition, .. }
+            | WALRecord::InsertRawArc { partition, .. }
+            | WALRecord::Update { partition, .. }
+            | WALRecord::UpdateRaw { partition, .. }
+            | WALRecord::Delete { partition, .. }
+            | WALRecord::DeleteRaw { partition, .. } => Some(*partition),
+            _ => None,
+        }
+    }
+
     /// Get the txn_id from any record variant
     pub fn txn_id(&self) -> TransactionId {
         match self {
@@ -1394,6 +1409,37 @@ fn flush_partition_groups(
     })
 }
 
+/// 🔴 0.18.8: the partitions of a log that lie beyond `num_partitions` and
+/// still hold records, in number order. A database opened with fewer
+/// partitions than it was written with reads `0..num_partitions` only — the
+/// caller refuses to open while this is not empty.
+pub(crate) fn partitions_beyond(base_path: &Path, num_partitions: u8) -> Result<Vec<u8>> {
+    let mut beyond = Vec::new();
+    let entries = match std::fs::read_dir(base_path) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(beyond),
+        Err(e) => return Err(e.into()),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let Some(id) = name
+            .strip_prefix("partition_")
+            .and_then(|rest| rest.strip_suffix(".wal"))
+            .and_then(|digits| digits.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if id >= num_partitions as u32 && entry.metadata()?.len() > 0 {
+            beyond.push(id as u8);
+        }
+    }
+    beyond.sort_unstable();
+    Ok(beyond)
+}
+
 struct GroupCommitState {
     /// Queue of pending records
     queue: PlMutex<Vec<GroupCommitEntry>>,
@@ -2200,6 +2246,31 @@ impl WALManager {
         wal.batch_append(records)
     }
 
+    /// 🔴 0.18.8: append records that belong to several partitions — each
+    /// under its own partition, all durable before this returns (the
+    /// partitions are flushed in parallel, as a group-commit batch is).
+    ///
+    /// A record may only sit in the partition its key routes to. Replay walks
+    /// one partition after another, so the records of a key are in order only
+    /// within their own partition. A multi-row INSERT handed its whole batch
+    /// to partition 0 (one fsync) while the DELETE of one of its rows went to
+    /// the row's own — after a reopen the deleted rows came back at random,
+    /// by which partition was replayed last.
+    pub(crate) fn batch_append_grouped(&self, records: Vec<WALRecord>) -> Result<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        self.periodic_new_writes.store(true, Ordering::Relaxed);
+        let mut groups: HashMap<PartitionId, Vec<WALRecord>> = HashMap::new();
+        for record in records {
+            groups
+                .entry(record.partition().unwrap_or(0))
+                .or_default()
+                .push(record);
+        }
+        flush_partition_groups(groups, &self.partitions).map_err(StorageError::Transaction)
+    }
+
     /// Create checkpoint for a partition
     pub fn checkpoint(&self, partition: PartitionId) -> Result<()> {
         let entry = self
@@ -2536,6 +2607,66 @@ mod tests {
         wal.log_insert("test_table", 0, 1, vec![Value::Null], 0)
             .unwrap();
         wal.checkpoint(0).unwrap();
+    }
+
+    /// 🔴 0.18.8: records of several partitions land under their own
+    /// partition, in the order given, and in one piece.
+    #[test]
+    fn test_batch_append_grouped_lands_each_record_in_its_partition() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path();
+        let insert = |row_id: u64, txn_id: u64| WALRecord::Insert {
+            table_name: "t".to_string(),
+            row_id,
+            partition: (row_id % 4) as PartitionId,
+            data: vec![Value::Null],
+            txn_id,
+        };
+
+        {
+            let wal = WALManager::create(path, 4).unwrap();
+            // Several partitions.
+            let records: Vec<WALRecord> = (0..12u64).map(|id| insert(id, 0)).collect();
+            wal.batch_append_grouped(records).unwrap();
+            // One partition, a transaction marker (none of its own) in between.
+            wal.batch_append_grouped(vec![
+                WALRecord::Begin {
+                    txn_id: 7,
+                    isolation_level: 0,
+                },
+                insert(14, 7),
+                insert(18, 7),
+                WALRecord::Commit {
+                    txn_id: 7,
+                    commit_ts: 0,
+                },
+            ])
+            .unwrap();
+            wal.batch_append_grouped(Vec::new()).unwrap();
+        }
+
+        let wal = WALManager::open(path, 4).unwrap();
+        let recovered = wal.recover().unwrap();
+        let ids = |partition: PartitionId| -> Vec<(u64, bool)> {
+            recovered[&partition]
+                .iter()
+                .filter_map(|r| r.row_id().map(|id| (id, r.txn_id() == 7)))
+                .collect()
+        };
+        assert_eq!(ids(0), vec![(0, false), (4, false), (8, false)]);
+        assert_eq!(ids(1), vec![(1, false), (5, false), (9, false)]);
+        assert_eq!(
+            ids(2),
+            vec![(2, false), (6, false), (10, false), (14, true), (18, true)]
+        );
+        assert_eq!(ids(3), vec![(3, false), (7, false), (11, false)]);
+        assert_eq!(
+            recovered[&0]
+                .iter()
+                .filter(|r| matches!(r, WALRecord::Begin { .. } | WALRecord::Commit { .. }))
+                .count(),
+            2
+        );
     }
 
     #[test]

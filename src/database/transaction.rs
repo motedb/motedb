@@ -428,60 +428,51 @@ impl MoteDB {
         //    If this fails, nothing is written to WAL — no orphaned records.
         let commit_ts = self.txn_coordinator.commit(txn_id)?;
 
-        // 2+3. Write ALL data records to WAL — ONE batch per partition, a
-        // single fsync for the whole transaction. 🔑 Record order (round-10):
+        // 2+3. Write ALL data records to the WAL — one batch per partition,
+        // the partitions flushed in parallel, all of it durable before the
+        // Commit record goes out (🔴 0.18.8: they were flushed one after
+        // another, a full sync each). 🔑 Record order (round-10):
         // Deletes → Inserts → Updates, matching the storage apply order. For
         // the only same-key co-presence (buffered DELETE + re-INSERT of the
         // same Integer PK), replay appends in WAL order and newest-wins by
         // last occurrence — the live re-inserted row must come AFTER its
         // tombstone.
         {
-            use std::collections::HashMap;
-            let mut by_partition: HashMap<PartitionId, Vec<WALRecord>> = HashMap::new();
+            let mut records: Vec<WALRecord> =
+                Vec::with_capacity(pending_deletes.len() + write_set.len() + pending.len());
             for ((table_name, row_id), old_row) in &pending_deletes {
                 let partition = (*row_id % self.num_partitions as u64) as PartitionId;
-                by_partition
-                    .entry(partition)
-                    .or_default()
-                    .push(WALRecord::Delete {
-                        table_name: table_name.clone(),
-                        row_id: *row_id,
-                        partition,
-                        old_data: old_row.clone(),
-                        txn_id,
-                        timestamp: 0,
-                    });
+                records.push(WALRecord::Delete {
+                    table_name: table_name.clone(),
+                    row_id: *row_id,
+                    partition,
+                    old_data: old_row.clone(),
+                    txn_id,
+                    timestamp: 0,
+                });
             }
             for ((table_name, row_id), row_data) in &write_set {
                 let partition = (*row_id % self.num_partitions as u64) as PartitionId;
-                by_partition
-                    .entry(partition)
-                    .or_default()
-                    .push(WALRecord::Insert {
-                        table_name: table_name.clone(),
-                        row_id: *row_id,
-                        partition,
-                        data: row_data.clone(),
-                        txn_id,
-                    });
+                records.push(WALRecord::Insert {
+                    table_name: table_name.clone(),
+                    row_id: *row_id,
+                    partition,
+                    data: row_data.clone(),
+                    txn_id,
+                });
             }
             for ((table_name, row_id), (old_row, new_row)) in &pending {
                 let partition = (*row_id % self.num_partitions as u64) as PartitionId;
-                by_partition
-                    .entry(partition)
-                    .or_default()
-                    .push(WALRecord::Update {
-                        table_name: table_name.clone(),
-                        row_id: *row_id,
-                        partition,
-                        old_data: old_row.clone(),
-                        new_data: new_row.clone(),
-                        txn_id,
-                    });
+                records.push(WALRecord::Update {
+                    table_name: table_name.clone(),
+                    row_id: *row_id,
+                    partition,
+                    old_data: old_row.clone(),
+                    new_data: new_row.clone(),
+                    txn_id,
+                });
             }
-            for (partition, records) in by_partition {
-                self.wal.batch_append(partition, records)?;
-            }
+            self.wal.batch_append_grouped(records)?;
         }
 
         // 4. Write WAL Commit record — AFTER all data records (round-8 rule:

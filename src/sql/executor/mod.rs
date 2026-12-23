@@ -15699,7 +15699,15 @@ impl QueryExecutor {
                         self.try_extract_point_query(where_clause)
                     {
                         let index_name = format!("{}.{}", table_name, col_name);
-                        if let Some(index_ref) = self.db.column_indexes.get(&index_name) {
+                        if let Some(index_ref) = self
+                            .db
+                            .column_indexes
+                            .get(&index_name)
+                            // 🔴 0.18.8: the rows behind a truncated Text key are
+                            // returned unchecked here — a longer value takes the
+                            // paths that check it (`rows_from_index`).
+                            .filter(|_| Self::index_key_exact_for(&target_value))
+                        {
                             if let Ok(row_ids) = index_ref.value().get_arc(&target_value) {
                                 if !row_ids.is_empty()
                                     || !self.db.column_index_is_filling(table_name, &col_name)
@@ -15720,7 +15728,12 @@ impl QueryExecutor {
                         self.try_extract_range_query(where_clause)
                     {
                         let index_name = format!("{}.{}", table_name, col_name);
-                        if let Some(index_ref) = self.db.column_indexes.get(&index_name) {
+                        if let Some(index_ref) =
+                            self.db.column_indexes.get(&index_name).filter(|_| {
+                                Self::index_key_exact_for(&lower_value)
+                                    && Self::index_key_exact_for(&upper_value)
+                            })
+                        {
                             use crate::sql::ast::BinaryOperator;
                             let lower_inclusive = matches!(lower_op, BinaryOperator::Ge);
                             let upper_inclusive = matches!(upper_op, BinaryOperator::Le);
@@ -15749,7 +15762,12 @@ impl QueryExecutor {
                         self.try_extract_inequality(where_clause)
                     {
                         let index_name = format!("{}.{}", table_name, col_name);
-                        if let Some(index_ref) = self.db.column_indexes.get(&index_name) {
+                        if let Some(index_ref) = self
+                            .db
+                            .column_indexes
+                            .get(&index_name)
+                            .filter(|_| Self::index_key_exact_for(&value))
+                        {
                             use crate::sql::ast::BinaryOperator;
                             let row_ids_result = match op {
                                 BinaryOperator::Lt => index_ref.value().query_less_than(&value),
@@ -16006,7 +16024,14 @@ impl QueryExecutor {
                                     || !self.db.column_index_is_filling(table_name, &col_name) =>
                             {
                                 // 🚀 Use batch get
-                                rows_from_index = true;
+                                // 🔴 0.18.8: a Text key is the value's first 64 bytes — the rows
+                                // behind a longer one share no more than that with it. They are
+                                // still every candidate there is, so they are kept and the WHERE
+                                // stage below checks the value. The index alone decided before:
+                                // `SELECT 'x', COUNT(*) … WHERE url = '…'` counted every row
+                                // whose URL had the same prefix (the paths that list rows
+                                // already checked; aggregates beside a constant came here).
+                                rows_from_index = Self::index_key_exact_for(&target_value);
                                 let schema = self.db.get_table_schema(table_name)?;
                                 let batch_rows =
                                     self.db.get_table_rows_batch(table_name, &row_ids)?;
@@ -16050,7 +16075,13 @@ impl QueryExecutor {
                 } = from
                 {
                     let index_name = format!("{}.{}", table_name, col_name);
-                    let index_exists = self.db.column_indexes.contains_key(&index_name);
+                    // 🔴 0.18.8: `>` / `<` on a Text value of 64 bytes or more cannot come
+                    // from the index at all. Keys that share a prefix (the value's first 64
+                    // bytes) are ordered by row id, not by what follows the prefix: a row
+                    // written before the search value and greater than it is left out, one
+                    // written after it and smaller comes in. The table is scanned.
+                    let index_exists = self.db.column_indexes.contains_key(&index_name)
+                        && Self::index_key_exact_for(&value);
 
                     if index_exists {
                         // ⚡ Fast path: Use column index inequality scan

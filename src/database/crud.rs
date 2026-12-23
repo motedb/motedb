@@ -3853,8 +3853,14 @@ impl MoteDB {
                 txn_id: 0,
             })
             .collect();
+        // 🔴 0.18.8: each record under the partition its key routes to, written
+        // in parallel and durable together. The whole batch went to partition 0
+        // before (one fsync) while a later DELETE / UPDATE of one of these rows
+        // went to the row's own partition — replay walks one partition after
+        // another, so after a reopen the rows deleted from a multi-row INSERT
+        // came back at random (see `WALManager::batch_append_grouped`).
         self.increment_pending_updates();
-        self.wal.batch_append(0, wal_records)?;
+        self.wal.batch_append_grouped(wal_records)?;
 
         // 🆕 S9: write ONLY to the multi-segment ColSegmentStore (single-track).
         // The legacy columnar_write_bufs path is bypassed for batch INSERT —
