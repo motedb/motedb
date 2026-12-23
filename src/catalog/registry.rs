@@ -187,6 +187,12 @@ pub struct TableRegistry {
     /// 🔑 P3 unified metadata: when set, persist()/load go through the shared
     /// `meta.bin` container instead of the standalone `catalog.bin`.
     meta: Option<std::sync::Arc<crate::database::meta_store::MetaStore>>,
+    /// 🔴 0.18.8: counts the changes to any table's layout — a table made,
+    /// dropped, given a column, a column dropped or renamed. Whatever was
+    /// worked out from a schema (the prepared statements' fast path keeps
+    /// column positions, see `api::FastPkMeta`) compares the number it was
+    /// worked out at with [`Self::generation`] before it is used again.
+    generation: std::sync::atomic::AtomicU64,
 }
 
 impl TableRegistry {
@@ -262,7 +268,19 @@ impl TableRegistry {
             persist_path,
             counters_dirty: std::sync::atomic::AtomicBool::new(false),
             meta: meta_store,
+            generation: std::sync::atomic::AtomicU64::new(0),
         })
+    }
+
+    /// 🔴 0.18.8: how many times a table's layout changed since this process
+    /// opened the catalog (see the field of the same name).
+    pub fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn bump_generation(&self) {
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
 
     /// Create a new table
@@ -322,6 +340,7 @@ impl TableRegistry {
         self.schema_cache.rcu(|_| Arc::new(HashMap::new()));
         self.table_id_cache.write().clear();
 
+        self.bump_generation();
         self.persist()?;
 
         Ok(())
@@ -364,6 +383,7 @@ impl TableRegistry {
         });
         self.table_id_cache.write().remove(table_name);
 
+        self.bump_generation();
         self.persist()?;
 
         Ok(())
@@ -421,6 +441,7 @@ impl TableRegistry {
             Arc::new(next)
         });
 
+        self.bump_generation();
         self.persist()?;
 
         Ok(())
@@ -450,6 +471,7 @@ impl TableRegistry {
         schema.rebuild_column_map();
         drop(meta);
         self.rcu_drop_schema(table_name);
+        self.bump_generation();
         self.persist()?;
         Ok(())
     }
@@ -478,6 +500,7 @@ impl TableRegistry {
         schema.rebuild_column_map();
         drop(meta);
         self.rcu_drop_schema(table_name);
+        self.bump_generation();
         self.persist()?;
         Ok(())
     }

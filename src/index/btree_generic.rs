@@ -1557,6 +1557,110 @@ impl<K: BTreeKey> GenericBTree<K> {
         Ok(result)
     }
 
+    /// Delete a SORTED batch of keys — the counterpart of `insert_batch_sorted`.
+    ///
+    /// A per-key `delete()` loads the leaf, drops one key and appends the page
+    /// to the file again: a 10,000-row DELETE on an indexed column rewrites
+    /// ~4 KB per row. Sorted input hands each leaf its keys in one visit, and
+    /// the leaf is written once however many of them it loses. Internal pages
+    /// are not written (deletion is lazy, see [`Self::delete`]).
+    ///
+    /// Returns, per key in the order given, the value the key had — `None`
+    /// for a key the tree does not hold. Of duplicates only the first gets it.
+    /// Requires `keys` sorted ascending.
+    pub fn delete_batch_sorted(&mut self, keys: &[K]) -> Result<Vec<Option<Vec<u8>>>> {
+        let mut removed = vec![None; keys.len()];
+        if keys.is_empty() {
+            return Ok(removed);
+        }
+        #[cfg(debug_assertions)]
+        for w in keys.windows(2) {
+            debug_assert!(w[0] <= w[1], "delete_batch_sorted requires sorted input");
+        }
+
+        let root_id = *self.root_page_id.read();
+        if root_id == 0 {
+            return Ok(removed);
+        }
+        self.delete_batch_from_tree(root_id, keys, &mut removed)?;
+
+        // Same root check as `delete`.
+        let root_page = self.read_page(root_id)?;
+        if !root_page.is_leaf && root_page.num_keys == 0 && root_page.children.len() == 1 {
+            // root_page_id change lives in memory until next flush;
+            // sync_superblock() is deferred to avoid disk I/O on the hot path
+            // and to prevent superblock growth from overlapping page data.
+            *self.root_page_id.write() = root_page.children[0];
+            self.dirty.store(true, AtomicOrdering::Relaxed);
+        }
+
+        Ok(removed)
+    }
+
+    /// `keys` (sorted) all belong to the subtree under `page_id`.
+    fn delete_batch_from_tree(
+        &self,
+        page_id: u64,
+        keys: &[K],
+        removed: &mut [Option<Vec<u8>>],
+    ) -> Result<()> {
+        let mut page = self.read_page(page_id)?;
+
+        if page.is_leaf {
+            let mut cursor = 0;
+            let mut lost: Vec<usize> = Vec::new();
+            for (key, gone) in keys.iter().zip(removed) {
+                while cursor < page.num_keys && page.keys[cursor] < *key {
+                    cursor += 1;
+                }
+                if cursor < page.num_keys && page.keys[cursor] == *key {
+                    *gone = Some(page.values[cursor].clone());
+                    lost.push(cursor);
+                    cursor += 1;
+                }
+            }
+            if lost.is_empty() {
+                return Ok(());
+            }
+            for &pos in lost.iter().rev() {
+                if pos >= page.keys.len() || pos >= page.values.len() {
+                    return Err(StorageError::InvalidData(format!(
+                        "Delete position {} out of bounds (keys={}, values={})",
+                        pos,
+                        page.keys.len(),
+                        page.values.len()
+                    )));
+                }
+                page.keys.remove(pos);
+                page.values.remove(pos);
+            }
+            page.num_keys -= lost.len();
+            page.dirty = true;
+            return self.write_page(&page);
+        }
+
+        // Internal page: hand each child the run of keys routed to it — the
+        // same routing as `find_leaf_path` (a key equal to a separator goes
+        // right).
+        let mut start = 0;
+        for (child_pos, &child_id) in page.children.iter().enumerate() {
+            let end = if child_pos < page.num_keys {
+                let separator = &page.keys[child_pos];
+                start + keys[start..].partition_point(|k| *k < *separator)
+            } else {
+                keys.len()
+            };
+            if end > start {
+                self.delete_batch_from_tree(child_id, &keys[start..end], &mut removed[start..end])?;
+            }
+            start = end;
+            if start == keys.len() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// Delete key from tree (recursive helper)
     fn delete_from_tree(&self, page_id: u64, key: &K) -> Result<Option<Vec<u8>>> {
         let mut page = self.read_page(page_id)?;
@@ -3205,6 +3309,178 @@ mod tests {
         assert_eq!(got.len(), 2);
         assert_eq!(got[0], (5u32, b"final".to_vec()));
         assert_eq!(got[1].0, 9);
+    }
+
+    #[test]
+    fn test_delete_batch_sorted_matches_per_key_delete() {
+        // Random subsets of random key sets (many leaves, deep trees): batch
+        // delete, interleaved with per-key deletes and fed keys the tree does
+        // not hold and duplicates, must leave what per-key delete leaves —
+        // in memory, in the file, and after a reopen. Then emptying the tree.
+        for &(n, seed) in &[
+            (1usize, 11u64),
+            (10, 12),
+            (100, 13),
+            (5_000, 14),
+            (20_000, 15),
+        ] {
+            let mut state = seed;
+            let keys: Vec<u32> = (0..n as u64)
+                .map(|_i| (xorshift64(&mut state) as u32) % (n as u32 * 7 + 1))
+                .collect();
+            let mut sorted = keys.clone();
+            sorted.sort_unstable();
+            sorted.dedup();
+            let present: HashSet<u32> = sorted.iter().copied().collect();
+
+            let mut gone: Vec<u32> = keys
+                .iter()
+                .copied()
+                .filter(|_k| xorshift64(&mut state).is_multiple_of(3))
+                .collect();
+            gone.sort_unstable();
+            gone.dedup();
+            // Outside the key universe: the tree never held them.
+            let mut absent: Vec<u32> = (0..7)
+                .map(|_i| n as u32 * 7 + 1 + (xorshift64(&mut state) as u32) % 1000)
+                .collect();
+            absent.sort_unstable();
+            let value = |k: u32| vec![k as u8, (k >> 8) as u8, (k >> 16) as u8];
+
+            let d1 = TempDir::new().unwrap();
+            let d2 = TempDir::new().unwrap();
+            let p1 = d1.path().join("b.gbtree");
+            let p2 = d2.path().join("r.gbtree");
+            let mut batch_tree = GenericBTree::<u32>::new(p1.clone()).unwrap();
+            let mut ref_tree = GenericBTree::<u32>::new(p2.clone()).unwrap();
+
+            for &k in &sorted {
+                batch_tree.insert(k, value(k)).unwrap();
+                ref_tree.insert(k, value(k)).unwrap();
+            }
+
+            // A batch of nothing is nothing.
+            assert!(batch_tree.delete_batch_sorted(&[]).unwrap().is_empty());
+
+            // The first half of the doomed keys, each twice, with the absent
+            // keys mixed in: what comes back is the value for the first copy,
+            // None for the second and for a key the tree never held.
+            let half = gone.len() / 2;
+            let mut batch: Vec<u32> = gone[..half].iter().flat_map(|&k| [k, k]).collect();
+            batch.extend_from_slice(&absent);
+            batch.sort_unstable();
+            let removed = batch_tree.delete_batch_sorted(&batch).unwrap();
+            let expected: Vec<Option<Vec<u8>>> = batch
+                .iter()
+                .enumerate()
+                .map(|(i, &k)| {
+                    let first = i == 0 || batch[i - 1] != k;
+                    (first && present.contains(&k)).then(|| value(k))
+                })
+                .collect();
+            assert_eq!(removed, expected, "n={n}: values returned");
+            for &k in &gone[..half] {
+                assert_eq!(ref_tree.delete(&k).unwrap(), Some(value(k)));
+            }
+            for &k in &absent {
+                assert_eq!(ref_tree.delete(&k).unwrap(), None);
+            }
+
+            // A per-key delete between two batches, on both.
+            if let Some(&k) = gone.get(half) {
+                assert_eq!(batch_tree.delete(&k).unwrap(), Some(value(k)));
+                assert_eq!(ref_tree.delete(&k).unwrap(), Some(value(k)));
+            }
+
+            // The rest — and the first half again: gone is gone.
+            let second = gone.get(half + 1..).unwrap_or(&[]);
+            for &k in second {
+                assert_eq!(ref_tree.delete(&k).unwrap(), Some(value(k)));
+            }
+            let mut batch: Vec<u32> = second.to_vec();
+            batch.extend_from_slice(&gone[..half]);
+            batch.sort_unstable();
+            let second: HashSet<u32> = second.iter().copied().collect();
+            let removed = batch_tree.delete_batch_sorted(&batch).unwrap();
+            let expected: Vec<Option<Vec<u8>>> = batch
+                .iter()
+                .map(|k| second.contains(k).then(|| value(*k)))
+                .collect();
+            assert_eq!(
+                removed, expected,
+                "n={n}: values returned by the second batch"
+            );
+            drop(batch);
+
+            let gone_set: HashSet<u32> = gone.iter().copied().collect();
+            let same = |batch_tree: &GenericBTree<u32>,
+                        ref_tree: &GenericBTree<u32>,
+                        what: &str| {
+                assert_eq!(
+                    batch_tree.range(&0, &u32::MAX).unwrap(),
+                    ref_tree.range(&0, &u32::MAX).unwrap(),
+                    "n={n}: {what}: range"
+                );
+                assert_eq!(
+                    *batch_tree.root_page_id.read(),
+                    *ref_tree.root_page_id.read(),
+                    "n={n}: {what}: root"
+                );
+                assert_eq!(
+                    batch_tree.range(&0, &u32::MAX).unwrap().len(),
+                    sorted.len() - gone.len(),
+                    "n={n}: {what}: entry count"
+                );
+                for &k in keys.iter().chain(&absent).take(2000) {
+                    let want = (present.contains(&k) && !gone_set.contains(&k)).then(|| value(k));
+                    assert_eq!(batch_tree.get(&k).unwrap(), want, "n={n}: {what}: get {k}");
+                    assert_eq!(ref_tree.get(&k).unwrap(), want);
+                }
+                assert!(
+                    batch_tree.verify_integrity().problems.is_empty(),
+                    "n={n}: {what}"
+                );
+                assert!(
+                    ref_tree.verify_integrity().problems.is_empty(),
+                    "n={n}: {what}: reference"
+                );
+            };
+            same(&batch_tree, &ref_tree, "before flush");
+
+            // The files carry the same tree.
+            batch_tree.flush().unwrap();
+            ref_tree.flush().unwrap();
+            drop((batch_tree, ref_tree));
+            let mut batch_tree = GenericBTree::<u32>::new(p1.clone()).unwrap();
+            let mut ref_tree = GenericBTree::<u32>::new(p2).unwrap();
+            same(&batch_tree, &ref_tree, "reopened");
+
+            // One batch takes the rest: an empty tree answers nothing, and
+            // goes on taking inserts.
+            let rest: Vec<u32> = sorted
+                .iter()
+                .copied()
+                .filter(|k| !gone_set.contains(k))
+                .collect();
+            let removed = batch_tree.delete_batch_sorted(&rest).unwrap();
+            assert!(removed.iter().all(Option::is_some), "n={n}: the rest");
+            assert!(batch_tree.range(&0, &u32::MAX).unwrap().is_empty());
+            assert!(rest.iter().all(|k| batch_tree.get(k).unwrap().is_none()));
+            assert!(batch_tree.verify_integrity().problems.is_empty());
+            for &k in &rest {
+                assert_eq!(ref_tree.delete(&k).unwrap(), Some(value(k)));
+            }
+            assert!(ref_tree.range(&0, &u32::MAX).unwrap().is_empty());
+
+            batch_tree.insert(u32::MAX, vec![9]).unwrap();
+            assert_eq!(batch_tree.get(&u32::MAX).unwrap(), Some(vec![9]));
+            batch_tree.flush().unwrap();
+            drop(batch_tree);
+            let batch_tree = GenericBTree::<u32>::new(p1).unwrap();
+            assert_eq!(batch_tree.get(&u32::MAX).unwrap(), Some(vec![9]));
+            assert_eq!(batch_tree.range(&0, &u32::MAX).unwrap().len(), 1);
+            assert!(batch_tree.verify_integrity().problems.is_empty());
+        }
     }
 
     #[test]

@@ -22,6 +22,39 @@ pub struct Parser {
 /// 在 macOS CI 的 512KB 测试线程栈内安全(v0.12.3 在 CI 上以 64 层上限
 /// 栈溢出 SIGABRT 实抓; 真实 SQL 的表达式嵌套极少超过 5 层)。
 const MAX_RECURSION_DEPTH: usize = 10;
+
+/// 🔴 0.18.8: the most operators one chain may have at one level of an
+/// expression (`MAX_RECURSION_DEPTH` guards parentheses, unary operators and
+/// CASE; a chain of binary operators recursed nowhere while parsing, so no
+/// guard saw it). Every operator nests the tree one level deeper and every walk
+/// of the tree recurses per level: in a debug build a thousand terms ran out
+/// of an 8 MB stack, and a 150-term AND chain out of a 2 MB one. Fifty with up
+/// to ten parentheses around it stays under a megabyte. AND and OR chains are
+/// balanced and are not subject to it.
+const MAX_OPERATOR_CHAIN: usize = 50;
+
+/// `(a OR b) OR c` for three operands — as left-leaning as before — and
+/// `((a OR b) OR (c OR d)) OR e` for five: each pass pairs neighbours.
+fn balance_logical_chain(op: BinaryOperator, operands: Vec<Expr>) -> Expr {
+    let mut level = operands;
+    debug_assert!(!level.is_empty());
+    while level.len() > 1 {
+        let mut next = Vec::with_capacity(level.len().div_ceil(2));
+        let mut rest = level.into_iter();
+        while let Some(left) = rest.next() {
+            match rest.next() {
+                Some(right) => next.push(Expr::BinaryOp {
+                    left: Box::new(left),
+                    op: op.clone(),
+                    right: Box::new(right),
+                }),
+                None => next.push(left),
+            }
+        }
+        level = next;
+    }
+    level.pop().expect("a chain has its first operand")
+}
 /// Maximum identifier length (table/column names) — prevents DoS via memory exhaustion
 const MAX_IDENTIFIER_LENGTH: usize = 4096;
 
@@ -2393,6 +2426,13 @@ impl Parser {
     fn parse_expr(&mut self, min_precedence: u8) -> Result<Expr> {
         // Parse prefix (unary operators, literals, identifiers, etc.)
         let mut left = self.parse_prefix_expr()?;
+        // 🔴 0.18.8: operators taken one after another in this call — a chain. The
+        // tree it builds is one level deeper per operator (`a + b + c` is
+        // `(a + b) + c`, and a thousand terms a thousand levels deep), and every
+        // later walk of it recurses per level. Counted against
+        // `MAX_OPERATOR_CHAIN`; AND and OR chains are balanced instead and count
+        // as one level.
+        let mut chain: usize = 0;
 
         loop {
             // Try infix binary operators first
@@ -2403,13 +2443,22 @@ impl Parser {
                 }
 
                 self.advance(); // consume operator
-                let right = self.parse_expr(precedence + 1)?;
+                if matches!(op, BinaryOperator::And | BinaryOperator::Or) {
+                    left = self.parse_logical_chain(left, op, precedence)?;
+                    chain += 1;
+                } else {
+                    let right = self.parse_expr(precedence + 1)?;
 
-                left = Expr::BinaryOp {
-                    left: Box::new(left),
-                    op,
-                    right: Box::new(right),
-                };
+                    left = Expr::BinaryOp {
+                        left: Box::new(left),
+                        op,
+                        right: Box::new(right),
+                    };
+                    chain += 1;
+                }
+                if chain > MAX_OPERATOR_CHAIN {
+                    return Err(self.error("Expression nesting too deep"));
+                }
                 continue;
             }
 
@@ -2428,6 +2477,30 @@ impl Parser {
         }
 
         Ok(left)
+    }
+
+    /// 🔴 0.18.8: `first OR x OR y …` — the rest of a chain of one logical
+    /// operator, as far as it goes at this precedence — collected whole and
+    /// built into a balanced tree. A chain is associative, so the shape is
+    /// free to choose; the left-leaning one put a thousand terms a thousand
+    /// levels deep, and the walks of it (planning, evaluation, the vectorized
+    /// executor, dropping it) ran out of stack on a few hundred. Balanced, a
+    /// thousand terms nest ten levels.
+    fn parse_logical_chain(
+        &mut self,
+        first: Expr,
+        op: BinaryOperator,
+        precedence: u8,
+    ) -> Result<Expr> {
+        let mut operands = vec![first];
+        loop {
+            operands.push(self.parse_expr(precedence + 1)?);
+            if !matches!(self.try_parse_binary_op(), Some(next) if next == op) {
+                break;
+            }
+            self.advance(); // consume operator
+        }
+        Ok(balance_logical_chain(op, operands))
     }
 
     fn parse_prefix_expr(&mut self) -> Result<Expr> {

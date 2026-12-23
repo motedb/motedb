@@ -671,13 +671,25 @@ impl MoteDB {
             // WAL Delete records already written BEFORE the Commit marker
             // (round-8 reorder); storage tombstones are applied by the
             // txn-atomic batch phase above (round-10). Cache + index removal:
+            //
+            // 🔴 0.18.8: the column index entries are collected per table and
+            // dropped once per index after the rows (`delete_rows_batch`).
+            use std::collections::HashMap;
+            let mut removals: HashMap<&str, _> = HashMap::new();
             for ((table_name, row_id), old_row) in &pending_deletes {
                 let tbl_schema = self.table_registry.get_table(table_name)?;
+                let removal = match removals.entry(table_name.as_str()) {
+                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        e.insert(self.column_index_removal(table_name)?)
+                    }
+                };
+                removal.add(*row_id, old_row);
                 // Cache + index removal (reuse the update helper with the new
                 // row = all-NULL? No — a NULL row would try re-inserting into
                 // indexes. Use the delete-specific removal: point each index
                 // at the old values for removal.)
-                self.remove_row_from_indexes(table_name, &tbl_schema, *row_id, old_row);
+                self.remove_row_from_indexes(table_name, &tbl_schema, *row_id, old_row, false);
                 self.row_cache.invalidate(table_name, *row_id);
                 // 🔒 PK cache removal — delete_row_impl (autocommit) does this
                 // at its step 7.2; the buffered commit apply must too, or a
@@ -703,6 +715,9 @@ impl MoteDB {
                         |c| c.saturating_sub(1).into(),
                     );
                 }
+            }
+            for (table_name, removal) in removals {
+                self.remove_from_column_indexes(table_name, removal);
             }
         }
 

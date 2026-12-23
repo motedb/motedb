@@ -115,6 +115,45 @@ impl ColumnRead {
     }
 }
 
+/// The entries a group of rows being deleted hold in one table's column
+/// indexes, collected row by row and dropped once per index at the end.
+///
+/// 🔴 0.18.8: `remove_row_from_indexes` used to drop each row's entry right
+/// there, and every drop rewrites the leaf page holding the key — a DELETE
+/// of 10,000 rows on an indexed column appended ~4 KB to the index file
+/// 10,000 times (11.6 s; the same rows without the index took 0.12 s). The
+/// rows go first and their entries second: a failure on the way leaves
+/// entries that point at deleted rows — a lookup loads the row and finds it
+/// gone — never a live row missing from its index.
+pub(crate) struct ColumnIndexRemoval {
+    /// Index, column name, column position, the entries to drop.
+    indexes: Vec<(Arc<ColumnValueIndex>, String, usize, Vec<(Value, RowId)>)>,
+}
+
+impl ColumnIndexRemoval {
+    /// Take note of what `row` holds in the indexes.
+    pub(crate) fn add(&mut self, row_id: RowId, row: &crate::types::Row) {
+        for (_, _, position, entries) in &mut self.indexes {
+            if let Some(value) = row.get(*position) {
+                entries.push((value.clone(), row_id));
+            }
+        }
+    }
+
+    /// How much has been noted so far ([`Self::rewind_to`]).
+    pub(crate) fn marks(&self) -> Vec<usize> {
+        self.indexes.iter().map(|(_, _, _, e)| e.len()).collect()
+    }
+
+    /// Forget what was noted after `marks` — rows whose delete did not go
+    /// through.
+    pub(crate) fn rewind_to(&mut self, marks: &[usize]) {
+        for ((_, _, _, entries), &n) in self.indexes.iter_mut().zip(marks) {
+            entries.truncate(n);
+        }
+    }
+}
+
 impl MoteDB {
     /// Create a column value index for WHERE clause optimization
     ///
@@ -366,6 +405,37 @@ impl MoteDB {
         {
             Some(name) => self.index_registry.mark_stale(&name),
             None => self.index_registry.mark_stale(&standard),
+        }
+    }
+
+    /// What a group of rows being deleted holds in one table's column
+    /// indexes — collected as the rows go, dropped from each index in one
+    /// pass at the end ([`Self::remove_from_column_indexes`]).
+    pub(crate) fn column_index_removal(&self, table_name: &str) -> Result<ColumnIndexRemoval> {
+        let schema = self.table_registry.get_table(table_name)?;
+        let mut indexes = Vec::new();
+        for col_def in &schema.columns {
+            let standard = format!("{table_name}.{}", col_def.name);
+            if let Some(index) = self.column_indexes.get(&standard) {
+                indexes.push((
+                    Arc::clone(index.value()),
+                    col_def.name.clone(),
+                    col_def.position,
+                    Vec::new(),
+                ));
+            }
+        }
+        Ok(ColumnIndexRemoval { indexes })
+    }
+
+    /// Drop what `removal` collected from the table's column indexes, once
+    /// per index: a page of the index file is written once however many of
+    /// its keys go, not once per key.
+    pub(crate) fn remove_from_column_indexes(&self, table_name: &str, removal: ColumnIndexRemoval) {
+        for (index, column, _, entries) in removal.indexes {
+            if let Err(e) = index.delete_many(entries) {
+                self.column_index_write_failed(table_name, &column, &e);
+            }
         }
     }
 

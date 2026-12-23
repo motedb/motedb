@@ -74,6 +74,12 @@ struct FastPkMeta {
     is_auto_increment: bool,
     column_names: Arc<Vec<String>>,
     schema: Arc<crate::types::TableSchema>,
+    /// 🔴 0.18.8: the table registry's generation when the rest was worked
+    /// out. A table made again under the name, a column added, dropped or
+    /// renamed — the generation moves, and this is worked out again. Until
+    /// then a `SELECT v FROM t WHERE id = ?` kept reading position 1 of a
+    /// `t` that had been made again with another column there.
+    generation: u64,
 }
 
 /// Cached statement entry — statement + optional fast-PK metadata
@@ -1336,10 +1342,35 @@ impl Database {
             ));
         }
 
+        // 🔴 0.18.8: fast-path metadata worked out before the table's layout last
+        // changed (see `FastPkMeta::generation`) is dropped here, and worked out
+        // again below as on a first call. The write guard is held for the drop
+        // alone — never across the query.
+        let generation = self.inner.table_registry.generation();
+        let stale: Option<Arc<Statement>> = {
+            match self.stmt_cache.get_mut(sql) {
+                Some(mut cached) => {
+                    if cached
+                        .fast_pk
+                        .as_ref()
+                        .is_some_and(|meta| meta.generation != generation)
+                    {
+                        cached.fast_pk = None;
+                        Some(Arc::clone(&cached.stmt))
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            }
+        };
+
         // Get or parse the statement — check for cached fast PK metadata.
         // 🔑 同 execute()：分片读 + 解析在锁外。
         let (statement, cached_fast_pk): (Arc<Statement>, bool) = {
-            if let Some(cached) = self.stmt_cache.get(sql) {
+            if let Some(stmt) = stale {
+                (stmt, true)
+            } else if let Some(cached) = self.stmt_cache.get(sql) {
                 // 🚀 Fast path: use pre-computed PK metadata
                 if let Some(ref meta) = cached.fast_pk {
                     if let Some(result) = self.execute_fast_pk_with_meta(meta, &params)? {
@@ -1466,6 +1497,10 @@ impl Database {
             _ => return Ok(None),
         };
 
+        // 🔴 0.18.8: the generation is read before the schema and compared with
+        // the one read after everything was worked out of it — a change of
+        // layout in between means what was worked out is of no generation.
+        let generation = db.table_registry.generation();
         let schema = match db.table_registry.get_table(table_ref) {
             Ok(s) => s,
             Err(_) => return Ok(None),
@@ -1606,6 +1641,9 @@ impl Database {
             (vec![], vec![])
         };
 
+        if db.table_registry.generation() != generation {
+            return Ok(None);
+        }
         let table_id = db.table_registry.get_table_id(table_ref).unwrap_or(0) as u64;
         Ok(Some(FastPkMeta {
             stmt_type,
@@ -1620,6 +1658,7 @@ impl Database {
             is_auto_increment: schema.is_primary_key_auto_increment(),
             column_names: schema.column_names_arc(),
             schema,
+            generation,
         }))
     }
 
@@ -2109,6 +2148,7 @@ impl Database {
             is_auto_increment: schema.is_primary_key_auto_increment(),
             column_names: schema.column_names_arc(),
             schema: schema.clone(),
+            generation: self.inner.table_registry.generation(),
         };
 
         // Uncommitted INSERTs of this txn are invisible to pk resolution —

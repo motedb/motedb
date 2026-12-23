@@ -1088,6 +1088,58 @@ impl ColumnValueIndex {
         Ok(())
     }
 
+    /// Delete many mappings at once: the rows one statement, or one run of
+    /// the TTL purge, takes out of the table. Each key gets exactly what
+    /// [`Self::delete`] gives it; the persistent tree is written once per
+    /// leaf page instead of once per key. A NULL was never indexed: nothing
+    /// to do for it.
+    pub fn delete_many(&self, entries: Vec<(Value, RowId)>) -> Result<()> {
+        self.tracked((|| {
+            let mut keyed: Vec<(IndexKey, Value)> = Vec::with_capacity(entries.len());
+            for (value, row_id) in &entries {
+                if matches!(value, Value::Null) {
+                    continue;
+                }
+                let value = self.normalize(value)?;
+                keyed.push((
+                    IndexKey {
+                        value_bytes: self.value_to_bytes(&value)?,
+                        row_id: *row_id,
+                    },
+                    value,
+                ));
+            }
+            keyed.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            keyed.dedup_by(|a, b| a.0 == b.0);
+            let keys: Vec<IndexKey> = keyed.iter().map(|(key, _)| key.clone()).collect();
+
+            // Remove from active buffer
+            for key in &keys {
+                self.mem_buffer.delete(key);
+            }
+
+            // Tombstoned first, and held through the tree update: a scan
+            // masks what it reads from the buffer and from the tree alike
+            // (the lock order of `delete_range`).
+            let mut tombstones = self.tombstones.lock();
+            for key in &keys {
+                tombstones.insert(tombstone_key(key));
+            }
+            self.btree.write().delete_batch_sorted(&keys)?;
+            drop(tombstones);
+
+            // One invalidation per distinct value: sorted by key, the keys
+            // of a value are contiguous.
+            for i in 0..keyed.len() {
+                if i == 0 || keyed[i - 1].0.value_bytes != keyed[i].0.value_bytes {
+                    self.lru_cache.invalidate(&keyed[i].1);
+                }
+            }
+
+            Ok(())
+        })())
+    }
+
     /// Delete range with smart cache invalidation
     pub fn delete_range(&self, start: &Value, end: &Value) -> Result<usize> {
         let result = self.delete_range_impl(start, end);
@@ -1212,15 +1264,22 @@ impl ColumnValueIndex {
             }
         }
 
-        // Process deferred deletes from update path
-        let deletes: Vec<IndexKey> = {
+        // Process deferred deletes from update path — sorted, so that each
+        // leaf page is written once (🔴 0.18.8: per key, one page per updated
+        // row). A batch that fails is done key by key, as before: one bad key
+        // costs its own entry, not the rest of the batch.
+        let mut deletes: Vec<IndexKey> = {
             let mut pending = self.pending_deletes.lock();
             std::mem::take(&mut *pending)
         };
         if !deletes.is_empty() {
+            deletes.sort_unstable();
+            deletes.dedup();
             let mut btree = self.btree.write();
-            for key in &deletes {
-                let _ = btree.delete(key);
+            if btree.delete_batch_sorted(&deletes).is_err() {
+                for key in &deletes {
+                    let _ = btree.delete(key);
+                }
             }
         }
 

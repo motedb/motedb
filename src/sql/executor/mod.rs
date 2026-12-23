@@ -25811,9 +25811,10 @@ impl QueryExecutor {
             "Position".to_string(),
         ];
 
+        // 🔴 0.18.8: a dropped column is a NULL placeholder that nothing reads —
+        // DESCRIBE listed it as if it were still there (so did the CLI's .schema).
         let rows = schema
-            .columns
-            .iter()
+            .visible_columns()
             .map(|col| {
                 vec![
                     Value::text(col.name.clone()),

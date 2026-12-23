@@ -207,6 +207,18 @@ impl ExprEvaluator {
         }
     }
 
+    /// 🔴 0.18.8: the whole days / whole seconds of a timestamp, rounded DOWN.
+    /// `/` truncates toward zero; for a time before the epoch (a negative count of
+    /// microseconds) that cut a second off every timestamp with a fraction, and the
+    /// date functions answered for the second after it (see `tests/test_dates_before_1970.rs`).
+    fn micros_to_days(micros: i64) -> i64 {
+        micros.div_euclid(86_400_000_000)
+    }
+
+    fn micros_to_secs(micros: i64) -> i64 {
+        micros.div_euclid(1_000_000)
+    }
+
     fn days_to_date(days_since_epoch: i64) -> (i64, i64, i64) {
         // Shift from Unix epoch (1970-01-01) to Gregorian epoch (0000-03-01)
         // The algorithm works with a year starting on March 1 to simplify leap year handling.
@@ -2058,7 +2070,7 @@ impl ExprEvaluator {
                 let val = self.eval(&args[0], row)?;
                 match Self::value_to_micros(&val) {
                     Some(micros) => {
-                        let (y, _, _) = Self::days_to_date(micros / 1_000_000 / 86400);
+                        let (y, _, _) = Self::days_to_date(Self::micros_to_days(micros));
                         Ok(Value::Integer(y))
                     }
                     None => Err(MoteDBError::TypeError(
@@ -2076,7 +2088,7 @@ impl ExprEvaluator {
                 let val = self.eval(&args[0], row)?;
                 match Self::value_to_micros(&val) {
                     Some(micros) => {
-                        let (_, m, _) = Self::days_to_date(micros / 1_000_000 / 86400);
+                        let (_, m, _) = Self::days_to_date(Self::micros_to_days(micros));
                         Ok(Value::Integer(m))
                     }
                     None => Err(MoteDBError::TypeError(
@@ -2094,7 +2106,7 @@ impl ExprEvaluator {
                 let val = self.eval(&args[0], row)?;
                 match Self::value_to_micros(&val) {
                     Some(micros) => {
-                        let (_, _, d) = Self::days_to_date(micros / 1_000_000 / 86400);
+                        let (_, _, d) = Self::days_to_date(Self::micros_to_days(micros));
                         Ok(Value::Integer(d))
                     }
                     None => Err(MoteDBError::TypeError(
@@ -2113,7 +2125,7 @@ impl ExprEvaluator {
                 let val = self.eval(&args[0], row)?;
                 match Self::value_to_micros(&val) {
                     Some(micros) => {
-                        let secs = micros / 1_000_000;
+                        let secs = Self::micros_to_secs(micros);
                         // 🔑 Use rem_euclid so pre-epoch (negative) timestamps
                         // yield the correct wall-clock hour (0-23). Rust's `%`
                         // truncates toward zero, giving negative remainders for
@@ -2139,7 +2151,7 @@ impl ExprEvaluator {
                 let val = self.eval(&args[0], row)?;
                 match Self::value_to_micros(&val) {
                     Some(micros) => {
-                        let secs = micros / 1_000_000;
+                        let secs = Self::micros_to_secs(micros);
                         // 🔑 rem_euclid for pre-epoch correctness (see HOUR).
                         let day_secs = secs.rem_euclid(86400);
                         let minute = (day_secs % 3600) / 60;
@@ -2161,7 +2173,7 @@ impl ExprEvaluator {
                 let val = self.eval(&args[0], row)?;
                 match Self::value_to_micros(&val) {
                     Some(micros) => {
-                        let secs = micros / 1_000_000;
+                        let secs = Self::micros_to_secs(micros);
                         // 🔑 rem_euclid for pre-epoch correctness (see HOUR).
                         let second = secs.rem_euclid(60);
                         Ok(Value::Integer(second))
@@ -2278,7 +2290,9 @@ impl ExprEvaluator {
                     }
                 };
 
-                let floored = (ts.as_micros() / bucket_micros) * bucket_micros;
+                // 🔴 0.18.8: floor, not truncate — before the epoch the two differ
+                // (see `micros_to_days`).
+                let floored = ts.as_micros().div_euclid(bucket_micros) * bucket_micros;
                 use crate::types::Timestamp;
                 Ok(Value::Timestamp(Timestamp::from_micros(floored)))
             }
@@ -2293,8 +2307,7 @@ impl ExprEvaluator {
                 let val = self.eval(&args[0], row)?;
                 match Self::value_to_micros(&val) {
                     Some(micros) => {
-                        let secs = micros / 1_000_000;
-                        let days = secs / 86400;
+                        let days = Self::micros_to_days(micros);
                         // Unix epoch (1970-01-01) was Thursday (day 4)
                         // Calculate day of week: (days + 4) % 7, then map to 1-7
                         let dow = ((days + 3).rem_euclid(7)) + 1; // rem_euclid handles negative days

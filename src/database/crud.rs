@@ -1404,12 +1404,17 @@ impl MoteDB {
     /// 🔁 Secondary index removal for a DELETEd row (column/vector/text/
     /// spatial). Shared by the autocommit delete path and the transactional
     /// COMMIT apply of buffered pending deletes.
+    ///
+    /// `column_indexes` is false when the caller deletes many rows at once:
+    /// their column index entries are dropped together afterwards
+    /// (`column_index_removal`, `remove_from_column_indexes`).
     pub(crate) fn remove_row_from_indexes(
         &self,
         table_name: &str,
         schema: &crate::types::TableSchema,
         row_id: RowId,
         old_row: &Row,
+        column_indexes: bool,
     ) {
         // DashMap direct lookup for indexed columns
         let prefix_len = table_name.len() + 1;
@@ -1423,16 +1428,18 @@ impl MoteDB {
             };
 
             // Column Index — single DashMap lookup
-            let mut col_index_key = String::with_capacity(prefix_len + col_name.len());
-            col_index_key.push_str(table_name);
-            col_index_key.push('.');
-            col_index_key.push_str(col_name);
-            let failed = match self.column_indexes.get(&col_index_key) {
-                Some(index_ref) => index_ref.value().delete(col_value, row_id).err(),
-                None => None,
-            };
-            if let Some(e) = failed {
-                self.column_index_write_failed(table_name, col_name, &e);
+            if column_indexes {
+                let mut col_index_key = String::with_capacity(prefix_len + col_name.len());
+                col_index_key.push_str(table_name);
+                col_index_key.push('.');
+                col_index_key.push_str(col_name);
+                let failed = match self.column_indexes.get(&col_index_key) {
+                    Some(index_ref) => index_ref.value().delete(col_value, row_id).err(),
+                    None => None,
+                };
+                if let Some(e) = failed {
+                    self.column_index_write_failed(table_name, col_name, &e);
+                }
             }
 
             // Vector Index
@@ -1800,19 +1807,44 @@ impl MoteDB {
         row_id: RowId,
         old_row: Row,
     ) -> Result<()> {
-        self.delete_row_impl(table_name, row_id, old_row, false)?;
+        self.delete_row_impl(table_name, row_id, old_row, false, true)?;
         self.stamp_row_commit_autocommit(table_name, &[row_id]);
         Ok(())
     }
 
+    /// Rows a batch delete collects the column index entries of before it
+    /// drops them once per index ([`Self::delete_rows_batch`]).
+    const DELETE_INDEX_CHUNK: usize = 16_384;
+
     /// 🔑 批量 DELETE: WAL deferred + 语句级栅栏 (同 UPDATE 批量化)。
-    pub fn delete_rows_batch(&self, table_name: &str, deletes: Vec<(RowId, Row)>) -> Result<u64> {
+    ///
+    /// 🔴 0.18.8: the column index entries of the rows go in one pass per
+    /// index and chunk, not row by row — each row's entry used to rewrite
+    /// the leaf page of the index file that held it (`ColumnIndexRemoval`).
+    pub fn delete_rows_batch(
+        &self,
+        table_name: &str,
+        mut deletes: Vec<(RowId, Row)>,
+    ) -> Result<u64> {
         let mut n = 0u64;
         self.wal.begin_deferred_batch();
         let result = (|| -> Result<()> {
-            for (row_id, old_row) in deletes {
-                self.delete_row_impl(table_name, row_id, old_row, true)?;
-                n += 1;
+            for chunk in deletes.chunks_mut(Self::DELETE_INDEX_CHUNK) {
+                let mut removal = self.column_index_removal(table_name)?;
+                for (row_id, old_row) in chunk.iter_mut() {
+                    let marks = removal.marks();
+                    removal.add(*row_id, old_row);
+                    let old_row = std::mem::take(old_row);
+                    if let Err(e) = self.delete_row_impl(table_name, *row_id, old_row, true, false)
+                    {
+                        // The rows before it are deleted: their entries go.
+                        removal.rewind_to(&marks);
+                        self.remove_from_column_indexes(table_name, removal);
+                        return Err(e);
+                    }
+                    n += 1;
+                }
+                self.remove_from_column_indexes(table_name, removal);
             }
             Ok(())
         })();
@@ -1828,6 +1860,7 @@ impl MoteDB {
         row_id: RowId,
         old_row: Row,
         defer_wal: bool,
+        column_indexes: bool,
     ) -> Result<()> {
         ensure_open!(self);
         // 1. Get schema (old_row is now passed in to avoid re-loading)
@@ -1962,7 +1995,7 @@ impl MoteDB {
 
         // 8. Secondary index removal (shared with the transactional COMMIT
         // apply of buffered pending deletes).
-        self.remove_row_from_indexes(table_name, &schema, row_id, &old_row);
+        self.remove_row_from_indexes(table_name, &schema, row_id, &old_row, column_indexes);
 
         Ok(())
     }
@@ -2506,13 +2539,21 @@ impl MoteDB {
         }
     }
 
-    /// TimeSeries retention purge: delete rows with ts < cutoff from the
-    /// ColumnarStore (flush buffers first so unflushed rows are covered),
-    /// keep the COUNT(*) atomic counter in sync.
-    /// 🔑 方案 E: TimeSeries retention purge, segment-store edition.
-    /// Scans the ts column, tombstones rows with ts < cutoff (DELETE-style
-    /// newest-wins), flushes, and adjusts the row counter. The legacy
-    /// ColumnarStore.gc_expired (whole-segment drop) is gone with the engine.
+    /// TimeSeries retention purge: delete rows with ts < cutoff.
+    ///
+    /// 🔑 方案 E: TimeSeries retention purge, segment-store edition. The
+    /// buffers are flushed first so unflushed rows are covered; the `ts`
+    /// column is scanned for the expired rows' keys; each row then leaves the
+    /// way a deleted one does — through [`Self::delete_rows_batch`].
+    ///
+    /// 🔴 0.18.8: the purge used to write the tombstones itself and stop
+    /// there. A delete does more than that, and the purge skipped all of it:
+    /// the row cache kept the purged row (a point read gave it back), the
+    /// primary-key cache kept its key (an insert of the key was told
+    /// "Duplicate primary key" until the next reopen), and the column,
+    /// vector, text, spatial and timestamp indexes kept its entries — all
+    /// until the database was reopened. A time-series table keyed by device
+    /// took no new reading from a device whose old one had expired.
     pub fn gc_timeseries(&self, table_name: &str, cutoff_ts: i64) -> Result<usize> {
         ensure_open!(self);
         let schema = self.table_registry.get_table(table_name)?;
@@ -2538,25 +2579,33 @@ impl MoteDB {
         if expired.is_empty() {
             return Ok(0);
         }
-        let n = expired.len();
-        for key in expired {
-            let ts = self
-                .write_lsn
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            store.append_tombstone(key, ts)?;
+
+        // The rows are read back in chunks — a purge of millions of rows
+        // does not hold them all at once — and deleted chunk by chunk.
+        let mut purged: u64 = 0;
+        for chunk in expired.chunks(Self::TTL_PURGE_CHUNK) {
+            let mut rows = Vec::with_capacity(chunk.len());
+            for &key in chunk {
+                // Gone since the scan (a delete racing the purge): nothing to do.
+                if let Some(row) = store.get(key) {
+                    rows.push((key & 0xFFFF_FFFF, row));
+                }
+            }
+            purged += self.delete_rows_batch(table_name, rows)?;
         }
-        let _ = store.flush_buffer();
-        if let Some(counter) = self.table_row_count.get(table_name) {
-            counter.fetch_sub(n as u64, std::sync::atomic::Ordering::Relaxed);
-        }
+        let n = usize::try_from(purged).unwrap_or(usize::MAX);
         debug_log!(
-            "[gc_timeseries] '{}': tombstoned {} rows (cutoff {})",
+            "[gc_timeseries] '{}': deleted {} rows (cutoff {})",
             table_name,
             n,
             cutoff_ts
         );
         Ok(n)
     }
+
+    /// Rows a TTL purge reads back and deletes at a time ([`Self::gc_timeseries`]).
+    const TTL_PURGE_CHUNK: usize = 10_000;
+
     /// Maintain the in-memory timestamp index after a row lands (runtime
     /// insert paths). Mirrors the rebuild/recovery fill: index the row's
     /// FIRST timestamp column (wherever it sits — v1 required ts-first rows

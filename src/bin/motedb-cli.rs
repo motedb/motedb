@@ -215,8 +215,14 @@ fn interactive_mode(db_path: Option<PathBuf>) -> Result<()> {
 
         // 读取输入
         buffer.clear();
-        if stdin.lock().read_line(&mut buffer).is_err() {
-            break;
+        // 🔴 0.18.8: the end of the input ends the shell — a read error, and
+        // EOF too (`read_line` returns Ok(0) for it). EOF used to read as an
+        // empty line and go round again: `motedb-cli db.mote < script.sql`
+        // and Ctrl-D in a terminal spun here at a full core, printing prompts,
+        // with the database open — until killed.
+        match stdin.lock().read_line(&mut buffer) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
         }
 
         let input = buffer.trim();
@@ -333,125 +339,193 @@ fn display_result(result: sql::QueryResult) {
     }
 }
 
-fn display_table(columns: &[String], rows: &[Vec<types::Value>]) {
-    use types::Value;
+/// The most columns one value is shown in; a longer one is cut and ends in `...`.
+const DISPLAY_WIDTH: usize = 50;
 
+/// Terminal columns of one character: the wide ones of East Asian scripts and
+/// the emoji take two, everything else one.
+fn char_width(c: char) -> usize {
+    let c = c as u32;
+    usize::from(
+        (0x1100..=0x115F).contains(&c)
+            || (0x2E80..=0x303E).contains(&c)
+            || (0x3041..=0x33FF).contains(&c)
+            || (0x3400..=0x4DBF).contains(&c)
+            || (0x4E00..=0x9FFF).contains(&c)
+            || (0xA000..=0xA4CF).contains(&c)
+            || (0xA960..=0xA97F).contains(&c)
+            || (0xAC00..=0xD7A3).contains(&c)
+            || (0xF900..=0xFAFF).contains(&c)
+            || (0xFE10..=0xFE19).contains(&c)
+            || (0xFE30..=0xFE6F).contains(&c)
+            || (0xFF00..=0xFF60).contains(&c)
+            || (0xFFE0..=0xFFE6).contains(&c)
+            || (0x16FE0..=0x16FE4).contains(&c)
+            || (0x17000..=0x18CD5).contains(&c)
+            || (0x1B000..=0x1B2FB).contains(&c)
+            || c == 0x1F004
+            || c == 0x1F0CF
+            || c == 0x1F18E
+            || (0x1F191..=0x1F19A).contains(&c)
+            || (0x1F200..=0x1F320).contains(&c)
+            || (0x1F32D..=0x1F335).contains(&c)
+            || (0x1F337..=0x1F37C).contains(&c)
+            || (0x1F37E..=0x1F393).contains(&c)
+            || (0x1F3A0..=0x1F3CA).contains(&c)
+            || (0x1F3CF..=0x1F3D3).contains(&c)
+            || (0x1F3E0..=0x1F3F0).contains(&c)
+            || c == 0x1F3F4
+            || (0x1F3F8..=0x1F43E).contains(&c)
+            || c == 0x1F440
+            || (0x1F442..=0x1F4FC).contains(&c)
+            || (0x1F4FF..=0x1F53D).contains(&c)
+            || (0x1F54B..=0x1F54E).contains(&c)
+            || (0x1F550..=0x1F567).contains(&c)
+            || c == 0x1F57A
+            || (0x1F595..=0x1F596).contains(&c)
+            || c == 0x1F5A4
+            || (0x1F5FB..=0x1F64F).contains(&c)
+            || (0x1F680..=0x1F6C5).contains(&c)
+            || c == 0x1F6CC
+            || (0x1F6D0..=0x1F6D2).contains(&c)
+            || (0x1F6D5..=0x1F6D7).contains(&c)
+            || (0x1F6EB..=0x1F6EC).contains(&c)
+            || (0x1F6F4..=0x1F6FC).contains(&c)
+            || (0x1F7E0..=0x1F7EB).contains(&c)
+            || (0x1F90C..=0x1F93A).contains(&c)
+            || (0x1F93C..=0x1F945).contains(&c)
+            || (0x1F947..=0x1F978).contains(&c)
+            || (0x1F97A..=0x1F9CB).contains(&c)
+            || (0x1F9CD..=0x1F9FF).contains(&c)
+            || (0x1FA70..=0x1FA74).contains(&c)
+            || (0x1FA78..=0x1FA7A).contains(&c)
+            || (0x1FA80..=0x1FA86).contains(&c)
+            || (0x1FA90..=0x1FAA8).contains(&c)
+            || (0x1FAB0..=0x1FAB6).contains(&c)
+            || (0x1FAC0..=0x1FAC2).contains(&c)
+            || (0x1FAD0..=0x1FAD6).contains(&c)
+            || (0x20000..=0x2FFFD).contains(&c)
+            || (0x30000..=0x3FFFD).contains(&c),
+    ) + 1
+}
+
+fn display_width(s: &str) -> usize {
+    s.chars().map(char_width).sum()
+}
+
+/// `s` cut to `DISPLAY_WIDTH` columns; what is cut off is marked with `...`.
+fn clip(s: String) -> String {
+    if display_width(&s) <= DISPLAY_WIDTH {
+        return s;
+    }
+    let mut kept = String::new();
+    let mut width = 0;
+    for c in s.chars() {
+        let w = char_width(c);
+        if width + w > DISPLAY_WIDTH - 3 {
+            break;
+        }
+        kept.push(c);
+        width += w;
+    }
+    kept.push_str("...");
+    kept
+}
+
+/// One value as the table shows it — and as its column is sized by.
+fn render_value(value: &types::Value) -> String {
+    use types::Value;
+    match value {
+        Value::Null => "NULL".to_string(),
+        Value::Integer(n) => n.to_string(),
+        Value::Float(f) => format!("{f:.2}"),
+        Value::Text(s) => s.to_string(),
+        Value::Bool(b) => b.to_string(),
+        // Hex preview, e.g. X'0aff…'.
+        Value::Blob(b) => {
+            let n = b.len().min(24);
+            let hex: String = b.as_slice()[..n]
+                .iter()
+                .map(|x| format!("{x:02x}"))
+                .collect();
+            if b.len() > n {
+                format!("X'{hex}…'")
+            } else {
+                format!("X'{hex}'")
+            }
+        }
+        Value::Vector(_) => "<vector>".to_string(),
+        Value::Tensor(_) => "<tensor>".to_string(),
+        Value::Spatial(_) => "<geometry>".to_string(),
+        Value::TextDoc(_) => "<textdoc>".to_string(),
+        Value::Timestamp(ts) => format!("{} μs", ts.as_micros()),
+        Value::Date(d) => d.to_iso(),
+        _ => "<value>".to_string(),
+    }
+}
+
+fn display_table(columns: &[String], rows: &[Vec<types::Value>]) {
     if rows.is_empty() {
         println!("📊 No results");
         return;
     }
 
-    // 计算列宽
-    let mut widths: Vec<usize> = columns.iter().map(|col| col.len()).collect();
+    // 每一格先画出来, 再按终端列宽定列宽 —— 此前列宽另算（文本按字节、时间戳按
+    // 19）, 与打出来的不是同一个字符串: 汉字的列宽出三倍, 时间戳的行比边框宽。
+    // 🔴 0.18.8: 文本按字符截断, 切在字符边界上（`&s[..47]` 切在汉字中间时 panic）。
+    let cells: Vec<Vec<String>> = rows
+        .iter()
+        .map(|row| row.iter().map(|v| clip(render_value(v))).collect())
+        .collect();
+    let mut widths: Vec<usize> = columns.iter().map(|col| display_width(col)).collect();
 
-    for row in rows {
-        for (i, value) in row.iter().enumerate() {
-            let len = match value {
-                Value::Null => 4,
-                Value::Integer(n) => n.to_string().len(),
-                Value::Float(f) => format!("{:.2}", f).len(),
-                Value::Text(s) => s.len().min(50),
-                Value::Bool(b) => b.to_string().len(),
-                Value::Blob(b) => (b.len() * 2).min(50),
-                Value::Vector(_) => 12,
-                Value::Tensor(_) => 12,
-                Value::Spatial(_) => 12,
-                Value::TextDoc(_) => 12,
-                Value::Timestamp(_) => 19,
-                Value::Date(d) => d.to_iso().len(),
-                _ => 12,
-            };
+    for row in &cells {
+        for (i, cell) in row.iter().enumerate() {
             if i < widths.len() {
-                widths[i] = widths[i].max(len);
+                widths[i] = widths[i].max(display_width(cell));
             }
         }
     }
 
-    // 打印表头
-    print!("┌");
-    for (i, width) in widths.iter().enumerate() {
-        print!("{}", "─".repeat(width + 2));
-        if i < widths.len() - 1 {
-            print!("┬");
-        }
-    }
-    println!("┐");
-
-    print!("│");
-    for (i, col) in columns.iter().enumerate() {
-        let width = widths.get(i).unwrap_or(&10);
-        print!(" {:width$} ", col, width = width);
-        if i < columns.len() - 1 {
-            print!("│");
-        }
-    }
-    println!("│");
-
-    print!("├");
-    for (i, width) in widths.iter().enumerate() {
-        print!("{}", "─".repeat(width + 2));
-        if i < widths.len() - 1 {
-            print!("┼");
-        }
-    }
-    println!("┤");
-
-    // 打印数据行
-    for row in rows {
-        print!("│");
-        for (i, value) in row.iter().enumerate() {
-            let width = widths.get(i).unwrap_or(&10);
-            let s = match value {
-                Value::Blob(b) => {
-                    // Hex preview, e.g. X'0aff…' (truncated for display).
-                    let n = b.len().min(24);
-                    let hex: String = b.as_slice()[..n]
-                        .iter()
-                        .map(|x| format!("{x:02x}"))
-                        .collect();
-                    if b.len() > n {
-                        format!("X'{}…'", hex)
-                    } else {
-                        format!("X'{}'", hex)
-                    }
-                }
-                Value::Null => "NULL".to_string(),
-                Value::Integer(n) => n.to_string(),
-                Value::Float(f) => format!("{:.2}", f),
-                Value::Text(s) => {
-                    if s.len() > 50 {
-                        format!("{}...", &s[..47])
-                    } else {
-                        s.to_string()
-                    }
-                }
-                Value::Bool(b) => b.to_string(),
-                Value::Vector(_) => "<vector>".to_string(),
-                Value::Tensor(_) => "<tensor>".to_string(),
-                Value::Spatial(_) => "<geometry>".to_string(),
-                Value::TextDoc(_) => "<textdoc>".to_string(),
-                Value::Timestamp(ts) => {
-                    format!("{} μs", ts.as_micros())
-                }
-                Value::Date(d) => d.to_iso(),
-                _ => "<value>".to_string(),
-            };
-            print!(" {:width$} ", s, width = width);
-            if i < row.len() - 1 {
-                print!("│");
+    let border = |left: &str, mid: &str, right: &str| {
+        let mut line = String::from(left);
+        for (i, width) in widths.iter().enumerate() {
+            line.push_str(&"─".repeat(width + 2));
+            if i < widths.len() - 1 {
+                line.push_str(mid);
             }
         }
-        println!("│");
-    }
-
-    print!("└");
-    for (i, width) in widths.iter().enumerate() {
-        print!("{}", "─".repeat(width + 2));
-        if i < widths.len() - 1 {
-            print!("┴");
+        line.push_str(right);
+        println!("{line}");
+    };
+    // A cell is padded by what it takes on the terminal, not by its bytes.
+    let emit = |line: &str, cells: &[String]| {
+        let mut out = String::from(line);
+        for (i, cell) in cells.iter().enumerate() {
+            let pad = widths
+                .get(i)
+                .copied()
+                .unwrap_or(10)
+                .saturating_sub(display_width(cell));
+            out.push(' ');
+            out.push_str(cell);
+            out.push_str(&" ".repeat(pad));
+            out.push(' ');
+            if i < cells.len() - 1 {
+                out.push('│');
+            }
         }
+        out.push('│');
+        println!("{out}");
+    };
+
+    border("┌", "┬", "┐");
+    emit("│", columns);
+    border("├", "┼", "┤");
+    for row in &cells {
+        emit("│", row);
     }
-    println!("┘");
+    border("└", "┴", "┘");
 
     println!("\n📊 {} row(s) returned", rows.len());
 }
@@ -523,7 +597,9 @@ fn show_table_schema(db: &MoteDB, table_name: &str) -> Result<()> {
     println!("│ Column          │ Type         │ Nullable │");
     println!("├─────────────────┼──────────────┼──────────┤");
 
-    for col in &schema.columns {
+    // 🔴 0.18.8: a dropped column is a NULL placeholder that nothing reads —
+    // it was listed here as if `SELECT` could reach it.
+    for col in schema.visible_columns() {
         let type_str = format!("{:?}", col.col_type);
         let nullable = if col.nullable { "YES" } else { "NO" };
         println!("│ {:15} │ {:12} │ {:8} │", col.name, type_str, nullable);
