@@ -27,7 +27,7 @@ A: Before 0.18.8 `execute_prepared` kept what it had worked out about the table 
 A: Before 0.18.8 a chain of operators built a tree one level deeper per term, and a few hundred terms exhausted the stack. Since 0.18.8 `AND` / `OR` chains of any length are balanced; a chain of another operator (`+`, `||`, …) is limited to 50 per level and a longer one is an error (`Expression nesting too deep`), not a crash. Write long value lists as `IN (…)`.
 
 **Q: `motedb-cli db.mote < script.sql` never finishes, or the shell crashed on a Chinese text.**
-A: Both before 0.18.8: the shell read the end of its input as an empty line and looped at a full core, and a text value over 50 bytes was cut in the middle of a character. Since 0.18.8 the shell exits on the end of its input (closing the database) and shows every text.
+A: Both before 0.18.8: the shell read the end of its input as an empty line and looped at a full core, and a text value over 50 bytes was cut in the middle of a character. Since 0.18.8 the shell exits on the end of its input (releasing the database; its log is replayed at the next open) and shows every text.
 
 **Q: I dropped a table, created it again under the same name, and after a crash the new table had rows I never wrote into it.**
 A: Before 0.18.8 the write-ahead log kept the dropped table's records until the next checkpoint, and a record finds its table by name: a crash in between replayed them into the new table — the dropped rows came back, or came back as garbage under other columns. Since 0.18.8 `CREATE TABLE` runs a checkpoint first when the name was dropped since the log was last cut — and so does the first `CREATE CONTINUOUS VIEW` after the system table `_mote_continuous_views` was dropped. On an earlier release, run `CHECKPOINT` between `DROP TABLE` and `CREATE TABLE`.
@@ -40,6 +40,12 @@ A: On a table created by 0.18.8 or later, no: no row of such a table was ever wr
 
 **Q: After a reopen my `AUTO_INCREMENT` table handed out an id that was already in use / a multi-row `INSERT` wrote over a row.**
 A: That was a bug in releases before 0.18.8: the counter was recovered from the value the last checkpoint persisted, which multi-row inserts, bulk loads and rows the WAL brought back after a crash never told. Since 0.18.8 the counter is always above the highest key a row holds at `open()`, and a counter that is behind anyway skips the keys in use. On an earlier release, run `ALTER TABLE t AUTO_INCREMENT = <highest id + 1>` after every reopen. Since 0.18.8 the same statement can also be used to set the counter on a fresh table, and a value below a key in use is raised above it.
+
+**Q: After a reopen, rows I deleted from a multi-row `INSERT` are back — or an `UPDATE` of one of them was undone.**
+A: Before 0.18.8 a multi-row `INSERT` wrote all of its log records to partition 0 while the `DELETE` of one of its rows went to the row's own partition, and the log was replayed in an order that changed from open to open: whenever partition 0 came last, the inserted row was on top. It showed after a process that did not call `close()` — `motedb-cli`, a crash, an application that holds a `MoteDB` — and one open in four was right. Since 0.18.8 each record sits under its own partition and the replay order is the same at every open; a log written by 0.18.7 replays with the batch `INSERT` first, so those rows stay deleted. The one case such a log cannot settle: a row deleted and then inserted again by a multi-row `INSERT` with no `CHECKPOINT` in between is missing after the open — it replays as deleted last. See "WAL partitions and the order of a replay" in [Transactions](./05-transactions.md#wal-partitions-and-the-order-of-a-replay).
+
+**Q: A small multi-row `INSERT` takes a few milliseconds longer since 0.18.8.**
+A: Its records now go to the partition of each of its rows, and every partition it touches is synced — in parallel — before the statement returns; before, the whole batch went into one file and one sync, which is what let the deletes above come back. On macOS with the default durability: two rows 4.0 → 4.1 ms, three rows 4.0 → 7.2 ms; statements of 100 rows and more did not change, nor did a single-row `INSERT` (3 ms). `Periodic` and `NoSync` sync nothing per statement. A database that is written only by small multi-row statements can be created with `num_partitions: 1` or `2`, which leaves fewer files to sync; the setting can be lowered later only after a checkpoint (see "`open_with_config` fails with …" under Persistence). A transaction whose rows fall in several partitions commits faster than before: 19 ms → 11 ms for eight rows over four partitions.
 
 ## Indexes
 
@@ -54,6 +60,9 @@ A: Index only the columns you search. An `ngram` index stores an entry for every
 
 **Q: I dropped an index and created it again under the same name — why did `MATCH` still find rows by their old text?**
 A: That was a bug in releases before 0.18.7: `DROP INDEX` left the index's files on disk and the new index opened them, together with the postings it had when they were last written. Since 0.18.7 dropping an index removes its files and an index created under that name starts empty. On an earlier release, create the index under a new name.
+
+**Q: `COUNT(*)` beside a constant is too large — or `MAX` is `NULL` — on an indexed `TEXT` column.**
+A: The key of a text in a column index is its first 64 bytes. Before 0.18.8 a query with an aggregate beside a constant or an expression in its select list took every row under the search value's key and never checked the value: rows whose text began like the search value were counted too, and `>` / `<` came back with rows from the wrong side. Since 0.18.8 the value is checked; `>` / `<` on a text of 64 bytes or more scan the table, because the index cannot answer them. See "Long text values" in [Column Index](./07-column-index.md#long-text-values).
 
 ## Queries
 
@@ -96,6 +105,9 @@ A: Before 0.18.8 the tokenizer was not stored with the index: after a reopen the
 
 **Q: Can I disable WAL?**
 A: No — there is no switch for it; every write goes to `<database>/wal`. What you can choose is when it is synced, with `wal_config.durability_level`: `GroupCommit` (the default) fsyncs before a write is acknowledged, `Periodic` every `interval_ms`, and `NoSync` never fsyncs — benchmarks only.
+
+**Q: `open_with_config` fails with "the write-ahead log holds partition files up to partition 3, beyond num_partitions = 2".**
+A: The database is being opened with fewer write partitions than it was written with, and no checkpoint has cut the log since. Before 0.18.8 that open went through and never replayed the files beyond the setting: after a crash the rows they held were gone, without an error. Since 0.18.8 the open is refused and the message names the smallest setting that opens the database — open it with that and `close()` it, then use the lower setting. It comes up when presets change on one database: the default has 4 partitions, `for_robotics()` 2, `for_edge()` 1.
 
 **Q: `query_timestamp_range` returned ids of rows I gave up with `FORGET MISSING SEGMENTS` / of a table I dropped.**
 A: Before 0.18.8 the timestamp index kept those entries for good, and after a reopen — when the row ids were handed out again — it answered with the new rows. Since 0.18.8 `DROP TABLE` takes the table's entries out, and `FORGET MISSING SEGMENTS` takes out the entries of the rows it gave up once no table has a segment that cannot be read; run it on every such table. On an earlier release, check every id the call returns with `get_row` before using it.

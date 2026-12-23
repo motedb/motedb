@@ -151,6 +151,60 @@ println!("active={} committed={}"
   fsyncs each write on its own
 - The levels are compared in
   [Installation & Configuration](./02-installation.md#durabilitylevel)
+- `close()` checkpoints, which cuts the log: the next `open()` has nothing to
+  replay. Dropping a `Database` calls `close()`. A `MoteDB` handle that is
+  merely dropped — `motedb-cli` leaving, a process that exits — flushes the
+  tables and keeps the log; the next `open()` replays it, which is the
+  normal path after a crash
+
+### WAL partitions and the order of a replay
+
+The log is one file per write partition, `wal/partition_<n>.wal`
+(`num_partitions`, 4 by default). Every record of a row goes to the
+partition of its key, so the records of one row are in one file in the order
+they were written. That is what a replay counts on: `open()` replays the
+partitions one after another, in number order, and gives the replayed
+records their timestamps in that order — the later one wins. Records of one
+row coming from two partitions would have no order anyone could know.
+
+A multi-row `INSERT` and the commit of a transaction write under several
+partitions at once: each partition gets one batch and they are synced in
+parallel, and the statement returns once all of them are durable. With the
+default durability that costs one fsync per partition touched. On macOS,
+where a sync is `F_FULLFSYNC` at about 3 ms and parallel ones overlap only
+partly, a multi-row `INSERT` of three rows takes about 7 ms where one row
+takes 3 ms (0.18.7: 4 ms — it wrote the whole batch to one file); statements
+of 100 rows and more showed no difference. With `Periodic` or `NoSync`
+nothing is synced per statement and the number of partitions makes no
+difference. A transaction whose rows fall in several partitions commits
+faster than before: its partitions used to be synced one after another.
+
+**Open with at least as many partitions as the log has files.** The setting
+may be raised at any time. Lowered, it takes effect at the first `open()`
+after a checkpoint cut the log: until then `open_with_config` returns an
+error naming the smallest setting that opens the database —
+`the write-ahead log holds partition files up to partition 3, beyond
+num_partitions = 2 …`. Before 0.18.8 such an open read the files
+`0..num_partitions` only: after a crash the rows in the other files were
+never replayed and no error said so. Switching presets is where this comes
+up — `DBConfig::default()` has 4 partitions, `for_robotics()` 2,
+`for_edge()` 1. Open the database with as many partitions as before and
+`close()` it, then open it with the new setting.
+
+A log written by 0.18.7 or earlier still opens. Those releases put every
+record of a multi-row `INSERT` in partition 0 while a later `DELETE` of one
+of its rows went to the row's own partition, and replayed the partitions in
+an order that changed from open to open — after a reopen a random subset of
+the rows deleted from a multi-row `INSERT` was back, and an `UPDATE` of one
+of them was sometimes undone. The fixed replay order settles those logs the
+obvious way: the batch `INSERT` is replayed first and the `DELETE` /
+`UPDATE` after it. One order such a log cannot tell: a row `DELETE`d and
+then inserted again by a multi-row `INSERT`, with no checkpoint in between —
+the delete is in the row's partition, the insert in partition 0, and nothing
+on disk says which came first. It now replays as "inserted first, deleted
+after", so the row is missing after the open; 0.18.7 got that right one open
+in four. `close()` a database before upgrading it and there is no such log
+to replay.
 
 ### What a checkpoint rewrites
 
@@ -520,6 +574,8 @@ Regressions: `tests/test_checkpoint_small_write_semantics.rs`,
 |------|----------|
 | Slow transaction commits | A write-write conflict rolls the second transaction back at commit time — retry it; for logs and metrics `WALConfig::for_logging()` syncs every 100 ms instead of per commit |
 | Recovery failure | Verify WAL directory permissions / available disk space, run `db.execute("CHECKPOINT")` |
+| After a reopen, rows deleted from a multi-row `INSERT` are back or an `UPDATE` of them is undone | Before 0.18.8: the batch went to one log file and the delete to another, replayed in a random order. Since 0.18.8 each record sits under its own partition and the replay order is fixed, for logs written by 0.18.7 too (see "WAL partitions and the order of a replay" above) |
+| `open_with_config` fails with "the write-ahead log holds partition files up to partition …" | `num_partitions` is lower than the database was written with and the log was not cut by a checkpoint. Open it with the setting the message names and `close()` it; the lower setting takes effect from then on |
 
 ---
 

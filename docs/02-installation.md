@@ -121,6 +121,10 @@ let config = DBConfig {
 `num_partitions` must be a power of two (1, 2, 4, …), `lsm_config.memtable_size_limit`
 must be greater than zero, and `row_cache_size` must be greater than zero when it is
 set; `create_with_config` and `open_with_config` return an error for anything else.
+A database is opened with at least as many partitions as its log has files:
+`open_with_config` refuses a lower `num_partitions` until a checkpoint has cut the
+log, and its message names the smallest setting that opens it (see
+[WAL partitions and the order of a replay](./05-transactions.md#wal-partitions-and-the-order-of-a-replay)).
 
 ## Configuration Parameters in Detail
 

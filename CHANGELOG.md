@@ -787,6 +787,129 @@ DELETE 同一条路之后（上一节）继承了这一点。
 `test_delete_batch_sorted_matches_per_key_delete`: 随机键集上批量删（夹杂逐个删、不存在的键、重复的
 键）与逐个删等价 —— 内存里、落盘后、重开之后、删空之后。
 
+### 🔴 多行 INSERT 之后删掉（或改过）的行, 重开之后随机回来
+
+一张表用一条多行 `INSERT` 写进若干行, 再 `DELETE` / `UPDATE` 其中一部分; 进程没有 `close()` 就结束
+（`motedb-cli` 是这样退出的, 直接拿着 `MoteDB` 的程序也是）; 下一次打开时, 被删掉的行里有一批回来了 ——
+哪几行每次打开都不一样, 改过的行有时是旧值。0.18.7 上:
+
+    CREATE TABLE t (id INT PRIMARY KEY, v INT);
+    INSERT INTO t VALUES (1,10),(2,20),(3,30),(4,40),(5,50),(6,60),(7,70),(8,80);
+    DELETE FROM t WHERE id IN (2, 5);
+    -- 退出（不 close）, 重新打开
+    SELECT id FROM t ORDER BY id;
+        0.18.7: 四次打开里约三次带着 2、5 里的某一行（2; 5; 2 和 5）
+
+逐行 `INSERT` 不出问题, `INSERT` 和 `DELETE` 之间做过 `CHECKPOINT` 的不出问题, `close()` 之后再打开
+的也不出问题（`close()` 切断日志, 没有可重放的）—— 所以只做逐行写入的 `test_delete_persist` 一直
+没有碰到它。
+
+根因是两处叠在一起:
+
+- 多行 `INSERT`（`batch_insert_rows_to_table`）把整批记录一次 `batch_append(0, …)` 写进 **0 号分区**
+  （只 fsync 一次）, 虽然每条记录里都写着自己该去的分区; 而单行的 INSERT、`DELETE`、`UPDATE` 和
+  事务提交都按行落在 `composite_key % num_partitions` 的分区里。于是同一个键的记录分在两个文件里
+- 重放时 `WALManager::recover()` 交回的是 `HashMap<分区, 记录>`, `core.rs` 里的五个循环
+  （时间戳索引、LSM 重做、ColSegmentStore 的重放……）照着 HashMap 的迭代顺序一个分区一个分区地走,
+  这个顺序每次打开都不一样; 重放的时间戳又是按重放顺序现发的（`recovery_lsn.fetch_add(1)`）, 后写的赢。
+  0 号分区排在后面时, INSERT 的版本盖在墓碑上
+
+回来的是 2、5 而不是别的行, 也是这个原因: 这两个键落在 1、2 号分区, 它们的分区排在了 0 号前面。
+
+修复:
+
+- `WALManager::batch_append_grouped`（`src/txn/wal.rs`）: 一批记录按各自带的那一个分区分组, 每个分区
+  一批、并行刷盘（组提交线程原有的 `flush_partition_groups`）, 都落盘之后才返回。多行 `INSERT` 走它
+  —— 一个键的记录从此都在它自己的分区里、按写入的先后
+- 事务提交原本也按分区分组, 却是一个分区一个分区地写、各做一次完整同步; 现在是同一个调用, 并行
+- 重放（`src/database/core.rs`）: 分区按编号从小到大, 每次打开都一样。0.18.7 留下的日志（多行
+  INSERT 在 0 号分区）由此是确定的: 批量写入先重放, 之后的 `DELETE` / `UPDATE` 盖在上面 —— 上面
+  那个例子每次打开都是对的
+
+| release, 同一台机器（macOS, 默认耐久性） | 0.18.7       | 现在         |
+|------------------------------|------------|------------|
+| 单行 INSERT                    | 3.06 ms    | 3.05 ms    |
+| 多行 INSERT, 2 行              | 3.97 ms    | 4.08 ms    |
+| 多行 INSERT, 3 行              | 3.98 ms    | 7.17 ms    |
+| 多行 INSERT, 100 行 / 1000 行   | 8.9 / 8.9 ms | 8.9 / 8.0 ms |
+| 事务: 8 行在同一个分区, 提交        | 7.10 ms    | 7.08 ms    |
+| 事务: 8 行散在 4 个分区, 提交      | 18.98 ms   | 11.12 ms   |
+
+代价说清楚: 一条多行 `INSERT` 现在把它碰到的每个分区文件各同步一次（并行）; macOS 上每次
+`F_FULLFSYNC` 约 3 ms, 并行也只能合并一部分, 所以 3 行的语句多了约 3 ms。100 行以上的语句没量出
+差别（耗时在别处）; Linux 上一次 fsync 便宜得多。事务跨分区提交快了 7.9 ms。
+
+日志的格式没有变: 0.18.7 照样打得开 0.18.8 写的日志。0.18.7 留下的日志有一种顺序它分不出来 ——
+先 `DELETE` 一个键, 再用多行 `INSERT` 把同一个键插回来, 中间没有 `CHECKPOINT`: 删除记录在行自己的
+分区, 插入记录在 0 号分区, 谁先谁后不在文件里。现在固定按"插入在前"重放, 重开之后那一行不在;
+0.18.7 上这种写法四次里错三次。见 `docs/05-transactions.md`。
+
+回归: `tests/test_wal_partition_order.rs` 5 条, 每条开库 24 次 —— 0.18.7 源码上 4 条失败（两种执行
+模式都是, 第 1～3 次打开就出现）: 同一会话里 INSERT 后 DELETE、INSERT 后 UPDATE、下一段会话里
+DELETE、以及把日志改写成 0.18.7 的样子（整批在 0 号分区）之后一次次打开; 通过的那一条守着事务。
+单测 `test_batch_append_grouped_lands_each_record_in_its_partition`: 几个分区、一个分区、夹着事务
+标记的一批、空批, 各自落回自己的分区、顺序不变。
+
+### 🔴 用更少的分区打开数据库: 别的分区文件里还没落盘的行, 不重放也不报错
+
+日志是一个分区一个文件。`open` 只读 `0..num_partitions` 这些: 一个按 4 个分区写的库, 换成
+2 个分区打开（换预设就是这样 —— 默认 4 个, `for_robotics()` 2 个, `for_edge()` 1 个）, 2、3 号
+文件里还没 checkpoint 的记录既不重放也不报错。崩溃之后这些行只存在于日志里, 于是它们就没了,
+下一次 checkpoint 把文件放掉。0.18.7 上, 子进程逐行写 8 行、删掉 3 号之后中止进程:
+
+    MoteDB::open_with_config(path, DBConfig { num_partitions: 4, .. })   → 1 2 4 5 6 7 8
+    MoteDB::open_with_config(path, DBConfig { num_partitions: 2, .. })   → 1 4 5 8       （没有报错）
+
+2、6、7 落在 2、3 号分区里。分区数调高没有这个问题: 多出来的文件照样读, 新旧键的分区号只会变大。
+
+修复（`src/database/core.rs`, `partitions_beyond`）: 打开时 `wal/` 里有编号不小于 `num_partitions`
+的非空分区文件就拒绝打开, 错误里说出最小的可打开设置:
+
+    the write-ahead log holds partition files up to partition 3, beyond num_partitions = 2: the
+    database was written with more partitions, and opening it with fewer would drop what those
+    files still hold. Open it with num_partitions = 4 (or any higher power of two) and run
+    CHECKPOINT or close() before lowering the setting
+
+按原来的分区数（或更多）打开, 行都在; 做一次 checkpoint 之后（日志切断了）再用少的分区打开就行。
+
+回归: `tests/test_wal_partition_count.rs` —— 子进程逐行写 8 行、删 1 行之后 `abort()`: 四个分区
+文件都在; 用 1、2 个分区打开被拒, 消息给出了设置; 用 4、8、16 个打开都是 `1 2 4 5 6 7 8`;
+`checkpoint_full()` 之后日志为空, 1、2、4 个分区都打得开、行都在。0.18.7 源码上失败在"用更少
+的分区打开竟然成功了"这一步。
+
+### 🔴 长文本上的列索引: 聚合旁边带着常量时, 前 64 字节相同的行都算进去
+
+列索引的键是文本值的前 64 个字节加行号。URL、路径、JSON 这类长文本常常前 64 字节都一样 ——
+`=` 的候选是齐的（只是分不出谁是谁）, `>` / `<` 连候选都不齐（前缀相同的键按行号排, 不按后面的
+内容）。列出行的路径一直都回头核对值; 聚合的路径里, 选择列表只有聚合时也核对; **选择列表里在聚合
+旁边还带着常量或表达式**的那一类走了 `execute_select_internal_unordered` 的点查、不等式分支, 那里
+`rows_from_index = true`, 取回候选行就不再过 WHERE。0.18.7 上:
+
+    CREATE TABLE t (id INT PRIMARY KEY, d TEXT, v INT);
+    -- 7 行: d 是 64 个 a 后面接 X / Y / Z / A（四行同一个键）、'short'、第 64 字节不同的 B
+    CREATE INDEX d_idx ON t(d);
+
+    SELECT 'x' AS tag, COUNT(*) AS c FROM t WHERE d = '<64 个 a>X';   -- 5, 应为 2
+    SELECT 'x' AS tag, SUM(v) AS s  FROM t WHERE d = '<64 个 a>X';    -- 190, 应为 80
+    SELECT 'x' AS tag, COUNT(*) AS c FROM t WHERE d > '<64 个 a>X';   -- 2, 应为 4
+    SELECT 'x' AS tag, COUNT(*) AS c FROM t WHERE d < '<64 个 a>Z';   -- 0, 应为 4
+    SELECT 'x' AS tag, MAX(id) AS m FROM t WHERE d < '<64 个 a>Z';    -- NULL, 应为 7
+
+探针里错的有 15 种形状: 常量或表达式与聚合并排（谁在前都一样）、`COUNT(DISTINCT)`、`AVG`、`MAX` /
+`MIN`、外面包一层派生表、`ORDER BY` / `LIMIT` 的变体、带表别名的 JOIN。`SELECT COUNT(*) …`、列出行、`GROUP BY`、子查询、
+JOIN、窗口函数都是对的。
+
+修复（`src/sql/executor/mod.rs`）: 按 `index_key_exact_for` 分三类 —— `=` 的候选行照旧从索引取,
+WHERE 那一段回来核对值; 键被截断的文本上的 `>` / `<` 扫表（索引给不出答案）; 直接返回索引行的快
+路径（FAST PATH 1.5）只对键完整的值走。非文本和 64 字节以内的文本不受影响。
+
+回归: `tests/test_index_long_text_prefix.rs` —— 三种表状态（先有行后建索引、先建索引后写行、再
+checkpoint 重开）× 9 个谓词（`=`, `>`, `<`, `>=`, `<=`, `BETWEEN`, `IN`, 带括号的 `=`, `<>`）×
+18 种形状 = 486 次查询, 期望值由测试按那 7 行自己算出来。0.18.7 源码上错 177 次（每种状态 59 次,
+两种执行模式相同）: 11 种形状在 `=`、`>=`、`>`、`<` 和带括号的 `=` 这 5 个谓词上都错（55 次）,
+`>` 上的 `MIN(id)` 与 `<` 上的 `MAX(id)`、`MIN(id)`、`MAX(v)` 再错 4 次 —— 一共 14 种形状; 守着
+结果的三种（只查聚合、列出行、`GROUP BY`）一次没错。现在 0 次。
+
 ### 其它
 
 - 上一轮的一处失误: `DROP INDEX` 那行比较的豁免注释被 rustfmt 挤到了下一行, 而
@@ -812,9 +935,14 @@ DELETE 同一条路之后（上一节）继承了这一点。
   清 TTL 表、清掉一行都做什么）、`docs/16-faq.md` 五问（TTL 之后主键插不回去、预编译语句读错列、
   长 OR 链中止、CLI 不退出或 panic、有列索引时 DELETE / TTL 清理很慢）
 - 表达式: 一层里最多 50 个运算符（见上面"很长的 OR / AND 链"一节）
-- 关闭模式的回归矩阵（`MOTE_VEC=off`）+27 个套件（最后加的六个: `test_ttl_purge`、
-  `test_prepared_after_ddl`、`test_dates_before_1970`、`test_long_operator_chains`、`test_cli_shell`、
-  `test_delete_many_indexed`）
+- 文档: `docs/05-transactions.md`（"WAL 分区与重放的顺序"一节: 一个键的记录在哪个分区、多行
+  `INSERT` 的同步代价、用更少的分区打开、0.18.7 留下的日志分不出的那一种顺序; `close()` 与
+  直接 drop 的区别; 排障两行）、`docs/07-column-index.md`（"Long text values"一节、排障两行）、
+  `docs/16-faq.md` 四问（重开之后被删的行回来、小的多行 `INSERT` 变慢、聚合旁边带着常量时计数
+  偏大、`open_with_config` 拒绝打开）、`docs/14-api-reference.md` 与 `docs/02-installation.md`
+  （`num_partitions` 只能在 checkpoint 之后调低）
+- 关闭模式的回归矩阵（`MOTE_VEC=off`）+30 个套件（最后加的三个: `test_wal_partition_order`、
+  `test_wal_partition_count`、`test_index_long_text_prefix`）
 
 ## [0.18.7] — 2026-12-18
 

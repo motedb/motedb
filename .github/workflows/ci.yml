@@ -372,6 +372,9 @@ jobs:
             --test test_long_operator_chains \
             --test test_cli_shell \
             --test test_delete_many_indexed \
+            --test test_wal_partition_order \
+            --test test_wal_partition_count \
+            --test test_index_long_text_prefix \
             -- --test-threads=1
       - name: diagnostics (per-binary pass → step summary + annotations)
         if: failure()

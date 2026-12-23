@@ -178,6 +178,38 @@ Both return row ids and read the index directly: without an index on the
 column they return an error, and they do not see a transaction's uncommitted
 writes.
 
+## Long text values
+
+The key of a `TEXT` value is its first 64 bytes (with the row id). Values
+that share those bytes sit under one key, ordered by row id — URLs, paths
+and JSON documents often do. For `=` the index still holds every candidate;
+it just cannot tell them apart, so the database reads each candidate and
+checks the value. For `>` and `<` the candidates are not even complete — one
+key stands for values on both sides of the search value — so a comparison
+with a text of 64 bytes or more scans the table instead of using the index.
+A text shorter than 64 bytes, and every other type, is keyed whole: for those
+`=`, `>` and `<` all come from the index.
+
+```sql
+CREATE TABLE pages (id INT PRIMARY KEY, url TEXT, hits INT);
+CREATE INDEX url_idx ON pages(url);
+
+-- Checked against each row: paths under the same 64-byte prefix are not counted
+SELECT 'top' AS tag, COUNT(*) FROM pages WHERE url = 'https://example.com/a/very/long/path/to/a/page.html';
+
+-- A scan: the index cannot answer it
+SELECT id FROM pages WHERE url > 'https://example.com/a/very/long/path/to/a/page.html';
+```
+
+The same holds for every shape of query: an aggregate on its own, an
+aggregate beside a constant or an expression, a derived table, a join.
+Before 0.18.8 the paths that answer an aggregate did not check the value
+when a constant or an expression stood beside the aggregate in the select
+list — `SELECT 'x', COUNT(*) … WHERE url = …` counted every row whose text
+began like the search value, and `MAX`, `MIN`, `SUM` and `AVG` beside a
+constant were wrong in the same way. Queries that list rows, an aggregate on
+its own and `GROUP BY` were right.
+
 ## What the Index Changes — Measured
 
 Release build on an Apple M4, best of 15 runs, with other applications using
@@ -330,6 +362,8 @@ index.
 | `VACUUM` fails with "the merge was stopped and the old segments were kept" | A segment holds a value that cannot be read. Nothing was rewritten; the table still answers queries. See "A value that cannot be read" in [Transactions & Checkpoints](./05-transactions.md#a-value-that-cannot-be-read) |
 | `MATCH` or `ST_KNN_3D` fails with "the … column '…' of table '…' cannot be read" | The same, on a `TEXT` or `GEOMETRY` column without an index on it: the scan that answers the query refuses to skip the damaged segment. Restore the segment files from a backup |
 | Queries are slow | A scan of a columnar table takes a few milliseconds per million rows — look at joins and `GROUP BY` first. `EXPLAIN SELECT ...` describes the row-by-row path only (see above) |
+| `COUNT(*)` / `SUM` / `MAX` beside a constant is too large, or is `NULL`, on an indexed `TEXT` column | Before 0.18.8 the aggregate took the rows of every value with the same first 64 bytes as the search value. Since 0.18.8 the value is checked; see "Long text values" above |
+| `>` / `<` on a long `TEXT` column is as slow as without the index | A text of 64 bytes or more is not keyed whole, so the index cannot answer the comparison and the table is scanned; see "Long text values" above |
 
 ---
 

@@ -1140,7 +1140,7 @@ preset — `for_financial`, `for_general`, `for_testing`, `for_edge`,
 | Field | Default | Description |
 |---|---|---|
 | `wal_config` | group commit | `WALConfig`; `durability_level` and `max_wal_size` are the parts the engine reads |
-| `num_partitions` | `4` | Number of write partitions; must be a power of two |
+| `num_partitions` | `4` | Number of write partitions; must be a power of two. Open a database with at least as many as its log has files: a lower setting is refused until a checkpoint has cut the log, and the error names the smallest setting that opens it ([Transactions](./05-transactions.md#wal-partitions-and-the-order-of-a-replay)) |
 | `lsm_config` | `LSMConfig::default()` | `memtable_size_limit` (4 MiB), bloom filter and SSTable compression settings |
 | `row_cache_size` | `Some(2000)` | Rows held in the row cache; `None` = 10,000 |
 | `pk_lookup_capacity` | `5_000` | Primary-key → row id entries held per table |
