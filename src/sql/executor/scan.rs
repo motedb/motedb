@@ -392,7 +392,7 @@ impl QueryExecutor {
                     if let Expr::Column(filter_col) = expr.as_ref() {
                         if let Expr::Literal(Value::Text(pattern_val)) = pattern.as_ref() {
                             let pat = pattern_val.as_str();
-                            if pat.ends_with('%') && !pat[..pat.len() - 1].contains('%') {
+                            if pat.ends_with('%') && !pat[..pat.len() - 1].contains(['%', '_']) {
                                 let prefix = &pat[..pat.len() - 1];
                                 if let Some(filter_pos) = schema.get_column_position(filter_col) {
                                     if let Some(col_sst) = self.db.columnar_sstables.get(table) {
@@ -1810,15 +1810,32 @@ impl QueryExecutor {
                     // be escapes; semantics differ).
                     if escape.is_none() && pat.ends_with('%') && !pat[..pat.len() - 1].contains('%')
                     {
-                        let prefix = &pat[..pat.len() - 1];
+                        let head = pat.strip_suffix('%').unwrap_or(pat);
                         if let Some(fc) = schema.get_column_position(cn) {
                             if matches!(col_types.get(fc), Some(ColumnType::Text)) {
                                 let _ = store.flush_buffer();
-                                if let Some(indices) = store.scan_row_indices_prefix(
-                                    fc,
-                                    prefix.as_bytes(),
-                                    offset.saturating_add(limit),
-                                ) {
+                                // 🔴 0.18.8: a `_` in the head is one character, which
+                                // no prefix stands for. The bytes before the first `_`
+                                // narrow the scan; the pattern decides on each of
+                                // those rows.
+                                let indices = match head.find('_') {
+                                    None => store.scan_row_indices_prefix(
+                                        fc,
+                                        head.as_bytes(),
+                                        offset.saturating_add(limit),
+                                    ),
+                                    Some(at) => {
+                                        let lead = head.as_bytes()[..at].to_vec();
+                                        let pattern = pat.to_string();
+                                        Some(store.scan_row_indices_like(
+                                            fc,
+                                            &lead,
+                                            offset.saturating_add(limit),
+                                            &|s| like_match_esc(s, &pattern, None),
+                                        ))
+                                    }
+                                };
+                                if let Some(indices) = indices {
                                     // Collect (seg, local_row) → flatten to row indices for single-segment.
                                     let segs = store.segments_snapshot();
                                     if segs.len() == 1 {
@@ -2619,16 +2636,33 @@ impl QueryExecutor {
                     // 🔒 escape'd patterns: prefix bytes may be escapes → general scan.
                     if escape.is_none() && pat.ends_with('%') && !pat[..pat.len() - 1].contains('%')
                     {
-                        let prefix = pat[..pat.len() - 1].to_string();
                         let bare = cn.rsplit('.').next().unwrap_or(cn);
                         let pos = schema.get_column_position(bare).unwrap_or(0);
-                        (
-                            Some(pos),
-                            Box::new(move |fv: Option<&Value>| match fv {
-                                Some(Value::Text(s)) => s.as_str().starts_with(&prefix),
-                                _ => false,
-                            }),
-                        )
+                        let head = &pat[..pat.len() - 1];
+                        // 🔴 0.18.8: a `_` in the head of the pattern is one character,
+                        // which a prefix cannot stand for. The pattern decides then,
+                        // row by row, on the text.
+                        if head.contains('_') {
+                            let pattern = pat.to_string();
+                            (
+                                Some(pos),
+                                Box::new(move |fv: Option<&Value>| match fv {
+                                    Some(Value::Text(s)) => {
+                                        like_match_esc(s.as_str(), &pattern, None)
+                                    }
+                                    _ => false,
+                                }),
+                            )
+                        } else {
+                            let prefix = head.to_string();
+                            (
+                                Some(pos),
+                                Box::new(move |fv: Option<&Value>| match fv {
+                                    Some(Value::Text(s)) => s.as_str().starts_with(&prefix),
+                                    _ => false,
+                                }),
+                            )
+                        }
                     } else {
                         return self.col_segment_general_scan(
                             store,
@@ -2755,17 +2789,33 @@ impl QueryExecutor {
                 let pat = s.as_str();
                 // 🔒 escape'd patterns can't use the byte-prefix fast path.
                 if escape.is_none() && pat.ends_with('%') && !pat[..pat.len() - 1].contains('%') {
-                    let prefix = pat[..pat.len() - 1].to_string();
+                    let head = pat.strip_suffix('%').unwrap_or(pat);
                     if let Some(fc) = schema.get_column_position(cn) {
                         if matches!(col_types.get(fc), Some(ColumnType::Text)) {
                             // 🔴 前缀扫描只读段: 先把写缓冲刷成段，刚 INSERT /
                             // 刚提交的行才可见（另一条 LIKE 路径本来就有这一步）。
                             let _ = store.flush_buffer();
-                            if let Some(indices) = store.scan_row_indices_prefix(
-                                fc,
-                                prefix.as_bytes(),
-                                offset.saturating_add(limit),
-                            ) {
+                            // 🔴 0.18.8: a `_` in the head is one character — the
+                            // bytes before the first `_` narrow the scan, the
+                            // pattern decides (as above).
+                            let indices = match head.find('_') {
+                                None => store.scan_row_indices_prefix(
+                                    fc,
+                                    head.as_bytes(),
+                                    offset.saturating_add(limit),
+                                ),
+                                Some(at) => {
+                                    let lead = head.as_bytes()[..at].to_vec();
+                                    let pattern = pat.to_string();
+                                    Some(store.scan_row_indices_like(
+                                        fc,
+                                        &lead,
+                                        offset.saturating_add(limit),
+                                        &|s| like_match_esc(s, &pattern, None),
+                                    ))
+                                }
+                            };
+                            if let Some(indices) = indices {
                                 // 🔑 PERF: build a SelectColumnar result (zero per-
                                 // row Value allocation) instead of materializing
                                 // Vec<Vec<Value>>. For LIKE 'cust_1%' matching
@@ -3011,10 +3061,20 @@ impl QueryExecutor {
                         (Expr::Column(_), Expr::Literal(Value::Text(s))) => {
                             let pat = s.to_string();
                             if pat.ends_with('%') && !pat[..pat.len() - 1].contains('%') {
-                                let prefix = pat[..pat.len() - 1].to_string();
-                                Box::new(move |sv: Option<&str>| {
-                                    sv.map(|s| s.starts_with(&prefix)).unwrap_or(false)
-                                })
+                                let head = &pat[..pat.len() - 1];
+                                if head.contains('_') {
+                                    // 🔴 0.18.8: a `_` is one character — the prefix
+                                    // cannot stand for it; the pattern itself decides.
+                                    let pattern = pat.clone();
+                                    Box::new(move |sv: Option<&str>| {
+                                        sv.is_some_and(|s| like_match_esc(s, &pattern, None))
+                                    })
+                                } else {
+                                    let prefix = head.to_string();
+                                    Box::new(move |sv: Option<&str>| {
+                                        sv.is_some_and(|s| s.starts_with(&prefix))
+                                    })
+                                }
                             } else {
                                 return self.col_segment_general_scan(
                                     store,
@@ -3081,7 +3141,16 @@ impl QueryExecutor {
                         )
                     }
                 };
-                let scanned = store.scan_text_filtered(fc, out_positions, &*str_pred);
+                // 🔴 0.18.8: the limit is the scan's to keep — it stops at the
+                // `offset + limit`-th match, as the branches above do. It used
+                // to read the whole column first: `… LIKE 'ba_a%' LIMIT 5`
+                // cost a scan of the table.
+                let scanned = store.scan_text_filtered_limit(
+                    fc,
+                    out_positions,
+                    &*str_pred,
+                    offset.saturating_add(limit),
+                );
                 return Ok(scanned
                     .into_iter()
                     .skip(offset)

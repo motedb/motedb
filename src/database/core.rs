@@ -1346,7 +1346,18 @@ impl MoteDB {
                             ..
                         } => {
                             if committed(txn_id) {
-                                apply(*row_id, ts_of(old_data), None)?;
+                                // 🔴 0.18.8: a DELETE record names the row by
+                                // its composite key — the table id above the row
+                                // id — where every other record names the row
+                                // id. (An autocommit DELETE does so still; a log
+                                // written before the native record format did
+                                // for every DELETE, and this arm reads those.)
+                                // The loops below cut it down; this one handed
+                                // it to the index as it was, the entry of the
+                                // deleted row was never removed, and after a
+                                // reopen `query_timestamp_range` answered with a
+                                // row that is gone.
+                                apply(*row_id & 0xFFFFFFFF, ts_of(old_data), None)?;
                             }
                         }
                         WALRecord::DeleteRaw {
@@ -1359,7 +1370,9 @@ impl MoteDB {
                             if committed(txn_id) {
                                 let old_ts =
                                     decode_raw(table_name, raw_old).and_then(|r| ts_of(&r));
-                                apply(*row_id, old_ts, None)?;
+                                // The row is named by its composite key
+                                // here, see the `Delete` arm above.
+                                apply(*row_id & 0xFFFFFFFF, old_ts, None)?;
                             }
                         }
                         _ => {}

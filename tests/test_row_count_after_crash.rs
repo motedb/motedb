@@ -116,7 +116,18 @@ fn a_table_without_a_primary_key_counts_the_whole_table() {
     db.close().unwrap();
     child_that_crashes(root);
     let db = Database::open(root).unwrap();
-    assert_eq!(values(&db), vec![99, 1, 2, 30, 31]);
+    // 这张表没有 `id` 列: 0.18.8 起 `ORDER BY id` 在这里报错（见
+    // `test_order_by_unprojected_keys`）, 行本来就按写入的顺序回来。
+    let got: Vec<i64> = db
+        .query("SELECT v FROM g")
+        .unwrap()
+        .iter()
+        .map(|r| match &r[0] {
+            Value::Integer(v) => *v,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(got, vec![99, 1, 2, 30, 31]);
     assert_eq!(count(&db), 5);
     db.close().unwrap();
 }

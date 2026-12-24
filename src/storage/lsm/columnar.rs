@@ -1375,7 +1375,15 @@ impl TextSegment {
             bad.append(&mut own);
             bad.sort_unstable();
             bad.dedup();
-            finish_text_rows(&mut suspect, Some(&bad), num_rows)
+            // 🔴 0.18.8: `None` when no row is unreadable on its own account.
+            // A `Some` holding an empty list made every checked segment carry
+            // an all-zero bitmap — none of them was "clean", so none trusted
+            // its UTF-8, and every read of every text value checked it again.
+            finish_text_rows(
+                &mut suspect,
+                (!bad.is_empty()).then_some(bad.as_slice()),
+                num_rows,
+            )
         };
         let clean = unreadable.is_none();
         if let Some(bitmap) = &mut unreadable {
@@ -1418,6 +1426,21 @@ impl TextSegment {
         (self.null_bitmap.get(row_idx / 8) >> (row_idx % 8)) & 1 != 0
     }
 
+    /// 0.18.8: how many rows hold a value.
+    fn non_null_count(&self) -> usize {
+        let n = self.num_rows;
+        let full = n / 8;
+        let mut nulls = 0usize;
+        for b in 0..full {
+            nulls += self.null_bitmap.get(b).count_ones() as usize;
+        }
+        if !n.is_multiple_of(8) {
+            let last = self.null_bitmap.get(full) & ((1u8 << (n % 8)) - 1);
+            nulls += last.count_ones() as usize;
+        }
+        n - nulls
+    }
+
     /// Scan all non-null rows for those whose string starts with `prefix`.
     /// Returns row indices. This is the hot path for `WHERE col LIKE 'prefix%'`.
     ///
@@ -1427,20 +1450,28 @@ impl TextSegment {
     /// via unsafe when the layout is known) and does a direct byte compare
     /// against string_data without creating a &str. For 300K rows this cuts
     /// the scan from ~174ms to ~8ms.
+    ///
+    /// A NULL holds no bytes, so it matches no prefix — an empty one neither
+    /// (🔴 0.18.8: it used to match every row, NULLs included).
     pub fn prefix_match_indices(&self, prefix: &[u8]) -> Vec<usize> {
         let n = self.num_rows;
         let plen = prefix.len();
-        if plen == 0 || n == 0 {
-            return (0..n).collect();
+        if n == 0 {
+            return Vec::new();
+        }
+        if plen == 0 {
+            return (0..n).filter(|&i| !self.is_null(i)).collect();
         }
         let mut result = Vec::with_capacity(n / 4);
-        // Fast path: no nulls, contiguous offsets (the common case).
-        // offsets_data is [u32; num_rows+1], little-endian, contiguous.
-        // We read it as a raw byte slice and decode offsets inline.
+        // Fast path: contiguous offsets (the common case), read as a raw byte
+        // slice and decoded inline. offsets_data is [u32; num_rows+1],
+        // little-endian. A NULL is an empty string here (`end == start`), so
+        // a column with NULLs takes this road too (🔴 0.18.8: it went row by
+        // row); only rows whose offsets do not line up need the per-row reads.
         let off_bytes = self.offsets_data.as_bytes();
         let str_bytes = self.string_data.as_bytes();
         let has_nulls = self.has_any_null();
-        if !has_nulls && off_bytes.len() >= (n + 1) * 4 {
+        if off_bytes.len() >= (n + 1) * 4 && self.unreadable.is_none() {
             // Decode offset[i] and offset[i+1], compare string_data[off..off+plen].
             // Both offsets are read from the contiguous byte array — no slice()
             // calls, no bounds checks beyond the initial length guard.
@@ -1459,24 +1490,13 @@ impl TextSegment {
                     off_bytes[ob + 6],
                     off_bytes[ob + 7],
                 ]) as usize;
-                if end - start >= plen {
-                    // Direct byte compare against string_data, no &str creation.
-                    // '_' (0x5F) is the SQL LIKE single-char wildcard — matches
-                    // any byte. The common prefix has no '_', so the wildcard
-                    // branch is rarely taken (branch predictor friendly).
-                    let candidate = &str_bytes[start..start + plen];
-                    let matched = if !prefix.contains(&b'_') {
-                        candidate == prefix
-                    } else {
-                        // Wildcard prefix: byte-by-byte with _ as match-any.
-                        candidate
-                            .iter()
-                            .zip(prefix.iter())
-                            .all(|(&c, &p)| p == b'_' || p == c)
-                    };
-                    if matched {
-                        result.push(i);
-                    }
+                // Direct byte compare against string_data, no &str creation.
+                // A prefix is literal bytes. (🔴 0.18.8: a `_` in it used to
+                // be taken for any one BYTE here, and for the character `_`
+                // on every other prefix path — the callers now hand in a
+                // prefix only when the pattern holds no `_`.)
+                if end - start >= plen && &str_bytes[start..start + plen] == prefix {
+                    result.push(i);
                 }
             }
         } else {
@@ -1499,62 +1519,37 @@ impl TextSegment {
     pub fn prefix_count_matches(&self, prefix: &[u8]) -> usize {
         let n = self.num_rows;
         let plen = prefix.len();
-        if plen == 0 || n == 0 {
-            return n;
+        if n == 0 {
+            return 0;
+        }
+        if plen == 0 {
+            // 🔴 0.18.8: `LIKE '%'` counts the rows that hold a text; this
+            // used to answer with every row of the segment, NULLs included.
+            return self.non_null_count();
         }
         let mut count = 0usize;
         let off_bytes = self.offsets_data.as_bytes();
         let str_bytes = self.string_data.as_bytes();
         let has_nulls = self.has_any_null();
-        // 🚀 Hoist wildcard check out of the 2M-iteration loop.
-        let has_wildcard = prefix.contains(&b'_');
-        if !has_nulls && off_bytes.len() >= (n + 1) * 4 {
-            if !has_wildcard {
-                // 🚀 Fast path: no wildcard — direct memcmp (most common case).
-                for i in 0..n {
-                    let ob = i * 4;
-                    let start = u32::from_le_bytes([
-                        off_bytes[ob],
-                        off_bytes[ob + 1],
-                        off_bytes[ob + 2],
-                        off_bytes[ob + 3],
-                    ]) as usize;
-                    let end = u32::from_le_bytes([
-                        off_bytes[ob + 4],
-                        off_bytes[ob + 5],
-                        off_bytes[ob + 6],
-                        off_bytes[ob + 7],
-                    ]) as usize;
-                    if end - start >= plen && &str_bytes[start..start + plen] == prefix {
-                        count += 1;
-                    }
-                }
-            } else {
-                // Wildcard path: byte-by-byte with _ as match-any.
-                for i in 0..n {
-                    let ob = i * 4;
-                    let start = u32::from_le_bytes([
-                        off_bytes[ob],
-                        off_bytes[ob + 1],
-                        off_bytes[ob + 2],
-                        off_bytes[ob + 3],
-                    ]) as usize;
-                    let end = u32::from_le_bytes([
-                        off_bytes[ob + 4],
-                        off_bytes[ob + 5],
-                        off_bytes[ob + 6],
-                        off_bytes[ob + 7],
-                    ]) as usize;
-                    if end - start >= plen {
-                        let candidate = &str_bytes[start..start + plen];
-                        if candidate
-                            .iter()
-                            .zip(prefix.iter())
-                            .all(|(&c, &p)| p == b'_' || p == c)
-                        {
-                            count += 1;
-                        }
-                    }
+        // 🚀 Fast path: direct memcmp (a prefix is literal bytes, see
+        // prefix_match_indices).
+        if off_bytes.len() >= (n + 1) * 4 && self.unreadable.is_none() {
+            for i in 0..n {
+                let ob = i * 4;
+                let start = u32::from_le_bytes([
+                    off_bytes[ob],
+                    off_bytes[ob + 1],
+                    off_bytes[ob + 2],
+                    off_bytes[ob + 3],
+                ]) as usize;
+                let end = u32::from_le_bytes([
+                    off_bytes[ob + 4],
+                    off_bytes[ob + 5],
+                    off_bytes[ob + 6],
+                    off_bytes[ob + 7],
+                ]) as usize;
+                if end - start >= plen && &str_bytes[start..start + plen] == prefix {
+                    count += 1;
                 }
             }
         } else {
@@ -6580,6 +6575,36 @@ mod text_offset_tests {
         let (unreadable, values_read) = decoded(payload, 4, TextCheck::Offsets);
         assert!(unreadable.is_empty());
         assert_eq!(values_read[1], Some(vec![0xFF, 0xFE]));
+    }
+
+    /// 0.18.8: a column with nothing wrong in it trusts its UTF-8 once it has
+    /// been checked — it did not, because an empty list of bad rows still made
+    /// the segment carry an (all-zero) bitmap of unreadable rows.
+    #[test]
+    fn a_clean_text_segment_trusts_its_utf8() {
+        let values = [Some(&b"aa"[..]), Some(&b"cc"[..]), Some(&b"dd"[..])];
+        let payload = text_payload(&values);
+        let seg =
+            TextSegment::from_owned_in_parts(payload.clone(), 3, TextCheck::Utf8, &[]).unwrap();
+        assert!(seg.trust_utf8, "nothing is wrong with this column");
+        assert_eq!(seg.unreadable_rows(), 0);
+        assert!(!seg.has_any_null());
+        assert_eq!(seg.get_str(2), Some("dd"));
+        // A NULL among sound values changes nothing about that.
+        let values = [Some(&b"aa"[..]), None, Some(&b"dd"[..])];
+        let payload = text_payload(&values);
+        let seg = TextSegment::from_owned_in_parts(payload, 3, TextCheck::Utf8, &[]).unwrap();
+        assert!(seg.trust_utf8);
+        assert!(seg.has_any_null());
+        assert_eq!(seg.get_str(1), None);
+        // One row that is not UTF-8: the others still read, the whole is not trusted.
+        let values = [Some(&b"aa"[..]), Some(&[0xFF, 0xFE][..]), Some(&b"dd"[..])];
+        let payload = text_payload(&values);
+        let seg = TextSegment::from_owned_in_parts(payload, 3, TextCheck::Utf8, &[]).unwrap();
+        assert!(!seg.trust_utf8);
+        assert_eq!(seg.unreadable_rows(), 1);
+        assert_eq!(seg.get_str(0), Some("aa"));
+        assert_eq!(seg.get_str(1), None);
     }
 
     /// 不是 TEXT / BLOB 的变长列（向量、空间）有自己的布局, 读它的某些路径图省事从这个

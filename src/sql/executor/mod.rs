@@ -184,10 +184,60 @@ fn order_by_cmp(a: &Value, b: &Value) -> Ordering {
             if a_nan || b_nan {
                 nan_aware_cmp(f64::NAN, if b_nan { f64::NAN } else { 0.0 })
             } else {
-                a.partial_cmp(b).unwrap_or(Ordering::Equal)
+                // 🔴 0.18.8: values of two types that do not compare — a number
+                // and a text — used to compare Equal, which is no order at all
+                // (`ORDER BY COALESCE(a, 'x')` left its rows as they came).
+                a.partial_cmp(b).unwrap_or_else(|| type_order_cmp(a, b))
             }
         }
     }
+}
+
+/// Where a sort key of one type stands against a key of another when the two
+/// have no order of their own (`Value`'s `partial_cmp` is `None`): numbers,
+/// then text, then the rest, each kind in a fixed order — the way SQLite
+/// orders values of mixed types. A `BOOL` is the number it is.
+fn type_order_cmp(a: &Value, b: &Value) -> Ordering {
+    fn rank(v: &Value) -> u8 {
+        match v {
+            Value::Integer(_) | Value::Float(_) | Value::Bool(_) => 0,
+            Value::Timestamp(_) | Value::Date(_) => 1,
+            Value::Text(_) => 2,
+            Value::Blob(_) => 3,
+            Value::Vector(_) => 4,
+            Value::Tensor(_) => 5,
+            Value::Spatial(_) => 6,
+            Value::TextDoc(_) => 7,
+            Value::Null => 8,
+        }
+    }
+    match (a, b) {
+        (Value::Bool(x), other) | (other, Value::Bool(x)) => {
+            let as_number = Value::Integer(i64::from(*x));
+            let (x, y) = if matches!(a, Value::Bool(_)) {
+                (as_number, other.clone())
+            } else {
+                (other.clone(), as_number)
+            };
+            x.partial_cmp(&y).unwrap_or_else(|| rank(a).cmp(&rank(b)))
+        }
+        _ => rank(a).cmp(&rank(b)),
+    }
+}
+
+/// 🔴 0.18.8: where two non-NULL values stand in MIN / MAX — the order
+/// ORDER BY sorts by. Values of two types that do not compare (a number and a
+/// text) used to be passed over: the first one seen stayed for both (`MIN`,
+/// `MAX` of `5, 'k', -1` were both `'k'`), or every text was lost next to a
+/// number. Two floats that do not compare (a NaN) still have no order here.
+pub(crate) fn min_max_cmp(a: &Value, b: &Value) -> Ordering {
+    a.partial_cmp(b).unwrap_or_else(|| {
+        if matches!((a, b), (Value::Float(_), Value::Float(_))) {
+            Ordering::Equal
+        } else {
+            type_order_cmp(a, b)
+        }
+    })
 }
 
 /// ORDER BY 单个键的比较：NULL 的位置与值的方向相互独立。`nulls_first` 缺省
@@ -1987,6 +2037,20 @@ impl Ord for SortKey {
     }
 }
 
+/// The bytes of the UTF-8 character that starts with `lead`.
+#[inline]
+fn utf8_len(lead: u8) -> usize {
+    match lead {
+        0x00..=0x7F => 1,
+        0xC0..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        _ => 4,
+    }
+}
+
+/// `_` is one character and `%` any run of characters — counted in
+/// characters, as SQLite does. (🔴 0.18.8: they used to be counted in bytes,
+/// and a Chinese character takes three: `name LIKE '_明%'` matched nothing.)
 pub(crate) fn like_match_esc(text: &str, pattern: &str, esc: Option<char>) -> bool {
     let mut ti = 0;
     let mut pi = 0;
@@ -1994,24 +2058,39 @@ pub(crate) fn like_match_esc(text: &str, pattern: &str, esc: Option<char>) -> bo
     let mut star_ti = None;
     let pbytes = pattern.as_bytes();
     let tbytes = text.as_bytes();
-    let escb = esc.map(|c| c as u8);
+    // 🔴 0.18.8: the escape character is matched whole. It used to be cut
+    // down to its last byte, so one outside ASCII (`ESCAPE '§'`) escaped
+    // nothing and its first byte was taken for a character of the pattern.
+    let mut esc_buf = [0u8; 4];
+    let esc: Option<&[u8]> = match esc {
+        Some(c) => {
+            c.encode_utf8(&mut esc_buf);
+            Some(&esc_buf[..c.len_utf8()])
+        }
+        None => None,
+    };
     loop {
         if pi < pbytes.len() {
-            if let Some(e) = escb {
-                if pbytes[pi] == e {
-                    // escaped literal byte (must exist; dangling = literal esc)
-                    if pi + 1 >= pbytes.len() {
-                        return ti < tbytes.len() && tbytes[ti] == e && ti + 1 == tbytes.len();
+            if let Some(e) = esc {
+                if pbytes[pi..].starts_with(e) {
+                    // escaped literal character (must exist; dangling = literal esc)
+                    if pi + e.len() >= pbytes.len() {
+                        return tbytes[ti..] == *e;
                     }
-                    if ti < tbytes.len() && pbytes[pi + 1] == tbytes[ti] {
-                        pi += 2;
-                        ti += 1;
+                    let after = pi + e.len();
+                    let w = utf8_len(pbytes[after]);
+                    if ti + w <= tbytes.len()
+                        && after + w <= pbytes.len()
+                        && tbytes[ti..ti + w] == pbytes[after..after + w]
+                    {
+                        pi = after + w;
+                        ti += w;
                         continue;
                     } else if let (Some(spi), Some(sti)) = (star_pi, star_ti) {
                         if sti >= tbytes.len() {
                             return false;
                         }
-                        ti = sti + 1;
+                        ti = sti + utf8_len(tbytes[sti]);
                         star_ti = Some(ti);
                         pi = spi;
                         continue;
@@ -2029,7 +2108,11 @@ pub(crate) fn like_match_esc(text: &str, pattern: &str, esc: Option<char>) -> bo
                 star_ti = Some(ti);
             } else if ti < tbytes.len() && (pbytes[pi] == b'_' || pbytes[pi] == tbytes[ti]) {
                 pi += 1;
-                ti += 1;
+                ti += if pbytes[pi - 1] == b'_' {
+                    utf8_len(tbytes[ti])
+                } else {
+                    1
+                };
             } else if let (Some(spi), Some(sti)) = (star_pi, star_ti) {
                 // 🔑 回溯耗尽检查：star_ti 已到文本末尾意味着 % 已吞尽全部
                 // 文本仍无法让后续模式字符匹配 —— 再回溯只会 ti 无限增长，
@@ -2037,8 +2120,8 @@ pub(crate) fn like_match_esc(text: &str, pattern: &str, esc: Option<char>) -> bo
                 if sti >= tbytes.len() {
                     return false;
                 }
-                // backtrack: consume one more char for the %
-                let new_ti = sti + 1;
+                // backtrack: let the % take one more character
+                let new_ti = sti + utf8_len(tbytes[sti]);
                 ti = new_ti;
                 star_ti = Some(new_ti);
                 pi = spi;
@@ -2057,7 +2140,7 @@ pub(crate) fn like_match_esc(text: &str, pattern: &str, esc: Option<char>) -> bo
                 if sti >= tbytes.len() {
                     return false;
                 }
-                let new_ti = sti + 1;
+                let new_ti = sti + utf8_len(tbytes[sti]);
                 ti = new_ti;
                 star_ti = Some(new_ti);
                 pi = spi;
@@ -2192,6 +2275,57 @@ fn order_by_has_nondefault_nulls(order_by: Option<&[OrderByExpr]>) -> bool {
         obs.iter()
             .any(|ob| ob.nulls_first.is_some_and(|nf| nf != ob.asc))
     })
+}
+
+/// 🔴 0.18.8: the name an output column of the SELECT list goes by — `None`
+/// when the engine makes one up for an expression without an alias.
+fn select_item_output_name(item: &SelectColumn) -> Option<&str> {
+    match item {
+        SelectColumn::Column(n) => Some(n.as_str()),
+        SelectColumn::ColumnWithAlias(_, alias) => Some(alias.as_str()),
+        SelectColumn::Expr(_, Some(alias)) => Some(alias.as_str()),
+        _ => None,
+    }
+}
+
+/// Does a column named `name` find a column among `names` — the way the sort
+/// on the output rows looks it up (`order_by_projected_index`,
+/// `ExprEvaluator::eval`): by its full name, or by its bare name alone when
+/// it is not qualified. `a AS x` goes by `x` there: neither `a` nor `t.a`.
+fn names_carry(names: &[&str], name: &str) -> bool {
+    if name.contains('.') {
+        return names.contains(&name);
+    }
+    names
+        .iter()
+        .any(|c| *c == name || c.rsplit('.').next().unwrap_or(c) == name)
+}
+
+/// 🔴 0.18.8: does the SELECT list carry this ORDER BY key under a name the
+/// sort on the output rows can look up — a selected column or an alias, by
+/// the name it goes by, or a 1-based position? An expression is not carried:
+/// it is evaluated where its columns are.
+fn select_list_carries(items: &[SelectColumn], key: &Expr) -> bool {
+    match key {
+        Expr::Column(name) => {
+            let names: Vec<&str> = items.iter().filter_map(select_item_output_name).collect();
+            names_carry(&names, name)
+        }
+        Expr::Literal(Value::Integer(n)) => usize::try_from(*n)
+            .ok()
+            .and_then(|n| n.checked_sub(1))
+            .is_some_and(|i| i < items.len()),
+        _ => false,
+    }
+}
+
+/// 🔴 0.18.8: an expression every column of which is an output column of the
+/// SELECT list by name — the sort on the output rows can evaluate it.
+fn expr_is_over_output(expr: &Expr, items: &[SelectColumn]) -> bool {
+    let names: Vec<&str> = items.iter().filter_map(select_item_output_name).collect();
+    let mut refs = Vec::new();
+    QueryExecutor::collect_column_names_strict(expr, &mut refs)
+        && refs.iter().all(|r| names_carry(&names, r))
 }
 
 /// Compare two values for ORDER BY in the GROUP BY result path.
@@ -4676,20 +4810,35 @@ impl QueryExecutor {
             other => return Ok(other),
         };
         if let Some(order_by) = order_by {
-            // Resolve each ORDER BY key against the output columns (by name) or
-            // by ordinal (1-based). Build a comparator that handles NULLs.
-            let col_names: Vec<String> = columns.clone();
-            rows.sort_by(|a, b| {
-                for obe in order_by {
-                    let (av, bv) = self.resolve_order_key(&obe.expr, &col_names, a, b);
-                    let ord = order_by_cmp(&av, &bv);
-                    let ord = if obe.asc { ord } else { ord.reverse() };
-                    if ord != std::cmp::Ordering::Equal {
-                        return ord;
+            // 🔴 0.18.8: the order of a set operation is over its output
+            // columns. A key that named none of them — `ORDER BY nosuch`, an
+            // expression — was NULL on every row: dropped without a word; and
+            // an explicit NULLS FIRST / LAST was not honored. Every column a
+            // key names has to be an output column; the sort is the one every
+            // other SELECT ends with (names, ordinals, expressions over the
+            // output, NULLS FIRST / LAST).
+            let names: Vec<&str> = columns.iter().map(String::as_str).collect();
+            for clause in order_by {
+                if let Expr::Literal(Value::Integer(n)) = &clause.expr {
+                    let in_range = usize::try_from(*n)
+                        .ok()
+                        .and_then(|n| n.checked_sub(1))
+                        .is_some_and(|i| i < columns.len());
+                    if !in_range {
+                        return Err(MoteDBError::Query(format!(
+                            "ORDER BY {n}: the result has {} column(s)",
+                            columns.len()
+                        )));
                     }
                 }
-                std::cmp::Ordering::Equal
-            });
+                let mut refs = Vec::new();
+                if Self::collect_column_names_strict(&clause.expr, &mut refs) {
+                    if let Some(name) = refs.iter().find(|r| !names_carry(&names, r)).cloned() {
+                        return Err(MoteDBError::ColumnNotFound(name));
+                    }
+                }
+            }
+            StreamingQueryResult::apply_order_by_with_select(&mut rows, &columns, order_by, None)?;
         }
         if let Some(off) = offset {
             if off >= rows.len() {
@@ -4702,35 +4851,6 @@ impl QueryExecutor {
             rows.truncate(lim);
         }
         Ok(QueryResult::Select { columns, rows })
-    }
-
-    /// Resolve an ORDER BY key expression against output columns of a set op,
-    /// returning the (a_value, b_value) pair for two rows. Supports column-name
-    /// and ordinal (Literal Integer) references.
-    fn resolve_order_key<'a>(
-        &self,
-        expr: &crate::sql::ast::Expr,
-        col_names: &[String],
-        a: &'a [Value],
-        b: &'a [Value],
-    ) -> (Value, Value) {
-        use crate::sql::ast::Expr;
-        let idx = match expr {
-            Expr::Column(name) => col_names.iter().position(|c| c.eq_ignore_ascii_case(name)),
-            Expr::Literal(Value::Integer(i)) => {
-                // 1-based ordinal.
-                if *i >= 1 {
-                    Some((*i as usize) - 1)
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        };
-        match idx {
-            Some(i) if i < a.len() && i < b.len() => (a[i].clone(), b[i].clone()),
-            _ => (Value::Null, Value::Null),
-        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5326,11 +5446,20 @@ impl QueryExecutor {
                 debug_assert_eq!(n_full, n_out);
                 let order = n_full.min(n_out);
                 let mut idx: Vec<usize> = (0..order).collect();
-                // Key kind: Output(pos) | Full(pos)
+                // Key kind: Output(pos) | Full(pos) | Expr(keys)
                 enum KeyRef {
                     Output(usize),
                     Full(usize),
+                    Expr(usize),
                 }
+                // 🔴 0.18.8: an expression key — `ORDER BY id * -1`, `ORDER BY
+                // rn + 1` — was `Full(usize::MAX)`: NULL on every row, the key
+                // dropped without a word. It is evaluated here, per row: on
+                // the output columns when every column it names is one (an
+                // alias of a window function lives there alone), else on the
+                // full row.
+                let mut expr_keys: Vec<Vec<Value>> = Vec::new();
+                let out_names: Vec<&str> = final_cols.iter().map(String::as_str).collect();
                 // 🔴 round-22: nulls_first was DROPPED here — ORDER BY on a
                 // non-projected column ignored explicit NULLS FIRST/LAST
                 // (bare order_by_cmp is NULLs-first-always). Carry the flag
@@ -5356,25 +5485,53 @@ impl QueryExecutor {
                             Expr::Literal(Value::Integer(n)) if *n >= 1 => {
                                 KeyRef::Output((*n as usize).saturating_sub(1))
                             }
-                            _ => KeyRef::Full(usize::MAX),
+                            other => {
+                                let mut refs = Vec::new();
+                                let over_output =
+                                    Self::collect_column_names_strict(other, &mut refs)
+                                        && refs.iter().all(|r| names_carry(&out_names, r));
+                                let keys: Vec<Value> = (0..order)
+                                    .map(|i| {
+                                        if over_output {
+                                            let mut sql_row: crate::types::SqlRow =
+                                                std::collections::HashMap::with_capacity(
+                                                    final_cols.len(),
+                                                );
+                                            for (c, v) in final_cols.iter().zip(out_rows[i].iter())
+                                            {
+                                                sql_row.insert(c.clone(), v.clone());
+                                            }
+                                            ExprEvaluator::new()
+                                                .eval(other, &sql_row)
+                                                .unwrap_or(Value::Null)
+                                        } else {
+                                            Self::eval_expr_on_row(other, &full_rows[i], &schema)
+                                                .unwrap_or(Value::Null)
+                                        }
+                                    })
+                                    .collect();
+                                expr_keys.push(keys);
+                                KeyRef::Expr(expr_keys.len() - 1)
+                            }
                         };
                         (k, oe.asc, oe.nulls_first)
                     })
                     .collect();
                 idx.sort_by(|&a, &b| {
                     for &(ref k, asc, nulls_first) in &plan {
-                        let av = match k {
-                            KeyRef::Output(p) => {
-                                out_rows[a].get(*p).cloned().unwrap_or(Value::Null)
+                        let at = |i: usize| -> Value {
+                            match k {
+                                KeyRef::Output(p) => {
+                                    out_rows[i].get(*p).cloned().unwrap_or(Value::Null)
+                                }
+                                KeyRef::Full(p) => {
+                                    full_rows[i].get(*p).cloned().unwrap_or(Value::Null)
+                                }
+                                KeyRef::Expr(e) => expr_keys[*e][i].clone(),
                             }
-                            KeyRef::Full(p) => full_rows[a].get(*p).cloned().unwrap_or(Value::Null),
                         };
-                        let bv = match k {
-                            KeyRef::Output(p) => {
-                                out_rows[b].get(*p).cloned().unwrap_or(Value::Null)
-                            }
-                            KeyRef::Full(p) => full_rows[b].get(*p).cloned().unwrap_or(Value::Null),
-                        };
+                        let av = at(a);
+                        let bv = at(b);
                         let nulls_first_effective = nulls_first.unwrap_or(asc);
                         let rank = |v: &Value| -> i8 {
                             if matches!(v, Value::Null) {
@@ -6843,7 +7000,10 @@ impl QueryExecutor {
         }
         let expanded_storage = self.expand_stars(stmt)?;
         let stmt = expanded_storage.as_ref().unwrap_or(stmt);
+        let alias_storage = self.resolve_order_by_aliases(stmt);
+        let stmt = alias_storage.as_ref().unwrap_or(stmt);
         Self::check_group_by_ordinals(stmt)?;
+        self.check_order_by_ordinals(stmt)?;
         let hoisted_storage = Self::hoist_group_by_keys(stmt);
         let (stmt, n_hidden) = match &hoisted_storage {
             Some((hoisted, n)) => (hoisted, *n),
@@ -6917,6 +7077,16 @@ impl QueryExecutor {
                 Self::validate_where_columns(wc, &schema)?;
             }
         }
+        // 🔴 0.18.8: a column in ORDER BY that is neither an output column of the
+        // SELECT list nor a column of the table was a NULL on every row — the
+        // key was dropped without a word and the rows were ordered by the
+        // other keys alone (`ORDER BY nosuch DESC, id`).
+        if let Some(TableRef::Table { name, .. }) = &stmt.from {
+            if !MATERIALIZED_CTES.with(|m| m.borrow().contains_key(name)) {
+                let schema = self.db.get_table_schema(name)?;
+                Self::validate_order_by_columns(stmt, &schema)?;
+            }
+        }
         // 🔓 v2 CTE: a single-table FROM naming a materialized CTE must take
         // the generic materialized path — the columnar/optimizer fast paths
         // below resolve names against real storage only.
@@ -6958,6 +7128,25 @@ impl QueryExecutor {
         if stmt.latest_by.is_some() {
             return self.materialize_as_streaming(stmt);
         }
+        // 🔑 Window functions: route to specialized executor. Detection must
+        // cover windows NESTED in expressions (`SUM(v) OVER () + 1`) — v1 only
+        // matched top-level window columns, so nested ones evaluated to
+        // silent NULLs on the generic path.
+        // 🔴 0.18.8: before the NULLS FIRST / LAST sort below. That block ran
+        // the statement without its windows — `SELECT … ROW_NUMBER() OVER (…) …
+        // ORDER BY x DESC NULLS FIRST` failed with "Window functions must be
+        // evaluated by executor" — while this executor orders by the full row
+        // and honors the clause.
+        let has_window = stmt.columns.iter().any(|c| match c {
+            crate::sql::ast::SelectColumn::Expr(e, _) => Self::expr_contains_window(e),
+            _ => false,
+        }) || stmt
+            .order_by
+            .as_ref()
+            .is_some_and(|ob| ob.iter().any(|o| Self::expr_contains_window(&o.expr)));
+        if has_window {
+            return self.execute_window_query(stmt);
+        }
         // 🔑 Explicit NULLS FIRST/LAST that differs from the dialect default
         // must be sorted by apply_order_by (the only comparator honoring the
         // flag). Run the general path and POST-SORT its result — internal
@@ -6976,6 +7165,15 @@ impl QueryExecutor {
             let mut inner_stmt = stmt.clone();
             let off = inner_stmt.offset.take();
             let lim = inner_stmt.limit.take();
+            // 🔴 0.18.8: the sort below sees the output columns only. A key the
+            // SELECT list does not carry — `ORDER BY a ASC NULLS LAST, id` with
+            // `a` not selected — was NULL on every row, and the rows were
+            // ordered by the other keys alone: in table order with one key
+            // left, on a plain table, a join and a derived table alike, and
+            // LIMIT / OFFSET then cut the wrong rows. Such a key is handed in
+            // as a hidden output column of the inner statement and cut off
+            // again below.
+            let carried = self.carry_unselected_order_keys(&mut inner_stmt);
             let inner = self.materialize_as_streaming(&inner_stmt)?;
             let QueryResult::Select {
                 columns: mut cols,
@@ -6985,13 +7183,18 @@ impl QueryExecutor {
                 unreachable!("materialize_as_streaming always yields Select");
             };
             if let Some(ob) = &stmt.order_by {
+                let clauses = Self::order_by_pointing_at_carried(ob, &carried);
                 StreamingQueryResult::apply_order_by_with_select(
                     &mut rows,
                     &cols,
-                    ob,
-                    Some(&stmt.columns),
+                    &clauses,
+                    Some(&inner_stmt.columns),
                 )?;
             }
+            // The columns `carry_unselected_order_keys` appended — a key that
+            // points at an item the list had already added none.
+            let hidden = inner_stmt.columns.len() - stmt.columns.len();
+            strip_hidden_columns(&mut cols, &mut rows, hidden);
             if let Some(off) = off {
                 let off = off.min(rows.len());
                 rows.drain(..off);
@@ -7004,20 +7207,6 @@ impl QueryExecutor {
                 columns: cols,
                 rows,
             });
-        }
-        // 🔑 Window functions: route to specialized executor. Detection must
-        // cover windows NESTED in expressions (`SUM(v) OVER () + 1`) — v1 only
-        // matched top-level window columns, so nested ones evaluated to
-        // silent NULLs on the generic path.
-        let has_window = stmt.columns.iter().any(|c| match c {
-            crate::sql::ast::SelectColumn::Expr(e, _) => Self::expr_contains_window(e),
-            _ => false,
-        }) || stmt
-            .order_by
-            .as_ref()
-            .is_some_and(|ob| ob.iter().any(|o| Self::expr_contains_window(&o.expr)));
-        if has_window {
-            return self.execute_window_query(stmt);
         }
 
         // 🚀 Pre-resolve scalar/IN subqueries in WHERE/HAVING BEFORE any routing.
@@ -12743,6 +12932,273 @@ impl QueryExecutor {
     /// legally reference OUTER-query columns absent from this schema.
     /// Single-table statements only — JOIN merged schemas are built deep
     /// inside the join executor and are exempt.
+    /// 🔴 0.18.8: an expression in ORDER BY may name an output column of the
+    /// SELECT list by its alias — `SELECT id, a AS x FROM t ORDER BY x + 1`.
+    /// Only the second sort of an explicit NULLS FIRST / LAST clause looked
+    /// at the output columns; every other path evaluated the key on the
+    /// table's row, where `x` is nothing: NULL on every row, and the rows
+    /// came back as they came, with no word. The alias is replaced by the
+    /// column it names here, once, before any path sees the statement. A
+    /// name that is a column of the FROM stays that column, as in SQLite;
+    /// so does an alias of an expression, which the sort on the output rows
+    /// resolves by itself.
+    fn resolve_order_by_aliases(&self, stmt: &SelectStmt) -> Option<SelectStmt> {
+        let order_by = stmt.order_by.as_ref()?;
+        // An alias of an aggregate or of a window function is not touched:
+        // those ORDER BY keys are evaluated over the grouped or the windowed
+        // rows, where it is the alias that resolves.
+        let aliases: Vec<(&str, Expr)> = stmt
+            .columns
+            .iter()
+            .filter_map(|item| match item {
+                SelectColumn::ColumnWithAlias(column, alias) => {
+                    Some((alias.as_str(), Expr::Column(column.clone())))
+                }
+                SelectColumn::Expr(expr, Some(alias))
+                    if !Self::is_aggregate_expr(expr) && !Self::expr_contains_window(expr) =>
+                {
+                    Some((alias.as_str(), expr.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        if aliases.is_empty() {
+            return None;
+        }
+        let names_alias = |expr: &Expr| {
+            let mut refs = Vec::new();
+            Self::collect_column_names_strict(expr, &mut refs)
+                && refs
+                    .iter()
+                    .any(|r| !r.contains('.') && aliases.iter().any(|(alias, _)| alias == r))
+        };
+        if !order_by
+            .iter()
+            .any(|clause| !matches!(clause.expr, Expr::Column(_)) && names_alias(&clause.expr))
+        {
+            return None;
+        }
+        let from = stmt.from.as_ref();
+        let mut out = stmt.clone();
+        for clause in out.order_by.as_mut()?.iter_mut() {
+            if matches!(clause.expr, Expr::Column(_)) {
+                continue;
+            }
+            let replaced = compound::rewrite_expr(&clause.expr, &|node| match node {
+                Expr::Column(name) if !name.contains('.') => {
+                    let (alias, aliased) =
+                        aliases.iter().find(|(alias, _)| *alias == name.as_str())?;
+                    if Self::from_has_column(&self.db, from, alias) {
+                        return None;
+                    }
+                    Some((*aliased).clone())
+                }
+                _ => None,
+            });
+            if let Some(expr) = replaced {
+                clause.expr = expr;
+            }
+        }
+        Some(out)
+    }
+
+    /// Is `name` a column the FROM clause provides? `true` when that cannot
+    /// be told — such a FROM is left alone.
+    fn from_has_column(db: &MoteDB, from: Option<&TableRef>, name: &str) -> bool {
+        let mut names = Vec::new();
+        if !Self::collect_from_columns(db, from, &mut names) {
+            return true;
+        }
+        names.iter().any(|n| n == name)
+    }
+
+    /// The columns a FROM clause provides, by bare name, appended to `out`.
+    /// `false` when the list cannot be told without running the FROM.
+    fn collect_from_columns(db: &MoteDB, from: Option<&TableRef>, out: &mut Vec<String>) -> bool {
+        let bare = |s: &str| s.rsplit('.').next().unwrap_or(s).to_string();
+        match from {
+            None => true,
+            Some(TableRef::Table { name, .. }) => match db.get_table_schema(name) {
+                Ok(schema) => {
+                    out.extend(schema.columns.iter().map(|c| bare(&c.name)));
+                    true
+                }
+                Err(_) => false,
+            },
+            Some(TableRef::Join { left, right, .. }) => {
+                Self::collect_from_columns(db, Some(left), out)
+                    & Self::collect_from_columns(db, Some(right), out)
+            }
+            Some(TableRef::Subquery { query, .. }) => match query.as_ref() {
+                crate::sql::ast::Statement::Select { stmt, .. } => {
+                    stmt.columns.iter().all(|item| {
+                        match item {
+                            SelectColumn::Column(n) => {
+                                out.push(bare(n));
+                                true
+                            }
+                            // A derived table's column goes by its alias alone.
+                            SelectColumn::ColumnWithAlias(_, alias) => {
+                                out.push(alias.clone());
+                                true
+                            }
+                            SelectColumn::Expr(_, Some(alias)) => {
+                                out.push(alias.clone());
+                                true
+                            }
+                            SelectColumn::Expr(_, None) => true,
+                            SelectColumn::Star | SelectColumn::QualifiedStar(_) => {
+                                Self::collect_from_columns(db, stmt.from.as_ref(), out)
+                            }
+                        }
+                    })
+                }
+                _ => false,
+            },
+            Some(TableRef::TableFn { .. }) => false,
+        }
+    }
+
+    /// 🔴 0.18.8: every column an ORDER BY key names is an output column of the
+    /// SELECT list (a selected column, an alias) or a column of the table.
+    /// A name that is neither — in a bare key or inside an expression — was
+    /// NULL on every row and the key was dropped without a word. Single-table
+    /// statements only, like `validate_where_columns`. A key holding a
+    /// subquery or a window function is not judged here.
+    fn validate_order_by_columns(stmt: &SelectStmt, schema: &TableSchema) -> Result<()> {
+        let Some(order_by) = stmt.order_by.as_ref() else {
+            return Ok(());
+        };
+        // A text search answers with a score of its own: `… WHERE MATCH(body,
+        // 'x') ORDER BY score` names a column the table does not have.
+        if stmt
+            .where_clause
+            .as_ref()
+            .is_some_and(|wc| Self::expr_any(wc, &|e| matches!(e, Expr::Match { .. })))
+        {
+            return Ok(());
+        }
+        for clause in order_by {
+            // An aggregate or a window function is judged where it runs, over
+            // the grouped or the windowed rows.
+            if Self::is_aggregate_expr(&clause.expr) || Self::expr_contains_window(&clause.expr) {
+                continue;
+            }
+            let mut refs = Vec::new();
+            if !Self::collect_column_names_strict(&clause.expr, &mut refs) {
+                continue;
+            }
+            for name in refs {
+                // `COUNT(*)` carries its star as a column named `*`.
+                if name == "*" {
+                    continue;
+                }
+                if !select_list_carries(&stmt.columns, &Expr::Column(name.clone()))
+                    && !Self::where_column_resolves(&name, schema)
+                {
+                    return Err(MoteDBError::ColumnNotFound(name));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 🔴 0.18.8: the ORDER BY keys the SELECT list does not carry, appended to
+    /// it as hidden output columns (all named `__mote_order_key_<n>`). Returns,
+    /// per key, the output column that holds it — `None` for a key the list
+    /// already carries.
+    ///
+    /// `SELECT *` / `t.*` carry every column of a single-table FROM: such a key
+    /// is looked up in the table's schema here, so `SELECT * … ORDER BY ts DESC
+    /// NULLS LAST LIMIT n` keeps the path it had. With DISTINCT the order is
+    /// over the output, as before: a hidden column would keep rows apart that
+    /// differ in it alone.
+    fn carry_unselected_order_keys(&self, stmt: &mut SelectStmt) -> Vec<Option<usize>> {
+        let Some(order_by) = stmt.order_by.clone() else {
+            return Vec::new();
+        };
+        if stmt.distinct {
+            return vec![None; order_by.len()];
+        }
+        let items = stmt.columns.clone();
+        let star_schema = items
+            .iter()
+            .any(|c| matches!(c, SelectColumn::Star | SelectColumn::QualifiedStar(_)))
+            .then(|| match stmt.from.as_ref() {
+                Some(TableRef::Table { name, .. })
+                    if !MATERIALIZED_CTES.with(|m| m.borrow().contains_key(name)) =>
+                {
+                    self.db.get_table_schema(name).ok()
+                }
+                _ => None,
+            })
+            .flatten();
+        let mut carried = Vec::with_capacity(order_by.len());
+        for clause in &order_by {
+            let in_star = match (&clause.expr, &star_schema) {
+                (Expr::Column(name), Some(schema)) => schema
+                    .get_column_position(name.rsplit('.').next().unwrap_or(name))
+                    .is_some(),
+                _ => false,
+            };
+            if select_list_carries(&items, &clause.expr) || in_star {
+                carried.push(None);
+                continue;
+            }
+            // The list carries the key's column under another name
+            // (`SELECT c.k AS kk … ORDER BY c.k`): that item is the key. A
+            // hidden copy of the column went wrong on a join — see
+            // `join_named_column`.
+            if let Expr::Column(name) = &clause.expr {
+                let at = items.iter().position(
+                    |c| matches!(c, SelectColumn::ColumnWithAlias(column, _) if column == name),
+                );
+                if let Some(at) = at {
+                    carried.push(Some(at));
+                    continue;
+                }
+            }
+            // An expression over output columns alone — an alias of the list
+            // among them — is evaluated on the output rows by the sort itself.
+            if expr_is_over_output(&clause.expr, &items) {
+                carried.push(None);
+                continue;
+            }
+            let at = stmt.columns.len();
+            let hidden_name = format!("__mote_order_key_{at}");
+            match &clause.expr {
+                Expr::Column(name) => stmt
+                    .columns
+                    .push(SelectColumn::ColumnWithAlias(name.clone(), hidden_name)),
+                other => stmt
+                    .columns
+                    .push(SelectColumn::Expr(other.clone(), Some(hidden_name))),
+            }
+            carried.push(Some(at));
+        }
+        carried
+    }
+
+    /// The ORDER BY clauses with every key `carry_unselected_order_keys` took
+    /// along replaced by the position of its hidden output column.
+    fn order_by_pointing_at_carried(
+        order_by: &[OrderByExpr],
+        carried: &[Option<usize>],
+    ) -> Vec<OrderByExpr> {
+        order_by
+            .iter()
+            .zip(carried)
+            .map(|(clause, at)| match at {
+                Some(i) => OrderByExpr {
+                    expr: Expr::Literal(Value::Integer(*i as i64 + 1)),
+                    asc: clause.asc,
+                    nulls_first: clause.nulls_first,
+                },
+                None => clause.clone(),
+            })
+            .collect()
+    }
+
     fn validate_where_columns(expr: &Expr, schema: &TableSchema) -> Result<()> {
         match expr {
             Expr::Column(name) => {
@@ -14832,6 +15288,66 @@ impl QueryExecutor {
         Ok(())
     }
 
+    /// 🔴 0.18.8: `ORDER BY <序号>` has to point at an item of the SELECT
+    /// list. One out of range (`ORDER BY 3` of two columns, `ORDER BY 0`) was
+    /// a constant on every row — the key dropped without a word, where
+    /// SQLite refuses the statement.
+    fn check_order_by_ordinals(&self, stmt: &SelectStmt) -> Result<()> {
+        // The width of the output. A `*` counts its table's columns; with a
+        // FROM that is not one table it cannot be told here.
+        let table = match stmt.from.as_ref() {
+            Some(TableRef::Table { name, .. }) => {
+                if MATERIALIZED_CTES.with(|m| m.borrow().contains_key(name)) {
+                    None
+                } else {
+                    self.db.get_table_schema(name).ok()
+                }
+            }
+            _ => None,
+        };
+        let mut width = 0usize;
+        for item in &stmt.columns {
+            match item {
+                SelectColumn::Star => {
+                    let Some(schema) = table.as_ref() else {
+                        return Ok(());
+                    };
+                    width += schema.columns.len();
+                }
+                SelectColumn::QualifiedStar(q) => {
+                    let Some(schema) = table.as_ref() else {
+                        return Ok(());
+                    };
+                    let matches = match stmt.from.as_ref() {
+                        Some(TableRef::Table { name, alias }) => {
+                            alias.as_deref() == Some(q.as_str()) || name == q
+                        }
+                        _ => false,
+                    };
+                    if !matches {
+                        return Ok(());
+                    }
+                    width += schema.columns.len();
+                }
+                _ => width += 1,
+            }
+        }
+        for clause in stmt.order_by.iter().flatten() {
+            if let Expr::Literal(Value::Integer(n)) = &clause.expr {
+                let in_range = usize::try_from(*n)
+                    .ok()
+                    .and_then(|n| n.checked_sub(1))
+                    .is_some_and(|i| i < width);
+                if !in_range {
+                    return Err(MoteDBError::Query(format!(
+                        "ORDER BY {n}: the SELECT list has {width} item(s)"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn execute_select_internal(&self, stmt: &SelectStmt) -> Result<QueryResult> {
         // 限定名规范化（表名 → 别名; 见 normalize_qualifiers）。子查询 / 派生表 / CTE
         // 的 SELECT 从这里进来，顶层的语句在 execute_select_streaming_ref 里已经做过
@@ -14847,7 +15363,10 @@ impl QueryExecutor {
         }
         let expanded_storage = self.expand_stars(stmt)?;
         let stmt = expanded_storage.as_ref().unwrap_or(stmt);
+        let alias_storage = self.resolve_order_by_aliases(stmt);
+        let stmt = alias_storage.as_ref().unwrap_or(stmt);
         Self::check_group_by_ordinals(stmt)?;
+        self.check_order_by_ordinals(stmt)?;
         let hoisted_storage = Self::hoist_group_by_keys(stmt);
         let (stmt, n_hidden) = match &hoisted_storage {
             Some((hoisted, n)) => (hoisted, *n),
@@ -15044,6 +15563,16 @@ impl QueryExecutor {
             if !MATERIALIZED_CTES.with(|m| m.borrow().contains_key(name)) {
                 let schema = self.db.get_table_schema(name)?;
                 Self::validate_where_columns(wc, &schema)?;
+            }
+        }
+        // 🔴 0.18.8: a column in ORDER BY that is neither an output column of the
+        // SELECT list nor a column of the table was a NULL on every row — the
+        // key was dropped without a word and the rows were ordered by the
+        // other keys alone (`ORDER BY nosuch DESC, id`).
+        if let Some(TableRef::Table { name, .. }) = &stmt.from {
+            if !MATERIALIZED_CTES.with(|m| m.borrow().contains_key(name)) {
+                let schema = self.db.get_table_schema(name)?;
+                Self::validate_order_by_columns(stmt, &schema)?;
             }
         }
 
@@ -20075,13 +20604,21 @@ impl QueryExecutor {
                     }
                     "MIN" => {
                         self.has_value = true;
-                        if self.min_val.is_none() || val < self.min_val.as_ref().unwrap() {
+                        if self
+                            .min_val
+                            .as_ref()
+                            .is_none_or(|m| min_max_cmp(val, m) == Ordering::Less)
+                        {
                             self.min_val = Some(val.clone());
                         }
                     }
                     "MAX" => {
                         self.has_value = true;
-                        if self.max_val.is_none() || val > self.max_val.as_ref().unwrap() {
+                        if self
+                            .max_val
+                            .as_ref()
+                            .is_none_or(|m| min_max_cmp(val, m) == Ordering::Greater)
+                        {
                             self.max_val = Some(val.clone());
                         }
                     }
@@ -21430,7 +21967,7 @@ impl QueryExecutor {
                             min_val = Some(match min_val {
                                 None => val.clone(),
                                 Some(current) => {
-                                    if val.partial_cmp(&current) == Some(std::cmp::Ordering::Less) {
+                                    if min_max_cmp(val, &current) == std::cmp::Ordering::Less {
                                         val.clone()
                                     } else {
                                         current
@@ -21463,9 +22000,7 @@ impl QueryExecutor {
                             max_val = Some(match max_val {
                                 None => val.clone(),
                                 Some(current) => {
-                                    if val.partial_cmp(&current)
-                                        == Some(std::cmp::Ordering::Greater)
-                                    {
+                                    if min_max_cmp(val, &current) == std::cmp::Ordering::Greater {
                                         val.clone()
                                     } else {
                                         current

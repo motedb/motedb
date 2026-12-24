@@ -6,7 +6,7 @@ use super::*;
 ///   SUM: 整数输入按 i64 精确累加 → Integer（溢出才落到 f64）; 出现过
 ///        Float 输入 → Float; 没有非空值 → NULL
 ///   AVG: Float(和 / 非空值个数)
-///   MIN / MAX: 按语义层比较（`semantics::compare`），保留列的值类型
+///   MIN / MAX: 按 ORDER BY 的顺序比较（`min_max_cmp`），保留列的值类型
 ///        （TEXT / DATE / TIMESTAMP / BOOLEAN）
 /// DATE / TIMESTAMP / BOOLEAN 按其底层数值参与 SUM; TEXT 等非数值计为
 /// 0，但计入非空值个数。新增 `Value` 变体必须在此归类（无通配臂）。
@@ -70,7 +70,6 @@ impl ValueAgg {
 
     /// 折叠一个非缺失值。
     pub(super) fn add(&mut self, v: &Value) {
-        use crate::sql::semantics::{compare, Cmp3, OrdOp};
         match v {
             Value::Null => return,
             Value::Integer(x) => self.add_int(*x),
@@ -89,17 +88,19 @@ impl ValueAgg {
             | Value::TextDoc(_) => {}
         }
         self.nn += 1;
+        // 🔴 0.18.8: by the order of ORDER BY (`min_max_cmp`) — values of two
+        // types that do not compare used to be passed over.
         if self
             .min
             .as_ref()
-            .is_none_or(|m| compare(v, m, OrdOp::Lt) == Cmp3::True)
+            .is_none_or(|m| min_max_cmp(v, m) == std::cmp::Ordering::Less)
         {
             self.min = Some(v.clone());
         }
         if self
             .max
             .as_ref()
-            .is_none_or(|m| compare(v, m, OrdOp::Gt) == Cmp3::True)
+            .is_none_or(|m| min_max_cmp(v, m) == std::cmp::Ordering::Greater)
         {
             self.max = Some(v.clone());
         }
@@ -372,13 +373,30 @@ impl QueryExecutor {
                                 })
                                 .unwrap_or(false)
                         {
-                            let prefix = &pat[..pat.len() - 1];
                             let pos = schema.get_column_position(cn).unwrap();
                             let _ = store.flush_buffer();
-                            // 🚀 Use count_prefix_matches (zero allocation)
-                            // instead of scan_row_indices_prefix which builds
-                            // a Vec just to read .len().
-                            count = store.count_prefix_matches(pos, prefix.as_bytes()) as i64;
+                            let head = pat.strip_suffix('%').unwrap_or(pat);
+                            // 🔴 0.18.8: a `_` in the head is one character, which
+                            // no prefix stands for. The bytes before the first `_`
+                            // narrow the scan; the pattern decides on each of those
+                            // rows.
+                            match head.find('_') {
+                                None => {
+                                    // 🚀 Use count_prefix_matches (zero allocation)
+                                    // instead of scan_row_indices_prefix which
+                                    // builds a Vec just to read .len().
+                                    count = store.count_prefix_matches(pos, head.as_bytes()) as i64;
+                                }
+                                Some(at) => {
+                                    let lead = head.as_bytes()[..at].to_vec();
+                                    let pattern = pat.to_string();
+                                    count = store
+                                        .scan_row_indices_like(pos, &lead, usize::MAX, &|s| {
+                                            like_match_esc(s, &pattern, None)
+                                        })
+                                        .len() as i64;
+                                }
+                            }
                         } else {
                             return Ok(None);
                         }

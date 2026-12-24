@@ -2937,6 +2937,64 @@ impl ColSegmentStore {
         }))
     }
 
+    /// 🔴 0.18.8: the rows a LIKE pattern matches, among the rows whose text in
+    /// `filter_col` starts with `lead` — the literal bytes before the pattern's
+    /// first `_` (none when the pattern starts with it). The lead narrows and
+    /// `keep` decides on the text, in one pass: the scan stops at the `limit`-th
+    /// match. Key order, newest version of each key only, tombstones suppressed
+    /// — the selection of `scan_row_indices_prefix`.
+    pub fn scan_row_indices_like(
+        &self,
+        filter_col: usize,
+        lead: &[u8],
+        limit: usize,
+        keep: &dyn Fn(&str) -> bool,
+    ) -> Vec<(usize, usize)> {
+        let segs = self.segments_snapshot();
+        let llen = lead.len();
+        // The text of row `i` of `t` starts with the lead and `keep` takes it.
+        let hit = |t: &crate::storage::lsm::columnar::TextSegment, i: usize| {
+            t.get_str(i)
+                .is_some_and(|s| s.len() >= llen && &s.as_bytes()[..llen] == lead && keep(s))
+        };
+        // 单段、且段里不会有同一个 key 的多个版本: 逐行扫到取满为止（见
+        // scan_row_indices_prefix）。
+        if segs.len() == 1 && !self.may_have_duplicate_keys() {
+            let seg = &segs[0];
+            let mut indices: Vec<(usize, usize)> = Vec::new();
+            let ftext = match seg.read_text_cached(filter_col) {
+                Some(t) => t,
+                None => return indices,
+            };
+            let has_deletions = seg.sst.row_map.has_any_deleted();
+            for i in 0..seg.sst.num_rows {
+                if has_deletions && seg.sst.row_map.is_deleted(i) {
+                    continue;
+                }
+                if hit(&ftext, i) {
+                    indices.push((0, i));
+                    if indices.len() >= limit {
+                        break;
+                    }
+                }
+            }
+            return indices;
+        }
+        let mut cur: Option<(usize, Option<crate::storage::lsm::columnar::TextSegment>)> = None;
+        self.select_doc_order_positions(&segs, limit, &mut |s, i| {
+            let seg = &segs[s];
+            if cur.as_ref().is_none_or(|(cs, _)| *cs != s) {
+                cur = Some((s, seg.read_text_cached(filter_col)));
+            }
+            if seg.sst.row_map.is_deleted(i) {
+                return false;
+            }
+            cur.as_ref()
+                .and_then(|(_, t)| t.as_ref())
+                .is_some_and(|t| hit(t, i))
+        })
+    }
+
     /// Legacy single-segment variant — kept for backward compat.
     pub fn scan_row_indices_prefix_single(
         &self,

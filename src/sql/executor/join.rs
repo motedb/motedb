@@ -1,6 +1,29 @@
 //! JOIN 执行簇：multi-way/positional/hash/expr-key join + 左右全外连接。
 use super::*;
 
+/// The column of a joined row that a SELECT item names; `combined` holds every
+/// column as `table.column`, `taken` the ones items before this one took.
+/// 🔴 0.18.8: a qualified name names one column, and selecting it twice is
+/// fine (`SELECT c.k AS a, c.k AS b`). The second item used to find its column
+/// "taken" and settle for a column of the other table with the same bare name
+/// (`b.k` for `c.k`), or fail with "Column not found" where there was none
+/// (`SELECT c.v AS a, c.v AS b`). A bare name still takes the first column no
+/// item before it took.
+fn join_named_column(
+    combined: &[String],
+    taken: &std::collections::HashSet<usize>,
+    name: &str,
+) -> Option<usize> {
+    combined.iter().position(|c| c == name).or_else(|| {
+        let bare = name.rsplit('.').next().unwrap_or(name);
+        combined
+            .iter()
+            .enumerate()
+            .find(|(i, c)| !taken.contains(i) && c.rsplit('.').next().unwrap_or(c) == bare)
+            .map(|(i, _)| i)
+    })
+}
+
 /// 两表 JOIN 快路径的 ORDER BY 键 —— 都在合并行（两表全列、列名带表前缀）上取值。
 #[derive(Clone)]
 enum JoinOrderKey {
@@ -126,24 +149,9 @@ impl QueryExecutor {
                     SelectColumn::Column(name) => {
                         let bare = name.rsplit('.').next().unwrap_or(name);
                         // 🔑 combined_cols are table-qualified ("a.name", "b.val").
-                        // 1) Try exact match (qualified or bare exact).
-                        // 2) Fall back to bare-suffix match, skipping already-claimed.
-                        let pos = combined_cols
-                            .iter()
-                            .enumerate()
-                            .find(|(i, c)| !claimed.contains(i) && (*c == bare || *c == name))
-                            .map(|(i, _)| i)
-                            .or_else(|| {
-                                combined_cols
-                                    .iter()
-                                    .enumerate()
-                                    .find(|(i, c)| {
-                                        !claimed.contains(i)
-                                            && c.rsplit('.').next().unwrap_or(c) == bare
-                                    })
-                                    .map(|(i, _)| i)
-                            });
-                        if let Some(p) = pos {
+                        // A qualified name is that column; a bare one the first
+                        // not taken yet (see `join_named_column`).
+                        if let Some(p) = join_named_column(combined_cols, &claimed, name) {
                             claimed.insert(p);
                             col_indices.push(Some(p));
                             // JOIN 的约定: 列按列名输出、不带表前缀（`b.id` → `id`）
@@ -154,23 +162,7 @@ impl QueryExecutor {
                         }
                     }
                     SelectColumn::ColumnWithAlias(name, alias) => {
-                        let bare = name.rsplit('.').next().unwrap_or(name);
-                        let pos = combined_cols
-                            .iter()
-                            .enumerate()
-                            .find(|(i, c)| !claimed.contains(i) && (*c == bare || *c == name))
-                            .map(|(i, _)| i)
-                            .or_else(|| {
-                                combined_cols
-                                    .iter()
-                                    .enumerate()
-                                    .find(|(i, c)| {
-                                        !claimed.contains(i)
-                                            && c.rsplit('.').next().unwrap_or(c) == bare
-                                    })
-                                    .map(|(i, _)| i)
-                            });
-                        if let Some(p) = pos {
+                        if let Some(p) = join_named_column(combined_cols, &claimed, name) {
                             claimed.insert(p);
                             col_indices.push(Some(p));
                             out_names.push(alias.clone());
@@ -1836,31 +1828,17 @@ impl QueryExecutor {
                         }
                     }
                     SelectColumn::Column(c) => {
-                        let bare = c.rsplit('.').next().unwrap_or(c);
-                        let p = acc_cols
-                            .iter()
-                            .enumerate()
-                            .find(|(i, n)| {
-                                !claimed.contains(i)
-                                    && (*n == c || n.rsplit('.').next() == Some(bare))
-                            })
-                            .map(|(i, _)| i);
-                        let Some(p) = p else { return Ok(None) };
+                        let Some(p) = join_named_column(&acc_cols, &claimed, c) else {
+                            return Ok(None);
+                        };
                         claimed.insert(p);
                         idxs.push(p);
                         names.push(c.clone());
                     }
                     SelectColumn::ColumnWithAlias(c, a) => {
-                        let bare = c.rsplit('.').next().unwrap_or(c);
-                        let p = acc_cols
-                            .iter()
-                            .enumerate()
-                            .find(|(i, n)| {
-                                !claimed.contains(i)
-                                    && (*n == c || n.rsplit('.').next() == Some(bare))
-                            })
-                            .map(|(i, _)| i);
-                        let Some(p) = p else { return Ok(None) };
+                        let Some(p) = join_named_column(&acc_cols, &claimed, c) else {
+                            return Ok(None);
+                        };
                         claimed.insert(p);
                         idxs.push(p);
                         names.push(a.clone());
