@@ -268,8 +268,9 @@ jobs:
       # 分词器（含降级场景）、被拒绝的写不留痕迹; 8 个: 整数主键的 32 位键、
       # 批量写入与已有主键、AUTO_INCREMENT 的计数器、改主键的 UPDATE、时间戳索引、
       # 事务里的 upsert、非整数主键重开之后的约束、崩溃重开之后的行数。
-      # 末尾的六个是 0.18.8 最后一批: TTL 清理、预编译语句之后的 DDL、1970 年之前的
-      # 时间戳、长运算符链、CLI 的 shell、按页合并的索引删除。
+      # 末尾的十一个是 0.18.8 最后几批: TTL 清理、预编译语句之后的 DDL、1970 年之前的
+      # 时间戳、长运算符链、CLI 的 shell、按页合并的索引删除, 然后 ORDER BY 丢掉的键、
+      # 时间戳索引的重放、LIKE 里的 `_`、LIKE 的转义字符与 `%`、JOIN 里选两次的列。
       - name: regression matrix with the vectorized executor off (MOTE_VEC=off)
         if: matrix.os == 'ubuntu-latest'
         env:
@@ -375,6 +376,11 @@ jobs:
             --test test_wal_partition_order \
             --test test_wal_partition_count \
             --test test_index_long_text_prefix \
+            --test test_order_by_unprojected_keys \
+            --test test_timestamp_index_replay \
+            --test test_like_underscore_wildcard \
+            --test test_like_escape_and_percent \
+            --test test_join_same_column_twice \
             -- --test-threads=1
       - name: diagnostics (per-binary pass → step summary + annotations)
         if: failure()

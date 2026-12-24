@@ -159,6 +159,7 @@ above.
 | `CREATE TABLE` fails with "Expected identifier" | A column is named `timestamp`; it is a keyword — quote it or use another name |
 | `INSERT` / `UPDATE` fails with "Type mismatch for column 'ts': expected Timestamp" | The text is not a timestamp: check the calendar day (`2024-02-30`), the hour (`25:00:00`), text after the zone (`…Z` is right, `… UTC` is not). A zone needs a time: `'2026-01-01+08:00'` alone is not accepted |
 | A row reads back as 1970-01-01 | It was written by a release before 0.18.7 with text that release could not parse; write it again |
+| `query_timestamp_range` returns the id of a row that was deleted | Before 0.18.8 the replay after a non-clean exit applied a `DELETE` to the table and not to this index — it handed the index the key under which the log names the row (the table id above the row id) where the index expects the row id — so the entry stayed and the call answered with the id of a row that is gone. 0.18.8 removes the entry at replay, from logs written by earlier releases too. An entry that an earlier release already wrote into the index file stays until the index is built again; `get_row` returns `None` for such an id, so read the rows through it |
 
 ---
 

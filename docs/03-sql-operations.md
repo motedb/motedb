@@ -527,6 +527,13 @@ SELECT dept.name FROM emp JOIN dept ON emp.id = dept.id GROUP BY name;
 A column that exists on one side only (`loc` above, if only `dept` has it)
 needs no qualifier.
 
+A column may be selected more than once, under one alias or several:
+`SELECT dept.name AS n, dept.name AS again FROM emp JOIN dept …` holds
+`dept.name` in both. Before 0.18.8 the second item was matched to a column of
+the other table with the same bare name — `emp.name` here — or failed with
+`Column not found` where the other table had no such column
+(`SELECT dept.budget AS a, dept.budget AS b`).
+
 Regression: `tests/test_join_ambiguous_column_semantics.rs`.
 
 ### WHERE Conditions
@@ -547,10 +554,47 @@ Supported operators:
 > **Semantics notes**:
 > * `LIKE` is **case-sensitive**, same as `=` (PostgreSQL semantics;
 >   SQLite/MySQL fold ASCII case in LIKE — MoteDB does not).
+> * In `LIKE`, `_` is one **character** and `%` any run of characters,
+>   counted in characters for multi-byte text as well (see "LIKE: `_` is one
+>   character" below). Before 0.18.8 `_` counted bytes in a `WHERE`, so it
+>   never matched a character of more than one byte, and a pattern with a
+>   `_` before its final `%` matched nothing once the column held a NULL, a
+>   deleted row or a second segment. A pattern whose text before the final
+>   `%` holds no `_` goes by a prefix scan; with a `_` there, the text
+>   before the first `_` narrows the scan and the pattern itself decides on
+>   those rows.
+> * `LIKE '%'` takes every row whose value is a text — an empty string too —
+>   and no row with a NULL. Before 0.18.8 `COUNT(*)` counted those NULL rows
+>   along (`SELECT COUNT(*) FROM t WHERE c LIKE '%'` answered with the number
+>   of rows in the table).
+> * `ESCAPE` takes any one character, one outside ASCII included. Before
+>   0.18.8 such a character escaped nothing: the pattern was read from its
+>   bytes and matched by accident or not at all.
 > * Table names are **case-sensitive** (exact storage keys); column names
 >   are case-insensitive. Quote table names exactly as created.
 > * `ORDER BY ... NULLS FIRST/LAST` is honored on every sort path
->   (default: NULLs first on ASC, last on DESC).
+>   (default: NULLs first on ASC, last on DESC) — also with a key the
+>   SELECT list does not carry, in a query with a window function, and on
+>   a `UNION` / `INTERSECT` / `EXCEPT`.
+> * An `ORDER BY` key may name any column of the FROM clause or an output
+>   column, be a position in the SELECT list, or be an expression over them.
+>   A SELECT alias may be used inside an expression of `ORDER BY`
+>   (`SELECT id, a AS x FROM t ORDER BY x + 1`). A name that is both an
+>   alias and a column of the FROM clause is that column inside an
+>   expression (as in SQLite); written alone, it is the output column.
+> * A column in `ORDER BY` that is neither an output column nor a column of
+>   a single-table FROM raises `ColumnNotFound` — bare or inside an
+>   expression, on a set operation too. So does `ORDER BY id` on a table
+>   without an `id` column (it was ignored before). A text search is not
+>   checked this way: `… WHERE MATCH(body, 'x') ORDER BY score` names the
+>   score the search computes. `ORDER BY <position>` has to point
+>   at an item of the SELECT list (`SELECT *` counts the table's columns,
+>   a derived table its output columns); any other position fails the
+>   statement. Before 0.18.8 both were dropped without a word and the rows
+>   came back ordered by the other keys alone.
+> * A sort key that holds values of more than one type orders numbers
+>   before text, then the other types (`ORDER BY COALESCE(a, 'x')`);
+>   `MIN` / `MAX` over such values follow the same order.
 > * One exception to that default: when the sort key is a distance
 >   (`<->`, `<=>`, `ST_DISTANCE`), rows without a vector / point have no
 >   distance and sort **after** every row that has one, in either
@@ -600,6 +644,22 @@ let results = db.query("
 ")?;
 ```
 
+#### LIKE: `_` is one character
+
+```sql
+SELECT '小明' LIKE '_明%';   -- true: one character, then 明
+SELECT '王大明' LIKE '王__'; -- true: exactly three characters
+SELECT '王大明' LIKE '王_';  -- false: two
+SELECT 'éx' LIKE '_x';      -- true: é is one character (two bytes)
+```
+
+`_` matches exactly one character and `%` any run of characters, in a
+`WHERE` and on literal values alike. A `LIKE 'text%'` pattern whose `text`
+holds no `_` is answered by a prefix scan of the column; when it does hold
+one, the part before the first `_` narrows the scan and the pattern decides
+on each of those rows — `LIKE 'https://example.com/_/%'` reads the rows
+starting with `https://example.com/` only.
+
 #### LIKE ... ESCAPE — literal % / _ / escape char
 
 ```sql
@@ -610,12 +670,20 @@ SELECT * FROM s WHERE t LIKE 'a$$b' ESCAPE '$';
 -- LIKE matches the WHOLE string — a literal-prefix filter needs a
 -- trailing unescaped wildcard:
 SELECT * FROM s WHERE t LIKE 'item_9$%%' ESCAPE '$';  -- matches "item_9%..."
+-- The escape character may be any one character, by character and not
+-- by byte:
+SELECT * FROM s WHERE t LIKE 'a§_%' ESCAPE '§';     -- "a", "_", anything
+SELECT * FROM s WHERE t LIKE '明%%' ESCAPE '明';     -- starts with a literal %
+SELECT '_' LIKE 'ß_' ESCAPE 'ß', '𝄞' LIKE '𝄞𝄞' ESCAPE '𝄞';  -- true, true
 ```
 
 Rules: `ESCAPE` takes a single-character literal (multi-char or
 non-literal is a parse error); a dangling escape at the very end of the
-pattern matches a literal escape char (lenient — SQLite errors here).
-Regressions: `tests/test_like_escape.rs`.
+pattern matches a literal escape char (lenient — SQLite 3.51 matches nothing
+for such a pattern).
+Regressions: `tests/test_like_escape.rs` (ASCII escapes),
+`tests/test_like_escape_and_percent.rs` (escapes outside ASCII, `LIKE '%'`
+over NULLs).
 
 #### CROSS JOIN and comma joins
 

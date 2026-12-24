@@ -69,6 +69,24 @@ A: The key of a text in a column index is its first 64 bytes. Before 0.18.8 a qu
 **Q: In what order do rows come back without ORDER BY?**
 A: In ascending order of the internal row key; for a table with an `INTEGER PRIMARY KEY` that is primary-key order. Since 0.18.6 this holds whether the table is stored in one segment or several, and it does not change across a restart, a checkpoint or an `UPDATE` — `LIMIT`/`OFFSET` therefore select the same rows every time. Grouped queries follow the same convention: `GROUP BY` without `ORDER BY` returns its rows in ascending order of the grouping columns (NULL first), including after a join, so `GROUP BY … LIMIT n` selects the same groups every time — the result is row-for-row what `ORDER BY <grouping columns>` gives. These guarantees cover plain queries and grouping only: add `ORDER BY` whenever the order or the exact set of rows matters for `DISTINCT` and for joins without `GROUP BY` — without `ORDER BY` those come back in an unspecified order.
 
+**Q: Is `_` in `LIKE` one character or one byte?**
+A: One character, in a `WHERE` and on literal values alike: `name LIKE '_x'` matches `éx`, and `c LIKE 'a_%'` matches any `a` followed by one character of any width. Before 0.18.8 a `WHERE` counted bytes, so `_` never stood for a character of more than one byte, and a pattern with a `_` before its final `%` matched nothing once the column held a NULL, a deleted row or a second segment. `LIKE '%'` takes every row whose value is a text and no row with a NULL.
+
+**Q: Why does `LIKE 'cust_%'` cost more than `LIKE 'cust%'`?**
+A: The second is a prefix: the column is scanned by comparing bytes, and the scan stops at the `LIMIT`. The first has a `_` in its text, which no prefix stands for: the rows starting with `cust` are picked out the same way, and the pattern is then matched on each of them, character by character. On a table of 400,000 rows that is about 2 ms for 40,000 candidates against 1.4 ms for the whole column.
+
+**Q: `ESCAPE` with a character outside ASCII, such as `§`, matched nothing. Why?**
+A: Before 0.18.8 the escape character was cut down to its last byte, and the first byte was taken for a character of the pattern: `c LIKE 'a§_%' ESCAPE '§'` found no row. Since 0.18.8 any single character escapes, as in SQLite; `ESCAPE ''` and a longer escape are still a parse error.
+
+**Q: Does `ORDER BY` work on a column the SELECT list does not carry?**
+A: Yes. `SELECT id FROM t ORDER BY name` sorts by `name`, with `NULLS FIRST` / `NULLS LAST` honored — also next to a window function, on a join, and on a `UNION`. Before 0.18.8 such a key was dropped without a word as soon as the clause wrote `NULLS FIRST` / `NULLS LAST` out (`ORDER BY name NULLS LAST, id` sorted by `id` alone), and with a window function in the query the same statement was an error. A key that names no column at all raises `ColumnNotFound` rather than being ignored, and so does `ORDER BY 5` on a list of four items. A `SELECT` alias can be used inside an expression of `ORDER BY` (`ORDER BY x + 1`).
+
+**Q: How do values of different types order, and what do `MIN` and `MAX` pick over them?**
+A: Numbers (and booleans) first, then timestamps and dates, text, blobs, vectors, tensors, spatial values, text documents, and NULLs last on `ASC` (first on `DESC`, as with every other value). `MIN` / `MAX` over a column that holds values of two types follow the same order; before 0.18.8 a value that did not compare with the one held so far was passed over.
+
+**Q: `SELECT SUM(nosuch)` returned 0 and `HAVING nosuch > 1` was accepted. Is that right?**
+A: That is a known gap: an unknown column in an aggregate or in `HAVING` is not checked, where SQLite and PostgreSQL reject the statement. Until it is, check the column names of aggregates yourself.
+
 ## Data Types
 
 **Q: How do I insert a timestamp?**
@@ -114,6 +132,10 @@ A: Before 0.18.8 the timestamp index kept those entries for good, and after a re
 
 **Q: My table has a `TEXT` / `TIMESTAMP` primary key and two rows with the same key — or its second `INSERT` was refused as a duplicate of the first.**
 A: Before 0.18.8 a table whose primary key is not an `INT` column checked the key against an in-memory cache only, which every reopen emptied: a duplicate went in after a reopen, and `INSERT OR IGNORE` inserted instead of ignoring. A `TIMESTAMP` or `DATE` key could not even be told apart in that cache, so the second row of such a table was refused. Since 0.18.8 the table has a column index on the key column (built at `open()` for tables made earlier) and every write asks it. Duplicates that went in before are listed by `db.doctor_with_options(&DoctorOptions { verify_segment_files: true })` as `table.<t>.keys`; copy them out, delete the extras and insert them again.
+
+**Q: After the process was killed, `query_timestamp_range` returned the id of a row I had deleted. Was the row back?**
+A: No. The table was right — the log was replayed — but before 0.18.8 the replay handed the timestamp index the key under which the log names a deleted row instead of the row id, so the entry of that row was never taken out of the index. 0.18.8 takes it out at replay, including from logs written by earlier releases. An entry an earlier release already left in the index file stays until the index is built again; read the rows with `get_row`, which returns `None` for an id without a row.
+
 
 ## Debugging
 

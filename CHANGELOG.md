@@ -910,6 +910,194 @@ checkpoint 重开）× 9 个谓词（`=`, `>`, `<`, `>=`, `<=`, `BETWEEN`, `IN`,
 `>` 上的 `MIN(id)` 与 `<` 上的 `MAX(id)`、`MIN(id)`、`MAX(v)` 再错 4 次 —— 一共 14 种形状; 守着
 结果的三种（只查聚合、列出行、`GROUP BY`）一次没错。现在 0 次。
 
+### 🔴 `ORDER BY` 的键不在选择列表里: 不排序, 也不报错
+
+`SELECT id FROM t ORDER BY a NULLS LAST, id` —— `a` 没有选出来, 子句又写了显式的 `NULLS` ——
+0.18.7 上 `a` 这个键被丢掉, 行只按 `id` 排。写了显式 `NULLS FIRST` / `NULLS LAST`（与方向默认
+的相反）时, 排序在输出的列上再做一次, 那一次只看得见选择列表里的列: 列表外的键在每一行上都是
+NULL。`LIMIT` / `OFFSET` 于是切错行。单表、JOIN、派生表、分组之后的行都一样; 查询里有窗口函
+数时, 同一句话直接报错（"Window functions must be evaluated by executor"）。不带 `NULLS` 子句的
+`ORDER BY a, id` 一直是对的。
+
+同一族里, 0.18.7 上:
+
+- `ORDER BY` 里一个不存在的列: 悄悄丢掉, 语句照常执行（SQLite、PostgreSQL 报错）
+- 选择列表用别名改了列名（`SELECT g AS k … GROUP BY g ORDER BY g`）: `Column not found: g`
+- `ORDER BY` 的表达式里用别名（`SELECT a AS x … ORDER BY x + 1`）: 别名在表达式里是 NULL,
+  行原序回来, 没有一句话
+- 带窗口函数的查询里 `ORDER BY` 是表达式（`ORDER BY id * -1`、`ORDER BY rn + 1`）: 键被丢掉
+- `UNION` / `INTERSECT` / `EXCEPT` 后面的 `ORDER BY`: `NULLS FIRST` / `LAST` 不生效, 不存在的
+  列名不报错, `ORDER BY a, id` 只按 `a` 排
+- `ORDER BY 5` 而选择列表只有 4 项: 悄悄不排
+- 排序键里是两种类型的值（`ORDER BY COALESCE(a, 'x')`, 一半是数一半是文本）: 比较器把两种
+  类型算作相等, 顺序随输入; `MIN` / `MAX` 碰到跟手上那个比不了的值就跳过, 第一个见到的值留到底
+
+修复（`src/sql/executor/mod.rs`、`agg.rs`）:
+
+- 选择列表没带出来的键作为隐藏列跟着行走到最后一次排序（`carry_unselected_order_keys`）, 排完
+  再摘掉; 窗口函数的分支挪到这一段之前, 带窗口函数的查询也走同一条路, 表达式的键在整行上求值
+- `ORDER BY` 里不存在的列报 `ColumnNotFound`（单表的 FROM; 聚合与窗口函数的键不在这项核对里）;
+  超出选择列表的位置报错, 不再悄悄不排
+- 别名可以在 `ORDER BY` 的表达式里用（`ORDER BY x + 1`）; 既是别名又是 FROM 的列时, 表达式里
+  是那一列, 单独写出来是输出列 —— 同 SQLite
+- 集合运算后面的 `ORDER BY`: 每一项都对着结果的列解析, `NULLS FIRST` / `LAST` 生效
+- 选择列表用别名带着键的那一列时（`SELECT c.k AS kk … ORDER BY c.k`）, 键就是那一项, 不再
+  另加一份隐藏列 —— 在 JOIN 上加的那一份撞出了下面"JOIN 里同一个列选两次"那个错
+- 比较器给每一种类型排了次序: 数与布尔、时间戳与日期、文本、BLOB、向量、张量、空间值、文
+  档, NULL 最后; 两种类型的值按这个次序比, `MIN` / `MAX` 用同一个比较（`min_max_cmp`）
+
+两处例外照旧: 带全文检索的语句不核对（`… WHERE MATCH(body, 'x') ORDER BY score` 的 `score` 是
+检索算出来的, 表里没有这一列）; 没有主键的表上 `ORDER BY id` 原先被悄悄忽略, 现在也报
+`ColumnNotFound`（表里没有 `id` 这一列; SQLite 同样报错）。
+
+回归: `tests/test_order_by_unprojected_keys.rs` 11 条 —— 0.18.7 源码上 1 通过 / 10 失败, 两种
+执行模式相同（通过的那一条守着原来就对的结果）。差分探针（随机查询对照 SQLite, 4 个种子 × 600
+条 × 两种模式）只剩一类差别: `DISTINCT` 之后按一个没选出来的列排序 —— SQLite、PostgreSQL 都
+判为未定义, 见文末留给维护者的清单。
+
+### 🔴 JOIN 里同一个列选两次: 第二次输出的是另一张表的同名列
+
+`SELECT c.k AS a, c.k AS b FROM c JOIN b …` —— 0.18.7 上 `b` 那一列是 `b.k`。JOIN 的几条快路径
+给 SELECT 列表的每一项找合并行里的列时, 只认"前面的项还没认领过的"列: 第二项发现 `c.k` 已
+经被第一项认领, 退而找裸列名相同、还没被认领的 —— 另一张表的 `k`。另一张表没有同名列的时
+候直接报错: `SELECT c.v AS v1, c.v AS v2 FROM c JOIN b …` 是 "Column not found: c.v"。
+
+    SELECT c.k AS a, c.k AS b FROM c JOIN b ON c.v = b.w ORDER BY c.id;
+        0.18.7: 1|2, NULL|1, 0|0, 1|2, NULL|1, 2|0     （b 是 b.k）
+        现在:   1|1, NULL|NULL, 0|0, 1|1, NULL|NULL, 2|2
+
+是上面 `ORDER BY` 那一族把它带出来的: 选择列表用别名带着键的那一列时（`SELECT c.k AS kk …
+ORDER BY c.k NULLS LAST, c.id`）, 键曾经作为隐藏列再加一份, 于是在 JOIN 上成了"选两次的
+`c.k`" —— 隐藏的那一份拿到 `b.k`, 排序错。现在这种键直接指向列表里已有的那一项。
+
+修复（`src/sql/executor/join.rs`, `join_named_column`）: 带表名的列名就是那一列, 选几次都行;
+裸列名照旧取前面没人认领的第一个。两表快路径与多表路径都走这一个函数。
+
+回归: `tests/test_join_same_column_twice.rs` 3 条 —— 0.18.7 源码上 1 条失败（同一列的两个
+别名、没有同名列时报错、夹在别的列中间）; 另两条守着这一轮自己走过的弯路（键指向别名那一项
+之后 JOIN 上的 `NULLS` / `LIMIT`, 三表 JOIN）。`tests/test_join_fast_path_semantics.rs` 原有
+的一条（哈希路径 + 别名 + `NULLS LAST` + `LIMIT`）在中间状态上失败, 现在通过。
+
+### 🔴 进程没有干净退出之后: 时间戳索引在重放时留着删掉的行
+
+`DELETE` 的 WAL 记录在自动提交的那条路上按复合键记行 —— 表号在上 32 位、行号在下; 事务里的
+`DELETE`、更早的二进制日志格式里的每一条 `DELETE` 也是这个键。重放时表那一边把键截成了行号,
+时间戳索引那一边拿到的还是整个键: 删掉的那一行的条目留在索引里。进程被 kill、崩溃之后重开
+（没有 checkpoint, 日志要重放）, `query_timestamp_range` 照旧答那一行的行号, 而行已经不在了。
+
+修复（`src/database/core.rs`）: 两个重放分支都把键截成行号再交给时间戳索引, 旧格式写的日志
+也走这一条。
+
+回归: `tests/test_timestamp_index_replay.rs` 2 条 —— 0.18.7 源码上 0 通过 / 2 失败, 两种执行模
+式相同。第二条手工拼出一帧旧格式的 `DELETE` 记录接在日志后面。
+
+### 🔴 `LIKE` 里的 `_`: 四条前缀快路径把它当别的字符
+
+`_` 是一个字符。0.18.7 上 `LIKE 'prefix%'` 的前缀快路径有六处, 其中四处在 `prefix` 带 `_` 的时
+候各走各的: 三处把 `_` 当成字符 `_` 本身 —— 列里有 NULL、有删掉的行、或者有第二个段时,
+`c LIKE '_a%'` 一行都匹配不上; 第四处把 `_` 当成任意一个**字节** —— 刚写进去的列上按字节碰
+对了, 三个字节的汉字永远凑不上。快路径之外, 模式一律按字节匹配: `name LIKE '_明%'` 匹配
+不到 `小明`。
+
+修复（`src/sql/executor/scan.rs`、`agg.rs`、`mod.rs`, `src/storage/col_segment/store.rs`,
+`src/storage/lsm/columnar.rs`）:
+
+- 前缀里带 `_` 的模式不再走前缀快路径: 第一个 `_` 之前的字节收窄扫描（新的
+  `scan_row_indices_like`, 一趟走完、取满即停）, 模式本身在候选行上按字符判定; `COUNT(*)` 的
+  下推同样
+- 按字节的匹配器（`like_match_esc`）改成按字符数: `_` 吃一个字符, `%` 回溯时也按字符走
+- 批量前缀比较（`prefix_match_indices` / `prefix_count_matches`）里的通配分支删掉, 只剩字面
+  字节
+
+回归: `tests/test_like_underscore_wildcard.rs` 3 条（同一会话、重开之后、删一行改一行再插一行
+之后再重开; 17 个模式 × 列出 / 计数 / NOT LIKE, 外加 OR、AND、LIMIT、OFFSET、GROUP BY、
+DISTINCT、ESCAPE）—— 0.18.7 源码上 0 通过 / 3 失败, 两种执行模式相同。888 条 LIKE 查询对照
+SQLite: 0.18.7 上 596 条不同, 现在 8 条 —— 全是 `LIKE 'CUST_%'` 这一类, ASCII 大小写不折叠是
+设计（见 `docs/03`）。
+
+### 🔴 `LIKE` 的转义字符在 ASCII 之外: 什么都不转义
+
+匹配器把转义字符截成了最后一个字节（`esc.map(|c| c as u8)`）, 模式又按字节读: `ESCAPE '§'`
+（两个字节 C2 A7）时拿 A7 当转义, C2 当成模式里的一个字符。于是 `c LIKE 'a§_%' ESCAPE '§'`
+（`a`、`_`、任意）在 0.18.7 上一行都找不到, 同一张表上 `c LIKE 'aß_%' ESCAPE 'ß'` 碰巧对。空
+的转义、多个字符的转义解析器本来就报错, 与 SQLite 一致; 只有"一个非 ASCII 字符"漏了。
+
+修复（`src/sql/executor/mod.rs`）: 转义字符按完整的 UTF-8 序列比, 后面被转义的那一个也按字
+符读。
+
+回归: `tests/test_like_escape_and_percent.rs` 里的两条 —— 21 行（含 NULL、空串、`%`、`_`、
+`§`、`ß`、`明`、`𝄞`）× 30 个谓词（转义字符 2、3、4 个字节）× 列出 / 计数 / NOT LIKE / LIMIT
+/ 倒序取一 / 分组, 同一会话、重开、删改插之后再重开; 期望值是 SQLite 的。0.18.7 源码上两条都
+失败, 两种执行模式相同。另有 11,840 条带 `ESCAPE` 的查询对照 SQLite（转义字符 `!`、`§`、`ß`、
+`明`、`𝄞`, 表在新写与删改插之后两种状态, 两种执行模式）: 0.18.7 上 5226 条不同, 现在 32 条
+—— 全是"转义字符悬在模式末尾"这一种写法: MoteDB 把它当字面量（宽松, `docs/03` 一直这么写）,
+SQLite 判为不匹配。
+
+### 🔴 `COUNT(*) … LIKE '%'`: NULL 行也数进去
+
+`LIKE '%'` 的前缀是空的, `COUNT(*)` 照样走前缀快路径, 而批量计数对空前缀的回答是"这一段的所
+有行": `SELECT COUNT(*) FROM n WHERE c LIKE '%'` 在 5 行里答 5, 其中 2 行是 NULL, 应为 3。列出
+行的那几条路是对的。
+
+修复（`src/storage/lsm/columnar.rs`）: 空前缀数的是有值的行（NULL 位图取反数一遍）。
+
+回归: 同一个文件里的第三条 —— 5 行的小表与 3 万行、每 7 行一个 NULL 的表, 同一会话、重开、
+checkpoint 之后再查, 另带一个非空的前缀做对照。0.18.7 源码上失败（同一会话里就答 5）。
+
+### 开发版自己带进来的回退: 每读一个文本值都把 UTF-8 再校验一遍
+
+没有发布过: 是 0.18.8 开发版自己的两个本地提交叠出来的, 发版前在这里修掉, 记下来是为了下次
+读这段代码的人。
+
+提交 `a60d222` 给文本段加了"读不出来的行"的位图: 段读进来时逐项核对偏移表与 UTF-8, 对不上的行
+按 NULL 读、记进位图; 没有坏的行就没有位图, `trust_utf8` 为真, `get_str` 不再校验。下一个提交
+`d1585a8`（校验和）改了那一处调用, 把"各自读不出来的行"的列表并进来之后传的是 `Some(列表)` ——
+列表是空的也传 `Some`; 而"没有坏的行就返回 `None`"那个出口只认 `None`。于是每个校验过的文本段
+都带着一张全零的位图, `trust_utf8` 恒为假, `get_str` 每读一个值都把 UTF-8 再校验一遍 —— 校验在段
+读进来时已经做过一次了。0.18.7 上 `trust_utf8` 在构造时就是真。
+
+修复（`src/storage/lsm/columnar.rs`）: 没有坏的行就传 `None`。单测
+`a_clean_text_segment_trusts_its_utf8`: 干净的段（带不带 NULL）信任自己的 UTF-8, 有一行不是 UTF-8
+的段不信任、那一行读 NULL、其余的行照常 —— 上一个提交的调用方式下失败, 改了之后通过。
+
+| 40 万行, 同一台机器上三个版本交替各跑 3 遍取最小值 | 0.18.7 | 开发版（修之前） | 现在 |
+|--------------------------------------------|-------|-------------|-------|
+| `SELECT COUNT(*) FROM q WHERE c LIKE '%an%'` | 34.3 ms | 40.0 ms | 36.4 ms |
+| `SELECT DISTINCT c FROM q`                  | 4.0 ms | 7.1 ms      | 5.7 ms |
+| `SELECT c, COUNT(*) FROM p GROUP BY c`（开启向量化） | 16.0 ms | 20.3 ms | 18.8 ms |
+
+剩下与 0.18.7 的差有两处。通用 LIKE 的 2 ms 是这一轮为正确性付的: 匹配器按字符数了。`DISTINCT c`
+的 1.7 ms 还没有归因: 它与一段 40 万行的文本列每读一次核对一遍偏移表的时间对得上（`a60d222` 带
+来的检查）, 推断是这条路没有走列缓存、每次查询都付一遍 —— 没有逐行核对过, 记在文末的清单里。
+
+### 性能: `UNION … ORDER BY`、前缀计数、带 `_` 的 LIKE
+
+都是 release-test、40 万行的表、同一台机器上多轮取最小值; "现在"与 0.18.7 交替着量。
+
+- `SELECT id, a FROM s UNION ALL SELECT id, a FROM s ORDER BY a, id`（4 万行）: 10.9 → 7.4 ms
+  （关闭向量化）, 9.3 → 6.3 ms（开启）。集合运算后面的 `ORDER BY` 原先在拼好的行上再算一遍键,
+  现在对着结果的列直接排
+- `SELECT COUNT(*) FROM p WHERE c LIKE 'ban%'`, `c` 里有 NULL: 2.0 → 1.3 ms。有 NULL 的列原先
+  逐行读字符串再比前缀; NULL 在段里本来就是零个字节, 压根比不上非空前缀, 所以现在跟没有 NULL
+  的列一样走原始偏移的批量循环（1.46 ms, 与 0.18.7 相同）。只有偏移表对不上的段才逐行读
+- 带 `_` 的前缀（0.18.7 的数字是错答案换来的）: `LIKE 'ba_a%'` 2.3 ms、`LIKE 'elder_erry%'`
+  2.0 ms、`LIKE '_a%'` 3.0 ms, 0.18.7 上是 0.8 / 0.75 / 0.9 ms。第一个 `_` 之前的字节把扫描
+  收窄到候选行（`ba_a%`: 40 万行里的 4 万行）, 模式在候选行上按字符判定; 第一步要是收不窄
+  （`_a%`）, 整列都要判一遍。中途加过一版"先把候选行的位置都收进一个数组再逐个判", `ba_a%`
+  要 35 ms —— 改成一趟走完、取满即停
+- `SELECT id, c FROM q WHERE c LIKE 'ba_a%' LIMIT 5`: 2.1 → 2.2 ms —— 收窄之后只命中 5 行, 时间
+  花在把输出列整列解码出来上（`read_text` / `read_fixed_i64_lenient`, 40 万行）。带上
+  `ORDER BY id` 是 12 ms, 与字面前缀 `LIKE 'ban%' ORDER BY id LIMIT 5` 同一条路（0.18.7 上
+  10.3–10.6 ms, 现在 11.5–12.2 ms）: 命中的 4 万行先拼出来再排序。两条都是下一步的候选, 见文末
+- `SELECT COUNT(*) FROM q WHERE c LIKE '%an%'`（通用路径）: 34.3 → 36.4 ms。匹配器按字符数之
+  后每个字符多一次查表, ASCII 的文本上约 6%
+- 每条语句多出来的核对（`ORDER BY` 的列名、位置、别名）没有量出代价: `SELECT COUNT(*) FROM p`
+  5.5 µs / 54 µs（关闭 / 开启向量化）, `SELECT id FROM p WHERE id < 100 ORDER BY a, id`
+  2.26 ms, 与 0.18.7 相同
+- 批量 `UPDATE`（57142 行, 8 个 5 万行的段）: 587 → 600–716 ms, 在噪声里。段很小的时候也是线性
+  的: 每段 1000 行、20 段到 1280 段, `UPDATE … WHERE id % 7 = 0` 更新 2857 到 182857 行, 0.18.7
+  上 38 ms 到 2.04 s, 现在 43 ms 到 2.10 s, 每一行 11–15 µs, 与段数无关
+
 ### 其它
 
 - 上一轮的一处失误: `DROP INDEX` 那行比较的豁免注释被 rustfmt 挤到了下一行, 而
@@ -941,8 +1129,25 @@ checkpoint 重开）× 9 个谓词（`=`, `>`, `<`, `>=`, `<=`, `BETWEEN`, `IN`,
   `docs/16-faq.md` 四问（重开之后被删的行回来、小的多行 `INSERT` 变慢、聚合旁边带着常量时计数
   偏大、`open_with_config` 拒绝打开）、`docs/14-api-reference.md` 与 `docs/02-installation.md`
   （`num_partitions` 只能在 checkpoint 之后调低）
-- 关闭模式的回归矩阵（`MOTE_VEC=off`）+30 个套件（最后加的三个: `test_wal_partition_order`、
-  `test_wal_partition_count`、`test_index_long_text_prefix`）
+- 文档: `docs/03-sql-operations.md`（LIKE: `_` 是一个字符、`LIKE '%'` 与 NULL、`ESCAPE` 的转
+  义字符可以是任何单个字符; 排序: 选择列表之外的键与 `NULLS`、别名在 `ORDER BY` 的表达式里、不
+  存在的列报错、位置的范围、两种类型的值与 `MIN` / `MAX`、全文检索的 `score` 与没有 `id` 列的
+  表; JOIN: 同一个列可以选几次）、`docs/11-timestamp-index.md`（排障一行: 没有干净退出之后索引
+  里留着删掉的行）、`docs/16-faq.md` 七问（`_` 是字符还是字节、`LIKE 'cust_%'` 为什么比
+  `LIKE 'cust%'` 贵、ASCII 之外的转义字符、`ORDER BY` 用没选出来的列、两种类型的值怎么排、聚合
+  里不存在的列、进程被 kill 之后 `query_timestamp_range` 答了删掉的行）
+- 留给维护者的清单（都是现状, 这一轮没有动）: `DISTINCT` 之后按一个没选出来的列排序（SQLite、
+  PostgreSQL 判为未定义, 差分探针里只剩这一类）; `ORDER BY` 写主键不借助扫描顺序（
+  `… WHERE c LIKE 'ban%' ORDER BY id LIMIT 5` 11–12 ms, 不写 `ORDER BY` 是 2.1 ms: 扫描本来就是
+  主键序）; 查询只取几行时输出列仍整列解码; `DISTINCT` 读文本列比 0.18.7 慢 1.7 ms（推断是没走
+  列缓存、每次付偏移表的核对, 待核对路径）; 多段表上 `COUNT(*)` 每段约 0.5 ms（1280 段 0.63 s,
+  0.18.7 相同）; 多段表上的前缀计数逐行走键序选择器, 不走各段的批量循环（8 个段时 3.3 ms, 合成一
+  段之后 1.4 ms）; 0.18.7 已经写进时间戳索引文件的死条目没有人清（重放这一条修了, 存量还在）
+- `tests/test_row_count_after_crash.rs` 的一条在 `CREATE TABLE g (v INT)` 上写 `ORDER BY id`: 那
+  张表没有 `id`, 0.18.7 把这个键悄悄忽略; 现在它报错, 测试改成不排序（行本来就按写入顺序回来）
+- 关闭模式的回归矩阵（`MOTE_VEC=off`）+35 个套件（最后加的五个: `test_order_by_unprojected_keys`、
+  `test_timestamp_index_replay`、`test_like_underscore_wildcard`、`test_like_escape_and_percent`、
+  `test_join_same_column_twice`）
 
 ## [0.18.7] — 2026-12-18
 
