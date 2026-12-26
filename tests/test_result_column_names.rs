@@ -219,6 +219,15 @@ const SHAPES: &[(&str, &[&str])] = &[
         "SELECT g % 3, COUNT(*) FROM t GROUP BY g % 3",
         &["g % 3", "COUNT(*)"],
     ),
+    // 复合聚合旁边的分组键表达式 —— 同一个名字（拆分路径的内外两层）
+    (
+        "SELECT g % 3, SUM(v) + 1 FROM t GROUP BY g % 3",
+        &["g % 3", "SUM(v) + 1"],
+    ),
+    (
+        "SELECT g, SUM(v) + 1, 1 FROM t GROUP BY g",
+        &["g", "SUM(v) + 1", "expr_2"],
+    ),
     (
         "SELECT COUNT(DISTINCT h) FROM t GROUP BY v ORDER BY COUNT(DISTINCT h) DESC LIMIT 1",
         &["COUNT(DISTINCT h)"],

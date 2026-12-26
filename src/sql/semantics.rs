@@ -168,6 +168,66 @@ pub fn equal(a: &Value, b: &Value) -> Cmp3 {
     Cmp3::from_bool(a2 == b2)
 }
 
+/// 🔴 0.18.8: what the two key columns of a join hold, beyond the types `=`
+/// compares as they are (numbers, timestamps, blobs). Decided once per join —
+/// from the two column types, or from the first value each side holds where
+/// no schema is at hand — and followed by every key a hash join builds
+/// (`executor::join::join_hash_key`). Before, each path keyed a text as text
+/// and a timestamp as its microseconds, and a `TEXT` column never joined a
+/// `TIMESTAMP` column although `WHERE ts = '2024-01-02'` compares the two.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JoinKeyRule {
+    /// Every value as it is.
+    Plain,
+    /// A `DATE` on one side, a `TIMESTAMP` on the other: they compare by the
+    /// day of the timestamp (`types::Value::eq`).
+    StampByDay,
+    /// A `TEXT` on one side, a `TIMESTAMP` on the other: the text is read as
+    /// a timestamp, as `WHERE ts = '2024-01-02 10:00:00'` reads it.
+    TextAsStamp,
+    /// A `TEXT` on one side, a `DATE` on the other: the text is read as a date.
+    TextAsDay,
+}
+
+impl JoinKeyRule {
+    pub(crate) fn of_columns(
+        a: Option<&crate::types::ColumnType>,
+        b: Option<&crate::types::ColumnType>,
+    ) -> Self {
+        use crate::types::ColumnType;
+        let kind = |ct: Option<&ColumnType>| match ct {
+            Some(ColumnType::Text) => Some(0u8),
+            Some(ColumnType::Timestamp) => Some(1),
+            Some(ColumnType::Date) => Some(2),
+            _ => None,
+        };
+        Self::of_kinds(kind(a), kind(b))
+    }
+
+    /// The first value of each side that is not NULL says what each holds.
+    pub(crate) fn of_values(a: Option<&Value>, b: Option<&Value>) -> Self {
+        let kind = |v: Option<&Value>| match v {
+            Some(Value::Text(_)) => Some(0u8),
+            Some(Value::Timestamp(_)) => Some(1),
+            Some(Value::Date(_)) => Some(2),
+            _ => None,
+        };
+        Self::of_kinds(kind(a), kind(b))
+    }
+
+    fn of_kinds(a: Option<u8>, b: Option<u8>) -> Self {
+        const TEXT: u8 = 0;
+        const STAMP: u8 = 1;
+        const DAY: u8 = 2;
+        match (a, b) {
+            (Some(DAY), Some(STAMP)) | (Some(STAMP), Some(DAY)) => JoinKeyRule::StampByDay,
+            (Some(TEXT), Some(STAMP)) | (Some(STAMP), Some(TEXT)) => JoinKeyRule::TextAsStamp,
+            (Some(TEXT), Some(DAY)) | (Some(DAY), Some(TEXT)) => JoinKeyRule::TextAsDay,
+            _ => JoinKeyRule::Plain,
+        }
+    }
+}
+
 /// SQL `<`/`<=`/`>`/`>=`/`=`/`<>`: 任一 NULL → `Unknown`；归一后 L1
 /// 偏序；**不可比类型（如 Text vs Integer）→ `Unknown`**。
 ///

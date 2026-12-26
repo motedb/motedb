@@ -1603,6 +1603,10 @@ pub fn try_vec_group_by(
                     let Some(ke) = KeyExpr::compile(expr, schema) else {
                         return Ok(None);
                     };
+                    // 🔴 0.18.8: this item is a GROUP BY key, and an unaliased
+                    // one is named by its SQL text on every path
+                    // (`QueryExecutor::grouped_select_column_name`) — that is
+                    // the name `HAVING` / `ORDER BY` refer to it by.
                     out_names.push(name);
                     out_cols.push(Out::Key(key_exprs.len()));
                     key_exprs.push(ke);
@@ -2018,43 +2022,68 @@ fn restore_calendar_key(ct: Option<&ColumnType>, v: &Value) -> Value {
     }
 }
 
-/// 类型化 join 键 (与既有 hash_join_inner 的 JoinKey 同归一规则:
-/// 小整数与浮点共享 Num 位形跨类型匹配, 大整数保全 64 位)。
+/// 类型化 join 键 —— 与 `executor::join_hash_key` 同一规则（🔴 0.18.8, 此前是这里的
+/// 一份拷贝: 浮点数按位形, `-0.0` 遇不到 `0.0`; 布尔值自成一类, 遇不到它等于的 1 / 0;
+/// 2^53 之上的整数一律保全 64 位, 恰好是某个 f64 的也遇不到那个浮点数）: 恰好是某个
+/// f64 的整数、浮点数、布尔值共用 Num 位形; 没有浮点数与它相等的整数保全 64 位; DATE
+/// 列按天数自成一类 —— `d = n` 为假, 它不与 INT 列里的同一个数相遇。`ct` 是键列的类型:
+/// DATE 列的值在 I64 布局里是天数。
 #[derive(Hash, PartialEq, Eq, Debug)]
 enum JKey {
     Num(u64),
     Int(u64),
+    Day(i64),
     Text(std::sync::Arc<str>),
-    Bool(bool),
 }
 
-fn col_jkey(cv: &ColumnVector, i: usize) -> Option<JKey> {
+fn int_jkey(i: i64) -> JKey {
+    match crate::types::int_as_float_bits(i) {
+        Some(bits) => JKey::Num(bits),
+        None => JKey::Int(i as u64),
+    }
+}
+
+fn col_jkey(
+    cv: &ColumnVector,
+    i: usize,
+    ct: Option<&ColumnType>,
+    rule: crate::sql::semantics::JoinKeyRule,
+) -> Option<JKey> {
     if cv.valid.is_null(i) {
         return None; // NULL 键永不匹配
     }
-    const EXACT_MAX: i64 = 1i64 << 53;
-    match &cv.data {
-        ColData::I64(v) => {
-            if v[i] >= -EXACT_MAX && v[i] <= EXACT_MAX {
-                Some(JKey::Num((v[i] as f64).to_bits()))
-            } else {
-                Some(JKey::Int((v[i] as u64).wrapping_add(i64::MIN as u64)))
-            }
+    let is_date = ct == Some(&ColumnType::Date);
+    // 🔴 0.18.8: a text is read as a timestamp or a date when the other key
+    // column is one (`=` does); one that does not read has no key here.
+    let text_key = |t: &str| match rule {
+        crate::sql::semantics::JoinKeyRule::TextAsStamp => {
+            crate::types::Timestamp::parse_iso(t).map(|ts| int_jkey(ts.as_micros()))
         }
-        ColData::F64(v) => Some(JKey::Num(v[i].to_bits())),
-        ColData::Bool(bits) => Some(JKey::Bool((bits[i / 64] >> (i % 64)) & 1 != 0)),
-        ColData::Utf8(v) => Some(JKey::Text(std::sync::Arc::clone(&v[i]))),
+        crate::sql::semantics::JoinKeyRule::TextAsDay => {
+            crate::types::Date::parse(t).map(|d| JKey::Day(d.days() as i64))
+        }
+        _ => Some(JKey::Text(std::sync::Arc::from(t))),
+    };
+    match &cv.data {
+        ColData::I64(v) => Some(if is_date {
+            JKey::Day(v[i])
+        } else {
+            int_jkey(v[i])
+        }),
+        ColData::F64(v) => Some(JKey::Num(crate::types::canonical_float_bits(v[i]))),
+        ColData::Bool(bits) => Some(JKey::Num(crate::types::canonical_float_bits(
+            ((bits[i / 64] >> (i % 64)) & 1) as f64,
+        ))),
+        ColData::Utf8(v) => text_key(&v[i]),
         ColData::Values(v) => match &v[i] {
-            Value::Integer(x) => {
-                if *x >= -EXACT_MAX && *x <= EXACT_MAX {
-                    Some(JKey::Num((*x as f64).to_bits()))
-                } else {
-                    Some(JKey::Int((*x as u64).wrapping_add(i64::MIN as u64)))
-                }
-            }
-            Value::Float(f) => Some(JKey::Num(f.to_bits())),
-            Value::Text(t) => Some(JKey::Text(std::sync::Arc::clone(&t.0))),
-            Value::Bool(b) => Some(JKey::Bool(*b)),
+            Value::Integer(x) => Some(if is_date { JKey::Day(*x) } else { int_jkey(*x) }),
+            Value::Float(f) => Some(JKey::Num(crate::types::canonical_float_bits(*f))),
+            Value::Text(t) => text_key(t.as_str()),
+            Value::Bool(b) => Some(JKey::Num(crate::types::canonical_float_bits(
+                *b as i64 as f64,
+            ))),
+            Value::Date(d) => Some(JKey::Day(d.days() as i64)),
+            Value::Timestamp(t) => Some(int_jkey(t.as_micros())),
             _ => None,
         },
     }
@@ -2138,6 +2167,15 @@ pub fn try_vec_equi_join_gb(
                 });
                 match probe_res {
                     Some(pos) => {
+                        // 🔴 0.18.8: a probe-side key next to a build-side one.
+                        // The fold groups by the build value alone and answers
+                        // both output columns with it — `SELECT a.v, b.w,
+                        // COUNT(*) … GROUP BY a.v, b.w` gave one row `x, x, 4`.
+                        // Only the guard for the other order existed. Decline:
+                        // the row path joins first and groups the joined rows.
+                        if bgroup_col.is_some() {
+                            return Ok(None);
+                        }
                         // JOIN 的约定: 列按列名输出、不带表前缀（同逐行路径）
                         out_names.push(bare.to_string());
                         out_cols.push(Out::Key(key_exprs.len()));
@@ -2212,6 +2250,9 @@ pub fn try_vec_equi_join_gb(
                     let Some(ke) = KeyExpr::compile(&stripped, pschema) else {
                         return Ok(None);
                     };
+                    // 🔴 0.18.8: the output name as on every other path — an
+                    // unaliased GROUP BY key by its SQL text (see
+                    // `try_vec_group_by`).
                     out_names.push(name);
                     out_cols.push(Out::Key(key_exprs.len()));
                     key_exprs.push(ke);
@@ -2244,6 +2285,34 @@ pub fn try_vec_equi_join_gb(
     // ── 需要的列 ──
     let bcts = bschema.col_types();
     let pcts = pschema.col_types();
+    // 🔴 0.18.8: `col_jkey` keys the numeric, text and boolean column layouts.
+    // A BLOB key column gave no key for any row — the build side stayed empty
+    // and `… JOIN … ON a.bl = b.bl GROUP BY a.s` answered with no row. A DATE
+    // on one side and a TIMESTAMP on the other compare by the day of the
+    // timestamp, which one number per column cannot express. Both decline:
+    // the row path joins first and groups the joined rows.
+    let keyed = |ct: Option<&ColumnType>| {
+        matches!(
+            ct,
+            Some(
+                ColumnType::Integer
+                    | ColumnType::Float
+                    | ColumnType::Text
+                    | ColumnType::Boolean
+                    | ColumnType::Timestamp
+                    | ColumnType::Date
+            )
+        )
+    };
+    let (bct, pct) = (bcts.get(build_key_col), pcts.get(probe_key_col));
+    // 🔴 0.18.8: how the two key columns compare (`semantics::JoinKeyRule`):
+    // a text is read as a timestamp or a date next to one. A DATE next to a
+    // TIMESTAMP compares by the day of the timestamp, which one number per
+    // column cannot say: that declines.
+    let key_rule = crate::sql::semantics::JoinKeyRule::of_columns(bct, pct);
+    if !keyed(bct) || !keyed(pct) || key_rule == crate::sql::semantics::JoinKeyRule::StampByDay {
+        return Ok(None);
+    }
     let mut bneeded: Vec<usize> = vec![build_key_col];
     if let Some(p) = &bpred {
         collect_pred_cols(p, &mut bneeded);
@@ -2351,7 +2420,7 @@ pub fn try_vec_equi_join_gb(
         };
         for r in rows {
             let i = r as usize;
-            if let Some(k) = col_jkey(&batch.cols[bkey_idx], i) {
+            if let Some(k) = col_jkey(&batch.cols[bkey_idx], i, bct, key_rule) {
                 let gval: Option<Value> = match bg_idx {
                     Some(gi) => Some(batch.cols[gi].get(i)),
                     None => None,
@@ -2435,7 +2504,7 @@ pub fn try_vec_equi_join_gb(
                     let mut ok = true;
                     for &r in chunk {
                         let i = r as usize;
-                        let k = col_jkey(&batch.cols[pkey_idx], i);
+                        let k = col_jkey(&batch.cols[pkey_idx], i, pct, key_rule);
                         let (matches, bgrp) = match &k {
                             Some(k) => match table.get(k) {
                                 Some((m, g)) => (*m, g.clone()),
@@ -2551,7 +2620,7 @@ pub fn try_vec_equi_join_gb(
         }
         for r in rows {
             let i = r as usize;
-            let k = col_jkey(&batch.cols[pkey_idx], i);
+            let k = col_jkey(&batch.cols[pkey_idx], i, pct, key_rule);
             let (matches, bgrp) = match &k {
                 Some(k) => match table.get(k) {
                     Some((m, g)) => (*m, g.clone()),

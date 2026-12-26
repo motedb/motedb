@@ -393,6 +393,13 @@ impl ExprEvaluator {
                 negated,
             } => {
                 let val = self.eval(expr, row)?;
+                // 🔴 0.18.8: an empty list holds nothing a value could be equal
+                // to, so `x IN ()` is FALSE and `x NOT IN ()` TRUE — for a NULL
+                // `x` too. The NULL test below answered NULL for it, and a WHERE
+                // on NOT IN dropped the NULL rows.
+                if list.is_empty() {
+                    return Ok(Value::Bool(*negated));
+                }
 
                 // 🔑 SQL three-valued logic: NULL IN (...) → UNKNOWN (NULL),
                 // not FALSE. WHERE filtering treats NULL as "not matched"
@@ -463,30 +470,27 @@ impl ExprEvaluator {
                 let low_val = self.eval(low, row)?;
                 let high_val = self.eval(high, row)?;
 
-                // 🔑 SQL three-valued logic: if any operand is NULL → UNKNOWN
-                // (NULL). WHERE filtering treats NULL as "not matched", so this
-                // is safe for filtering while projections now yield NULL.
-                if matches!(val, Value::Null)
-                    || matches!(low_val, Value::Null)
-                    || matches!(high_val, Value::Null)
-                {
-                    return Ok(Value::Null);
-                }
-
                 // 🔀 L2（PR-4）: 归一偏序（Bool↔数值 TRUE=1 等）。
-                let in_range = crate::sql::semantics::compare(
-                    &val,
-                    &low_val,
-                    crate::sql::semantics::OrdOp::Ge,
-                )
-                .is_true()
-                    && crate::sql::semantics::compare(
-                        &val,
-                        &high_val,
-                        crate::sql::semantics::OrdOp::Le,
-                    )
-                    .is_true();
-                Ok(Value::Bool(if *negated { !in_range } else { in_range }))
+                //
+                // 🔴 0.18.8: `x BETWEEN lo AND hi` is `x >= lo AND x <= hi`,
+                // three-valued on both sides. A NULL operand made the whole
+                // thing UNKNOWN; `WHERE x NOT BETWEEN 5 AND NULL` then returned
+                // no row, where a row with `x < 5` is FALSE on the first side,
+                // FALSE AND UNKNOWN is FALSE, and NOT FALSE keeps the row.
+                use crate::sql::semantics::{compare, Cmp3, OrdOp};
+                let in_range = match (
+                    compare(&val, &low_val, OrdOp::Ge),
+                    compare(&val, &high_val, OrdOp::Le),
+                ) {
+                    (Cmp3::False, _) | (_, Cmp3::False) => Cmp3::False,
+                    (Cmp3::True, Cmp3::True) => Cmp3::True,
+                    _ => Cmp3::Unknown,
+                };
+                Ok(match in_range {
+                    Cmp3::True => Value::Bool(!*negated),
+                    Cmp3::False => Value::Bool(*negated),
+                    Cmp3::Unknown => Value::Null,
+                })
             }
 
             Expr::Like {
@@ -664,6 +668,11 @@ impl ExprEvaluator {
             } => {
                 // 🚀 Pre-built HashSet from subquery materialization: O(1) per row.
                 let val = self.eval(expr, row)?;
+                // 🔴 0.18.8: an empty set is FALSE for IN and TRUE for NOT IN,
+                // a NULL operand included (see `Expr::In`).
+                if set.is_empty() && !*has_null {
+                    return Ok(Value::Bool(*negated));
+                }
                 // 🔑 Three-valued logic, matching Expr::In: NULL IN anything →
                 // UNKNOWN (NULL). WHERE filtering treats NULL as "not matched".
                 if matches!(val, Value::Null) {

@@ -292,10 +292,19 @@ impl QueryExecutor {
                 }
             }
         }
+        // 🔴 0.18.8: the inner statement keeps this one's GROUP BY, and an
+        // unaliased expression that is one of its keys comes out of the inner
+        // execution under its SQL text (`grouped_select_column_name`). These
+        // names said `expr_<position>` for it, and the outer statement looked
+        // the key up under a name the inner one never emitted: `SELECT g,
+        // SUM(x) + 1, x % 2 FROM t GROUP BY g, x % 2` failed with `Column not
+        // found: expr_1`. The output names follow suit — they are what the
+        // paths without a compound aggregate give.
+        let group_by: &[String] = stmt.group_by.as_deref().unwrap_or(&[]);
         let inner_names: Vec<String> = inner_columns
             .iter()
             .enumerate()
-            .map(|(i, c)| QueryExecutor::default_select_column_name(c, i))
+            .map(|(i, c)| QueryExecutor::grouped_select_column_name(c, i, group_by))
             .collect();
         fn bare(s: &str) -> &str {
             s.rsplit('.').next().unwrap_or(s)
@@ -419,7 +428,7 @@ impl QueryExecutor {
             .columns
             .iter()
             .enumerate()
-            .map(|(idx, c)| QueryExecutor::default_select_column_name(c, idx))
+            .map(|(idx, c)| QueryExecutor::grouped_select_column_name(c, idx, group_by))
             .collect();
         Some(AggregateSplit {
             inner,

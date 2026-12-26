@@ -1,5 +1,116 @@
 //! JOIN 执行簇：multi-way/positional/hash/expr-key join + 左右全外连接。
 use super::*;
+use crate::sql::semantics::JoinKeyRule;
+
+/// The hash key of every hash join — see `join_hash_key`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum JoinHashKey {
+    /// `canonical_float_bits` of a FLOAT, of an integer that is exactly a
+    /// float — a BOOLEAN is 1 or 0 —, or of the microseconds of a TIMESTAMP.
+    Numeric(u64),
+    /// An integer no float equals (`types::int_as_float_bits`): its own bits.
+    Integer(u64),
+    /// The days of a DATE — or of a TIMESTAMP whose other key is a DATE.
+    Day(i64),
+    Text(String),
+    Blob(Vec<u8>),
+}
+
+impl JoinHashKey {
+    fn of_int(i: i64) -> Self {
+        match crate::types::int_as_float_bits(i) {
+            Some(bits) => JoinHashKey::Numeric(bits),
+            None => JoinHashKey::Integer(i as u64),
+        }
+    }
+}
+
+/// 🔴 0.18.8: one key function for every hash join. Each path had a copy, and
+/// in all of them a DATE or a BLOB had no key: it matched nothing — a `LEFT
+/// JOIN … ON a.d = b.d` answered with NULL on every row. The copies had rules
+/// of their own besides, none of them the rule of `=` (`semantics::equal`):
+///
+/// * a BOOLEAN was a key of its own: `flags f JOIN codes c ON f.flag = c.n`
+///   matched nothing where `f.flag = c.n` is true (`TRUE = 1`). It is 1 or 0
+///   here.
+/// * a FLOAT was keyed by its bits, and `-0.0` never met `0.0` (the two-table
+///   path and the vectorized one). They share `canonical_float_bits`, as in
+///   `Value::hash`.
+/// * an integer above 2^53 had a key no float has, even when it is exactly
+///   one: `9007199254740994` never met `9007199254740994.0`.
+/// * a DATE was keyed by its days as a number, and met an INT column holding
+///   that number (`d = n` is false). A DATE has a key of its own.
+/// * a TEXT never met a TIMESTAMP or a DATE: `logs l JOIN days d ON l.day =
+///   d.d` had no row where `l.day = d.d` reads the text as a date. A text is
+///   read as a timestamp or a date when the other key column is one
+///   (`semantics::JoinKeyRule`); a text that does not read keeps a key of
+///   its own.
+///
+/// A TIMESTAMP is keyed by its microseconds — the number it equals an integer
+/// by (`Value::eq`) — or, when the other key column is a DATE, by its day:
+/// the two compare by the day of the timestamp.
+///
+/// Two values share a key whenever `=` says they are equal.
+pub(crate) fn join_hash_key(value: &Value, rule: JoinKeyRule) -> Option<JoinHashKey> {
+    const DAY_MICROS: i64 = 86_400_000_000;
+    match value {
+        Value::Integer(i) => Some(JoinHashKey::of_int(*i)),
+        Value::Bool(b) => Some(JoinHashKey::of_int(*b as i64)),
+        Value::Float(f) => Some(JoinHashKey::Numeric(crate::types::canonical_float_bits(*f))),
+        Value::Text(s) => match rule {
+            JoinKeyRule::TextAsStamp => crate::types::Timestamp::parse_iso(s.as_str())
+                .map(|t| JoinHashKey::of_int(t.as_micros())),
+            JoinKeyRule::TextAsDay => {
+                crate::types::Date::parse(s.as_str()).map(|d| JoinHashKey::Day(d.days() as i64))
+            }
+            _ => Some(JoinHashKey::Text(s.to_string())),
+        },
+        Value::Null => None, // SQL: NULL != NULL in joins
+        Value::Timestamp(t) => Some(if rule == JoinKeyRule::StampByDay {
+            JoinHashKey::Day(t.as_micros().div_euclid(DAY_MICROS))
+        } else {
+            JoinHashKey::of_int(t.as_micros())
+        }),
+        Value::Date(d) => Some(JoinHashKey::Day(d.days() as i64)),
+        Value::Blob(b) => Some(JoinHashKey::Blob(b.as_slice().to_vec())),
+        _ => None,
+    }
+}
+
+/// 🔴 0.18.8: the key of the joins that hash on the value itself — the
+/// multi-way chain, a `HashMap<Value, _>`; the rule of `join_hash_key` in the
+/// one form `Value` can hash by. A BOOLEAN is the integer 1 or 0 (`Value::eq`
+/// does not know that; `=` does); with a DATE on the other side a TIMESTAMP is
+/// the date of its day; with a TIMESTAMP or a DATE on the other side a TEXT is
+/// the timestamp or date it reads as. Everything else is the value as it is:
+/// `Value::hash` and `Value::eq` already agree on integers and floats (a
+/// `-0.0`, an integer that is exactly a float) and on a TIMESTAMP with its
+/// microseconds.
+pub(crate) fn join_set_key(
+    value: &Value,
+    rule: JoinKeyRule,
+) -> Option<std::borrow::Cow<'_, Value>> {
+    const DAY_MICROS: i64 = 86_400_000_000;
+    match value {
+        Value::Null => None, // SQL: NULL != NULL in joins
+        Value::Bool(b) => Some(std::borrow::Cow::Owned(Value::Integer(*b as i64))),
+        Value::Timestamp(t) if rule == JoinKeyRule::StampByDay => {
+            Some(std::borrow::Cow::Owned(Value::Date(
+                crate::types::Date::from_days(t.as_micros().div_euclid(DAY_MICROS) as i32),
+            )))
+        }
+        Value::Text(s) => match rule {
+            JoinKeyRule::TextAsStamp => crate::types::Timestamp::parse_iso(s.as_str())
+                .map(|t| std::borrow::Cow::Owned(Value::Timestamp(t))),
+            JoinKeyRule::TextAsDay => crate::types::Date::parse(s.as_str())
+                .map(|d| std::borrow::Cow::Owned(Value::Date(d))),
+            _ => None,
+        }
+        // a text that does not read as the other side's type keeps its own key
+        .or(Some(std::borrow::Cow::Borrowed(value))),
+        other => Some(std::borrow::Cow::Borrowed(other)),
+    }
+}
 
 /// The column of a joined row that a SELECT item names; `combined` holds every
 /// column as `table.column`, `taken` the ones items before this one took.
@@ -36,8 +147,8 @@ enum JoinOrderKey {
 }
 
 impl QueryExecutor {
-    /// Shared JOIN result finalization: WHERE filter + ORDER BY + projection +
-    /// DISTINCT + OFFSET/LIMIT.
+    /// Shared JOIN result finalization: the other conjuncts of `ON` + WHERE
+    /// filter + ORDER BY + projection + DISTINCT + OFFSET/LIMIT.
     /// Used by both the hash-join and PK-index-join paths to avoid code duplication.
     fn finalize_join_result(
         &self,
@@ -49,6 +160,7 @@ impl QueryExecutor {
         rschema: &TableSchema,
         lprefix: &str,
         rprefix: &str,
+        on_residual: Option<&Expr>,
     ) -> Result<QueryResult> {
         use crate::sql::ast::SelectColumn;
         let combined_schema = || {
@@ -66,16 +178,25 @@ impl QueryExecutor {
             s.rebuild_column_map();
             s
         };
-        // Apply WHERE on the combined (pre-projection) rows if present.
-        let filtered_joined = if let Some(ref wc) = stmt.where_clause {
+        // Apply WHERE on the combined (pre-projection) rows if present — and
+        // first the rest of `ON` (🔴 0.18.8): a condition of the join, as much
+        // as `WHERE` is one of the query.
+        let filtered_joined = if on_residual.is_some() || stmt.where_clause.is_some() {
             let temp_schema = combined_schema();
             joined
                 .into_iter()
                 .filter(|row| {
-                    matches!(
-                        Self::eval_expr_on_row(wc, row, &temp_schema),
-                        Ok(Value::Bool(true))
-                    )
+                    on_residual.is_none_or(|r| {
+                        matches!(
+                            Self::eval_expr_on_row(r, row, &temp_schema),
+                            Ok(Value::Bool(true))
+                        )
+                    }) && stmt.where_clause.as_ref().is_none_or(|wc| {
+                        matches!(
+                            Self::eval_expr_on_row(wc, row, &temp_schema),
+                            Ok(Value::Bool(true))
+                        )
+                    })
                 })
                 .collect::<Vec<_>>()
         } else {
@@ -260,7 +381,15 @@ impl QueryExecutor {
         combined_cols: &[String],
     ) -> Option<Vec<(JoinOrderKey, bool, Option<bool>)>> {
         use crate::sql::ast::SelectColumn;
-        let order_by = stmt.order_by.as_ref()?;
+        let Some(order_by) = stmt.order_by.as_ref() else {
+            // 🔴 0.18.8: no `ORDER BY` is no key to resolve — it returned `None`
+            // here, and the two-table fast path declined *every* join without
+            // an `ORDER BY`: those went down the general path (a `SqlRow` per
+            // side, one `HashMap` per joined row) — a 100K-row self join took
+            // 347 ms against 20 ms, a join on a non-key column 2.2 s against
+            // 0.27 s.
+            return Some(Vec::new());
+        };
         fn bare(s: &str) -> &str {
             s.rsplit('.').next().unwrap_or(s)
         }
@@ -419,6 +548,13 @@ impl QueryExecutor {
     /// builds a hash table on the join column, probes, and concatenates — all
     /// without converting to SqlRow(HashMap). Returns None if the query is too
     /// complex for this path (e.g. column not found).
+    ///
+    /// 🔴 0.18.8: `on_residual` — the other conjuncts of an `ON` that is an
+    /// equality AND more (`ON a.k = b.k AND a.v > b.v`). Such an `ON` used to
+    /// keep this path out and land on the general one, where a conjunct naming
+    /// both sides means the nested loop: every pair of rows combined and
+    /// evaluated. The equality picks the pairs here; the rest is evaluated on
+    /// each joined row, as `WHERE` is.
     pub(super) fn try_positional_inner_join(
         &self,
         stmt: &SelectStmt,
@@ -428,6 +564,7 @@ impl QueryExecutor {
         ralias: Option<&str>,
         lcol_full: &str,
         rcol_full: &str,
+        on_residual: Option<&Expr>,
     ) -> Result<Option<QueryResult>> {
         let lprefix = lalias.unwrap_or(ltable);
         let rprefix = ralias.unwrap_or(rtable);
@@ -435,6 +572,26 @@ impl QueryExecutor {
         // 这条路径只实现 "WHERE + 投影 + ORDER BY + DISTINCT + OFFSET/LIMIT"。
         // LATEST BY、窗口函数、SELECT / WHERE 里的子查询交给通用路径 —— 此前
         // LATEST BY 被静默丢掉，窗口 / 子查询按位置求值失败后被当成不匹配。
+        //
+        // 🔴 0.18.8: 按行号查索引的谓词（KNN_SEARCH、ST_KNN_3D、ST_RADIUS_3D、
+        // ST_WITHIN_3D 及 st_distance 一族）同理 —— 通用 JOIN 路径让每一侧带着
+        // 自己的行号判定成员; 这里的位置求值器对它们只会报错: 在 WHERE 里被当成
+        // "不匹配"（0 行），在 SELECT 列表里就是那个错误。此前这类语句只是碰巧
+        // 进不来 —— ON 必须写成"左表的列在前"才走这条路径。MATCH 按行内文本
+        // 分词匹配，位置求值器认得它，不受此限。
+        let needs_index = |e: &Expr| {
+            Self::expr_any(e, &|x| match x {
+                Expr::KnnSearch { .. }
+                | Expr::StKnn3D { .. }
+                | Expr::StWithin3D { .. }
+                | Expr::StRadius3D { .. } => true,
+                Expr::FunctionCall { name, .. } => matches!(
+                    name.to_lowercase().as_str(),
+                    "within_radius" | "st_distance" | "st_distance_3d"
+                ),
+                _ => false,
+            })
+        };
         if stmt.latest_by.is_some()
             || Self::stmt_has_window(stmt)
             || stmt
@@ -445,13 +602,46 @@ impl QueryExecutor {
                 .where_clause
                 .as_ref()
                 .is_some_and(Self::expr_contains_subquery)
+            || stmt.where_clause.as_ref().is_some_and(needs_index)
+            || stmt
+                .order_by
+                .iter()
+                .flatten()
+                .any(|ob| needs_index(&ob.expr))
+            || stmt
+                .columns
+                .iter()
+                .any(|c| matches!(c, SelectColumn::Expr(e, _) if needs_index(e)))
+            // The other conjuncts of `ON` are evaluated here as `WHERE` is —
+            // the same two things are out of this path's reach.
+            || on_residual.is_some_and(|r| {
+                Self::expr_contains_subquery(r) || Self::expr_any(r, &|x| needs_index(x))
+            })
         {
             return Ok(None);
         }
 
-        // Resolve the bare join column names (strip table prefix).
-        let lcol_bare = lcol_full.rsplit('.').next().unwrap_or(lcol_full);
-        let rcol_bare = rcol_full.rsplit('.').next().unwrap_or(rcol_full);
+        // 🔴 0.18.8: a qualified join column has to name one of the two sides
+        // (`ON a.k = b.k`, either order). The prefix was stripped without a
+        // look: `ON a.k = c.k`, `c` not in this FROM, joined the two tables on
+        // their bare `k`. Decline → the general path evaluates the condition.
+        let names_side = |q: &str, prefix: &str, table: &str| {
+            q.eq_ignore_ascii_case(prefix) || q.eq_ignore_ascii_case(table)
+        };
+        let qualifiers = (
+            lcol_full.split_once('.').map(|(q, _)| q),
+            rcol_full.split_once('.').map(|(q, _)| q),
+        );
+        let (as_written, reversed) = match qualifiers {
+            (Some(lq), Some(rq)) => (
+                names_side(lq, lprefix, ltable) && names_side(rq, rprefix, rtable),
+                names_side(lq, rprefix, rtable) && names_side(rq, lprefix, ltable),
+            ),
+            _ => (false, false),
+        };
+        if matches!(qualifiers, (Some(_), Some(_))) && !(as_written || reversed) {
+            return Ok(None);
+        }
 
         let lschema = match self.db.get_table_schema(ltable) {
             Ok(s) => s,
@@ -461,6 +651,36 @@ impl QueryExecutor {
             Ok(s) => s,
             Err(_) => return Ok(None),
         };
+
+        // 🔴 0.18.8: the pair comes in the order it is written, and the two
+        // sides were not told apart: `FROM t JOIN u ON u.t_id = t.id` looked
+        // for `t_id` in the left table `t`, found nothing, and declined — every
+        // join with the right table's column written first went down the
+        // general path (215 ms for a 100K × 100K join, 20 ms on this path).
+        // The qualifiers say which side a column is on; bare names are looked
+        // up in the two schemas.
+        let reversed = if as_written {
+            false
+        } else if reversed {
+            true
+        } else {
+            let has = |schema: &TableSchema, name: &str| {
+                schema
+                    .get_column_position(name.rsplit('.').next().unwrap_or(name))
+                    .is_some()
+            };
+            !(has(&lschema, lcol_full) && has(&rschema, rcol_full))
+                && has(&rschema, lcol_full)
+                && has(&lschema, rcol_full)
+        };
+        let (lcol_full, rcol_full) = if reversed {
+            (rcol_full, lcol_full)
+        } else {
+            (lcol_full, rcol_full)
+        };
+        // Resolve the bare join column names (strip table prefix).
+        let lcol_bare = lcol_full.rsplit('.').next().unwrap_or(lcol_full);
+        let rcol_bare = rcol_full.rsplit('.').next().unwrap_or(rcol_full);
 
         let lcol_pos = match lschema.get_column_position(lcol_bare) {
             Some(p) => p,
@@ -490,9 +710,12 @@ impl QueryExecutor {
         };
         // 🔑 早停只在 "纯 join + LIMIT" 时成立：WHERE / ORDER BY / DISTINCT 都要
         // 先看到完整的 join 结果；带 OFFSET 时要凑够 OFFSET + LIMIT 行（此前
-        // 凑够 LIMIT 行就停，`LIMIT 5 OFFSET 3` 只剩 2 行）。
-        let early_break_ok =
-            stmt.where_clause.is_none() && stmt.order_by.is_none() && !stmt.distinct;
+        // 凑够 LIMIT 行就停，`LIMIT 5 OFFSET 3` 只剩 2 行）。`ON` 的其余合取在连接
+        // 之后才判（见 `on_residual`）—— 那之前凑够的不算。
+        let early_break_ok = stmt.where_clause.is_none()
+            && stmt.order_by.is_none()
+            && !stmt.distinct
+            && on_residual.is_none();
         let needed = stmt
             .offset
             .unwrap_or(0)
@@ -504,12 +727,43 @@ impl QueryExecutor {
         // 20K-row inner table, this is 100 binary searches vs 20K row decodes.
         // The outer (left) table is still fully scanned (but can early-stop
         // at LIMIT).
-        let r_is_pk = rschema
-            .primary_key()
-            .is_some_and(|pk| pk.rsplit('.').next().unwrap_or(pk) == rcol_bare);
-        if r_is_pk && self.db.has_col_segment_store(rtable) {
-            // Scan left table (driver), only join column + all output cols.
-            let lrows = self.scan_table_rows_fast(ltable, &lschema)?;
+        // 🔴 0.18.8: the right table's join column has to be its INTEGER
+        // primary key — the tables whose rows are kept under the key itself
+        // (`pk_key`) — and the left key column an integer one. A TEXT, FLOAT,
+        // BOOL, TIMESTAMP or DATE key had no key here: `orders JOIN customers
+        // ON orders.customer_id = customers.id` with a TEXT primary key
+        // returned no row (3 on the general path). Every other key type takes
+        // the hash path below.
+        // 🔑 单表谓词下推 (同多路 join): 扫描侧过滤, 避免全表叉积后过滤。
+        // The driver of either route below: the left table's rows, less those
+        // its own `column op literal` predicates of the WHERE rule out — the
+        // same rows the WHERE drops later. 🔴 0.18.8: the lookup route scanned
+        // the whole left table and looked every row up by key before the WHERE
+        // was applied: `… JOIN p ON c.cid = p.id WHERE c.cid < 2000` made
+        // 100 000 lookups for the 2 000 rows that pass.
+        let all_proj: Vec<usize> = (0..lschema.columns.len()).collect();
+        let push_preds = stmt
+            .where_clause
+            .as_ref()
+            .map(Self::extract_pushdown_preds)
+            .unwrap_or_default();
+        let lpd = Self::map_pushdown_preds(&push_preds, lprefix, &lschema, &all_proj);
+        let lrows: Vec<(u64, Vec<Value>)> = self
+            .scan_table_rows_fast(ltable, &lschema)?
+            .into_iter()
+            .filter(|(_, row)| {
+                lpd.iter()
+                    .all(|(p, op, t)| apply_op_value(op, row.get(*p), t))
+            })
+            .collect();
+
+        let r_key_is_integer_pk =
+            crate::database::pk_key::integer_pk_position(&rschema) == Some(rcol_pos);
+        let l_key_is_integer = matches!(
+            lschema.columns.get(lcol_pos).map(|c| &c.col_type),
+            Some(ColumnType::Integer)
+        );
+        if r_key_is_integer_pk && l_key_is_integer && self.db.has_col_segment_store(rtable) {
             let rstore = self
                 .db
                 .get_or_create_col_segment_store(rtable, rschema.col_types())?;
@@ -528,35 +782,34 @@ impl QueryExecutor {
                     Some(v) => v,
                     None => continue,
                 };
-                // Resolve PK value → composite key for right table.
-                let rkey = match lval {
-                    Value::Integer(id) if rschema.is_primary_key_auto_increment() => {
-                        (rtable_id << 32) | (*id as u64 & 0xFFFFFFFF)
-                    }
-                    Value::Integer(_) => {
-                        // Non-AUTO_INCREMENT PK: use pk_lookup cache. The join
-                        // value is a PK *value*, NOT a row_id — for non-AUTO_INCREMENT
-                        // PKs the two differ (row_id comes from a global counter).
-                        // The old code fell back to treating the value as a row_id on
-                        // a cache miss, which created spurious matches: e.g. a
-                        // self-join where manager_id=0 (no matching id) collided with
-                        // the first-inserted row's row_id=0, including unmatched rows.
-                        // On a cache miss the PK genuinely doesn't exist → no match.
-                        let pk_key = crate::database::pk_cache::PkKey::from_value(lval);
-                        match self
-                            .db
-                            .pk_lookup
-                            .get(rtable)
-                            .and_then(|l| l.get_pk(&pk_key))
-                        {
-                            Some(rid) => (rtable_id << 32) | (rid & 0xFFFFFFFF),
-                            None => continue,
-                        }
-                    }
-                    _ => continue,
+                // Resolve PK value → composite key for right table. A table of
+                // an integer primary key keeps a row under the key itself
+                // (`pk_key::pk_row_id`), AUTO_INCREMENT or not.
+                // 🔴 0.18.8: a table that does not assign its keys used to
+                // resolve the value in `pk_lookup` first — a bounded cache
+                // (`pk_lookup_capacity`, 5000 rows by default), and a miss
+                // was taken for "no such row". Past the capacity the join
+                // answered with the last rows of the table only: 32768 rows
+                // in `p`, `c JOIN p ON c.cid = p.id WHERE c.cid < 10` gave no
+                // row, the same join with `ORDER BY c.cid LIMIT 5` gave the
+                // first five ids from 27769 on.
+                let Value::Integer(id) = lval else {
+                    continue;
                 };
+                let rkey =
+                    (rtable_id << 32) | (crate::database::pk_key::pk_row_id(*id) & 0xFFFF_FFFF);
                 // Binary search in right table's row_map.
                 if let Some(rrow) = rstore.get(rkey) {
+                    // 🔴 0.18.8: the row under a key counts only when it is
+                    // the row of that key — the rule of every other lookup by
+                    // key (`WHERE pk = v`, UPDATE, DELETE). A row written by
+                    // an earlier release beyond the range is kept under the
+                    // low bits of its key, and a negative key shares its place
+                    // with one from 2^31 up; neither is the row that was asked
+                    // for.
+                    if !crate::database::pk_key::row_has_pk(&rrow, rcol_pos, *id) {
+                        continue;
+                    }
                     let mut combined = Vec::with_capacity(lncol + rncol);
                     combined.extend_from_slice(lrow);
                     combined.extend_from_slice(&rrow);
@@ -573,6 +826,7 @@ impl QueryExecutor {
                 &rschema,
                 lprefix,
                 rprefix,
+                on_residual,
             )?));
         }
 
@@ -583,22 +837,6 @@ impl QueryExecutor {
         // decodes the join column + output columns (not all columns).
         // The previous code used scan_table_rows_streaming which materialized
         // ALL columns of ALL rows of BOTH tables — 2×N full-row decodes.
-        // 🔑 单表谓词下推 (同多路 join): 扫描侧过滤, 避免全表叉积后过滤。
-        let all_proj: Vec<usize> = (0..lschema.columns.len()).collect();
-        let push_preds = stmt
-            .where_clause
-            .as_ref()
-            .map(Self::extract_pushdown_preds)
-            .unwrap_or_default();
-        let lpd = Self::map_pushdown_preds(&push_preds, lprefix, &lschema, &all_proj);
-        let lrows: Vec<(u64, Vec<Value>)> = self
-            .scan_table_rows_fast(ltable, &lschema)?
-            .into_iter()
-            .filter(|(_, row)| {
-                lpd.iter()
-                    .all(|(p, op, t)| apply_op_value(op, row.get(*p), t))
-            })
-            .collect();
         let r_all_proj: Vec<usize> = (0..rschema.columns.len()).collect();
         let rpd = Self::map_pushdown_preds(&push_preds, rprefix, &rschema, &r_all_proj);
         let rrows: Vec<(u64, Vec<Value>)> = self
@@ -612,34 +850,19 @@ impl QueryExecutor {
 
         // Build hash table on the smaller side (right) keyed by join column value.
         use std::collections::HashMap;
-        // Hash key: numeric values share a Numeric variant so that Integer
-        // and Float values that are numerically equal match in joins.
-        // Small integers (within f64 exact range) are converted to f64 bits
-        // to match Float columns; large integers preserve full 64-bit range.
-        #[derive(Hash, PartialEq, Eq)]
-        enum JoinKey {
-            Numeric(u64), // f64::to_bits() for Float and small Integer (< 2^53)
-            Integer(u64), // i64 wrapped to u64 for large Integer, preserves full range
-            Text(String),
-            Bool(bool),
-        }
-        fn to_key(v: &Value) -> Option<JoinKey> {
-            match v {
-                Value::Integer(i) => {
-                    const EXACT_MAX: i64 = 1i64 << 53; // 2^53, max exact i64 in f64
-                    if *i >= -EXACT_MAX && *i <= EXACT_MAX {
-                        Some(JoinKey::Numeric((*i as f64).to_bits()))
-                    } else {
-                        Some(JoinKey::Integer((*i as u64).wrapping_add(i64::MIN as u64)))
-                    }
-                }
-                Value::Float(f) => Some(JoinKey::Numeric(f.to_bits())),
-                Value::Text(s) => Some(JoinKey::Text(s.to_string())),
-                Value::Bool(b) => Some(JoinKey::Bool(*b)),
-                _ => None,
-            }
-        }
-        let mut hash: HashMap<JoinKey, Vec<usize>> = HashMap::with_capacity(rrows.len());
+        // 🔴 0.18.8: the key of every hash join, `join_hash_key` — this path
+        // had a copy of its own, which keyed a FLOAT by its bits and a BOOLEAN
+        // by itself. How the two key columns compare — by the day of a
+        // timestamp next to a date, a text read as a timestamp or a date — is
+        // `JoinKeyRule`, from the two column types.
+        let col_type =
+            |schema: &TableSchema, pos: usize| schema.columns.get(pos).map(|c| c.col_type.clone());
+        let key_rule = JoinKeyRule::of_columns(
+            col_type(&lschema, lcol_pos).as_ref(),
+            col_type(&rschema, rcol_pos).as_ref(),
+        );
+        let to_key = |v: &Value| join_hash_key(v, key_rule);
+        let mut hash: HashMap<JoinHashKey, Vec<usize>> = HashMap::with_capacity(rrows.len());
         for (ri, (_, row)) in rrows.iter().enumerate() {
             if let Some(k) = row.get(rcol_pos).and_then(to_key) {
                 hash.entry(k).or_default().push(ri);
@@ -686,6 +909,7 @@ impl QueryExecutor {
             &rschema,
             lprefix,
             rprefix,
+            on_residual,
         )?))
     }
 
@@ -1334,18 +1558,45 @@ impl QueryExecutor {
                 }
                 jschema.get_column_position(name)
             };
-            let (acc_pos, j_pos) = match (acc_resolve_in(&acc_cols, &lcol), jresolve(&lcol)) {
-                (Some(a), None) => match jresolve(&rcol) {
-                    Some(j) => (a, j),
-                    None => return Ok(None),
-                },
-                (None, Some(j)) => match acc_resolve_in(&acc_cols, &rcol) {
-                    Some(a) => (a, j),
-                    None => return Ok(None),
-                },
-                _ => return Ok(None), // ambiguous / unresolved
+            // 🔴 0.18.8: the qualifier says which side a name is on. The
+            // product resolution falls back on a unique bare suffix, so in a
+            // self-join (`FROM t a JOIN t b ON b.id = a.id`) `b.id` resolved on
+            // the product too — as `a.id` — the step read as ambiguous, and the
+            // whole statement went to the general path: a hash join that
+            // builds a SqlRow for every joined row (COUNT(*) over a 100K-row
+            // self-join on `id`: 370 ms here, 17 ms for the same join of two
+            // tables).
+            let on_product = |name: &str| -> Option<Option<usize>> {
+                let Some((q, _)) = name.split_once('.') else {
+                    return None; // unqualified: either side may have it
+                };
+                if q == jprefix {
+                    Some(None) // written for the table this step adds
+                } else if acc_prefixes.iter().any(|p| p == q) {
+                    Some(acc_cols.iter().position(|c| c == name))
+                } else {
+                    None // a qualifier no table here has: the lenient rules below
+                }
             };
-            let _ = j_pos;
+            let (acc_pos, j_pos) = match (on_product(&lcol), on_product(&rcol)) {
+                (Some(None), Some(Some(a))) => (Some(a), jresolve(&lcol)),
+                (Some(Some(a)), Some(None)) => (Some(a), jresolve(&rcol)),
+                _ => match (acc_resolve_in(&acc_cols, &lcol), jresolve(&lcol)) {
+                    (Some(a), None) => match jresolve(&rcol) {
+                        Some(j) => (Some(a), Some(j)),
+                        None => return Ok(None),
+                    },
+                    (None, Some(j)) => match acc_resolve_in(&acc_cols, &rcol) {
+                        Some(a) => (Some(a), Some(j)),
+                        None => return Ok(None),
+                    },
+                    _ => return Ok(None), // ambiguous / unresolved
+                },
+            };
+            let (acc_pos, j_pos) = match (acc_pos, j_pos) {
+                (Some(a), Some(j)) => (a, j),
+                _ => return Ok(None),
+            };
 
             // Projected scan of the joined table (see the pruning block above).
             let jproj: Vec<usize> = if prune {
@@ -1446,22 +1697,29 @@ impl QueryExecutor {
                 sc
             };
             // Build the hash side on the NEW table (probe accumulated rows).
-            let mut hash: HashMap<&Value, Vec<usize>> = HashMap::with_capacity(jrows.len());
+            // 🔴 0.18.8: the rows are keyed by `join_set_key` — the rule of
+            // `=` (`semantics::equal`). Keyed by the value itself, a BOOLEAN
+            // never met the integer 1 or 0 it equals (`COUNT(*) FROM flags f
+            // JOIN codes c ON f.on = c.n` was 0 where the join has rows), and
+            // with a DATE on one side and a TIMESTAMP on the other the two
+            // never met either — `COUNT(*) FROM a JOIN b ON a.d = b.ts` said 0
+            // while the same join with columns selected returned its rows.
+            let key_rule = JoinKeyRule::of_columns(
+                acc_types.get(acc_pos),
+                jschema.columns.get(j_pos).map(|c| &c.col_type),
+            );
+            let mut hash: HashMap<Value, Vec<usize>> = HashMap::with_capacity(jrows.len());
             for (ri, (_, rrow)) in jrows.iter().enumerate() {
-                if let Some(v) = rrow.get(j_idx) {
-                    hash.entry(v).or_default().push(ri);
+                if let Some(k) = rrow.get(j_idx).and_then(|v| join_set_key(v, key_rule)) {
+                    hash.entry(k.into_owned()).or_default().push(ri);
                 }
             }
             let mut next: Vec<Vec<Value>> = Vec::with_capacity(acc_rows.len());
             for arow in &acc_rows {
-                let Some(key) = arow.get(acc_pos) else {
-                    continue;
+                let Some(key) = arow.get(acc_pos).and_then(|v| join_set_key(v, key_rule)) else {
+                    continue; // no key column in the row, or NULL: never matches
                 };
-                // 🔑 NULL join keys never match (SQL: NULL = NULL is UNKNOWN).
-                if matches!(key, Value::Null) {
-                    continue;
-                }
-                if let Some(matches) = hash.get(key) {
+                if let Some(matches) = hash.get(key.as_ref()) {
                     for &ri in matches {
                         let mut combined = arow.clone();
                         combined.extend(jrows[ri].1.iter().cloned());
@@ -1729,6 +1987,19 @@ impl QueryExecutor {
             if let Some(ref ob) = stmt.order_by {
                 let mut specs: Vec<(usize, bool)> = Vec::new();
                 for oe in ob {
+                    // 🔴 0.18.8: an ordinal is the output column at that
+                    // position (`… GROUP BY a.k ORDER BY 1 LIMIT 5`). It went
+                    // by the name of the literal below, matched nothing, and
+                    // the whole statement was left to the general path.
+                    if let Expr::Literal(Value::Integer(n)) = &oe.expr {
+                        match usize::try_from(*n).ok().and_then(|n| n.checked_sub(1)) {
+                            Some(p) if p < out_names.len() => {
+                                specs.push((p, oe.asc));
+                                continue;
+                            }
+                            _ => return Ok(None),
+                        }
+                    }
                     let name = match &oe.expr {
                         Expr::Column(cn) => cn.clone(),
                         other => Self::expr_to_column_name(other),
@@ -1986,29 +2257,13 @@ impl QueryExecutor {
                 (right_rows, left_rows, false)
             }
         };
-        #[derive(Hash, PartialEq, Eq)]
-        enum HK {
-            Num(u64),
-            Text(String),
-            Bool(bool),
-        }
-        let to_hk = |v: &Value| -> Option<HK> {
-            match v {
-                Value::Integer(i) => {
-                    if *i >= -(1i64 << 53) && *i <= (1i64 << 53) {
-                        Some(HK::Num((*i as f64).to_bits()))
-                    } else {
-                        Some(HK::Num((*i as u64).wrapping_add(i64::MIN as u64)))
-                    }
-                }
-                Value::Float(f) => Some(HK::Num(f.to_bits())),
-                Value::Text(t) => Some(HK::Text(t.to_string())),
-                Value::Bool(b) => Some(HK::Bool(*b)),
-                _ => None,
-            }
-        };
+        // 🔴 0.18.8: the key of every hash join, `join_hash_key` — this path
+        // had a copy of its own: a BOOLEAN by itself, a FLOAT by its bits, and
+        // an integer above 2^53 under bits that are a float's (a tiny negative
+        // one), where it met whichever row held that float.
+        let to_hk = |v: &Value| join_hash_key(v, JoinKeyRule::Plain);
         use std::collections::HashMap;
-        let mut hash: HashMap<HK, Vec<usize>> = HashMap::with_capacity(expr_rows.len());
+        let mut hash: HashMap<JoinHashKey, Vec<usize>> = HashMap::with_capacity(expr_rows.len());
         for (ri, (_, row)) in expr_rows.iter().enumerate() {
             if let Ok(v) = self.evaluator.eval(&expr, row) {
                 if let Some(k) = to_hk(&v) {
@@ -2228,25 +2483,20 @@ impl QueryExecutor {
         }
 
         // ── Build right index: key → (ts, row) sorted by ts ──
-        #[derive(Clone, PartialEq, Eq, Hash)]
-        enum K {
-            I(i64),
-            T(String),
-            B(bool),
-            F(u64),
-        }
-        fn key_of(v: &Value) -> Option<K> {
-            match v {
-                Value::Integer(i) => Some(K::I(*i)),
-                Value::Text(t) => Some(K::T(t.as_str().to_string())),
-                Value::Bool(b) => Some(K::B(*b)),
-                Value::Float(f) => Some(K::F((*f + 0.0).to_bits())),
-                _ => None,
-            }
-        }
-        let mut right_index: HashMap<Option<K>, Vec<(i64, usize)>> = HashMap::new();
+        // 🔴 0.18.8: the key of every hash join, `join_hash_key` — this one
+        // had a copy of its own, in which an INT key never met a FLOAT one and
+        // a BOOLEAN met neither (`frames f ASOF JOIN joints j ON f.k = j.k`).
+        let key_rule = match (&k_l, &k_r) {
+            (Some(l), Some(r)) => self.join_key_rule(left_rows, l, right_rows, r),
+            _ => JoinKeyRule::Plain,
+        };
+        let key_of = |v: &Value| join_hash_key(v, key_rule);
+        // The key of every row and every probe of an ASOF JOIN without an
+        // equality: one bucket, the whole right table.
+        const GLOBAL: JoinHashKey = JoinHashKey::Integer(u64::MAX);
+        let mut right_index: HashMap<Option<JoinHashKey>, Vec<(i64, usize)>> = HashMap::new();
         for (ri, (_, row)) in right_rows.iter().enumerate() {
-            let k: K = match &k_r {
+            let k: JoinHashKey = match &k_r {
                 Some(kr) => match row.get(kr.as_str()) {
                     Some(kv) if !matches!(kv, Value::Null) => match key_of(kv) {
                         Some(k) => k,
@@ -2254,7 +2504,7 @@ impl QueryExecutor {
                     },
                     _ => continue, // NULL keys never match
                 },
-                None => K::I(i64::MIN), // global bucket
+                None => GLOBAL, // global bucket
             };
             let Some(tv) = row.get(&ts_right_col) else {
                 continue;
@@ -2279,12 +2529,12 @@ impl QueryExecutor {
             let ts_l_val = lrow.get(ts_left_col.as_str());
             let matched = match (ts_l_val, k_l.as_ref()) {
                 (Some(tv), k_l) => {
-                    let k: Option<K> = match k_l {
+                    let k: Option<JoinHashKey> = match k_l {
                         Some(kl) => match lrow.get(kl.as_str()) {
                             Some(kv) if !matches!(kv, Value::Null) => key_of(kv),
                             _ => None,
                         },
-                        None => Some(K::I(i64::MIN)), // global bucket
+                        None => Some(GLOBAL), // global bucket
                     };
                     let ts_l = ts_micros(Some(tv))?;
                     k.as_ref()
@@ -2375,11 +2625,37 @@ impl QueryExecutor {
                         .collect()
                 };
                 let (lc, rc) = self.extract_equi_join_columns(&on_equi).unwrap();
-                crate::trace_plan!(
-                    "join",
-                    "hash join {lc} = {rc} (single-side ON predicates pushed to each input)"
-                );
-                return self.hash_join_inner(&lf, &rf, &lc, &rc);
+                if Self::equi_columns_span_sides(left_rows, right_rows, &lc, &rc) {
+                    crate::trace_plan!(
+                        "join",
+                        "hash join {lc} = {rc} (single-side ON predicates pushed to each input)"
+                    );
+                    return self.hash_join_inner(&lf, &rf, &lc, &rc);
+                }
+            }
+        }
+        // 🔴 0.18.8: the other conjuncts name both sides (or are anything
+        // else) — the equality still picks the candidate pairs
+        // (`hash_join_on_condition`). Until now: the nested loop below.
+        if !on_residual.is_empty() {
+            if let Some((left_col, right_col)) = self.extract_equi_join_columns(&on_equi) {
+                if Self::equi_columns_span_sides(left_rows, right_rows, &left_col, &right_col) {
+                    crate::trace_plan!(
+                        "join",
+                        "hash join {left_col} = {right_col}, then ON on each matched pair"
+                    );
+                    return self.hash_join_on_condition(
+                        left_rows,
+                        right_rows,
+                        &left_col,
+                        &right_col,
+                        on_condition,
+                        false,
+                        false,
+                        &SqlRow::new(),
+                        &SqlRow::new(),
+                    );
+                }
             }
         }
         // Try to detect equi-join (col1 = col2) for Hash Join optimization.
@@ -2388,8 +2664,10 @@ impl QueryExecutor {
         if on_residual.is_empty() {
             if let Some((left_col, right_col)) = self.extract_equi_join_columns(&on_equi) {
                 // 🚀 Use Hash Join (O(N + M))
-                crate::trace_plan!("join", "hash join {left_col} = {right_col}");
-                return self.hash_join_inner(left_rows, right_rows, &left_col, &right_col);
+                if Self::equi_columns_span_sides(left_rows, right_rows, &left_col, &right_col) {
+                    crate::trace_plan!("join", "hash join {left_col} = {right_col}");
+                    return self.hash_join_inner(left_rows, right_rows, &left_col, &right_col);
+                }
             }
             // 🔑 计算键 hash: `col = 单表表达式` (a.id = b.id - 1) — 此前
             // 嵌套循环 O(N×M) 逐候选建 SqlRow (2K×20K 自 join 23.5min)。
@@ -2428,6 +2706,24 @@ impl QueryExecutor {
         Ok(result)
     }
 
+    /// 🔴 0.18.8: how the two key columns of a general-path join compare
+    /// (`semantics::JoinKeyRule`). There is no schema here; a column has one
+    /// type, and the first value of each side that is not NULL says which.
+    fn join_key_rule(
+        &self,
+        left_rows: &[(u64, SqlRow)],
+        left_col: &str,
+        right_rows: &[(u64, SqlRow)],
+        right_col: &str,
+    ) -> JoinKeyRule {
+        // A column has one type: the first value that is not NULL says which.
+        fn first<'r>(rows: &'r [(u64, SqlRow)], col: &str) -> Option<&'r Value> {
+            rows.iter()
+                .find_map(|(_, row)| row.get(col).filter(|v| !matches!(v, Value::Null)))
+        }
+        JoinKeyRule::of_values(first(left_rows, left_col), first(right_rows, right_col))
+    }
+
     /// 🚀 Hash Join for equi-join (col1 = col2)
     /// Time complexity: O(N + M) instead of O(N × M)
     /// ⚡ P0 Optimization: Use typed HashKey instead of format!("{:?}")
@@ -2451,50 +2747,10 @@ impl QueryExecutor {
         let left_col = left_col.as_str();
         let right_col = right_col.as_str();
 
-        // Hash key type — preserves full i64 precision
-        #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-        enum HashKey {
-            Numeric(u64), // f64::to_bits() for Float and small Integer (< 2^53)
-            Integer(u64), // i64::to_bits() for Integer, preserves full 64-bit range
-            Text(String),
-            Bool(bool),
-        }
-
-        #[inline]
-        fn to_hash_key(value: &Value) -> Option<HashKey> {
-            match value {
-                Value::Integer(i) => {
-                    // Small integers (within f64 exact range) use Numeric for cross-type
-                    // matching with Float columns. Large integers use Integer to preserve
-                    // full 64-bit precision.
-                    const EXACT_MAX: i64 = 1i64 << 53; // 2^53, max exact i64 in f64
-                    if *i >= -EXACT_MAX && *i <= EXACT_MAX {
-                        Some(HashKey::Numeric((*i as f64).to_bits()))
-                    } else {
-                        Some(HashKey::Integer((*i as u64).wrapping_add(i64::MIN as u64)))
-                    }
-                }
-                // Normalize -0.0 → +0.0 so they hash/match as equal (IEEE-754:
-                // 0.0 == -0.0, but their bit patterns differ). Adding 0.0 turns
-                // -0.0 into +0.0; non-zero values are unchanged.
-                Value::Float(f) => Some(HashKey::Numeric((f + 0.0).to_bits())),
-                Value::Text(s) => Some(HashKey::Text(s.to_string())),
-                Value::Bool(b) => Some(HashKey::Bool(*b)),
-                Value::Null => None, // SQL: NULL != NULL in joins
-                // 🚨 Timestamp: hash on micros (matches Integer with the same
-                // numeric value). Without this, JOIN ON ts = ts returned 0 rows
-                // (fell into _ => None → no hash entry).
-                Value::Timestamp(t) => {
-                    let i = t.as_micros();
-                    if (-(1i64 << 53)..=(1i64 << 53)).contains(&i) {
-                        Some(HashKey::Numeric((i as f64).to_bits()))
-                    } else {
-                        Some(HashKey::Integer((i as u64).wrapping_add(i64::MIN as u64)))
-                    }
-                }
-                _ => None,
-            }
-        }
+        // 🔴 0.18.8: the key function of every hash join — see `join_hash_key`.
+        type HashKey = JoinHashKey;
+        let key_rule = self.join_key_rule(left_rows, left_col, right_rows, right_col);
+        let to_hash_key = |value: &Value| join_hash_key(value, key_rule);
 
         // Step 1: Build hash table on smaller table (right)
         // 🚀 预分配：假设负载因子 0.75
@@ -2534,6 +2790,122 @@ impl QueryExecutor {
         Ok(result)
     }
 
+    /// 🔴 0.18.8: a hash join for an `ON` that is an equality AND other
+    /// conditions. Such an `ON` took the hash join only when every other
+    /// conjunct was a `column op literal` of one side; one that names both
+    /// sides (`ON a.id = b.id AND a.ts >= b.start`, `ON a.k = b.k AND a.v <>
+    /// b.v`, `… AND a.w = b.v * 2`) sent every pair of rows through
+    /// `combine_rows` and the evaluator — N × M, minutes for two 30K-row
+    /// tables. The equality picks the candidate pairs here, with the keys of
+    /// `hash_join_inner`, and the whole `ON` is evaluated on each candidate,
+    /// as the nested loop evaluates it on every pair. A pair the equality
+    /// rules out cannot make the condition true: the equality is one of its
+    /// conjuncts.
+    ///
+    /// `keep_left` / `keep_right`: the unmatched rows of a LEFT / RIGHT /
+    /// FULL join, NULL-extended from `null_left_row` / `null_right_row`. The
+    /// output is in the order of the nested loop.
+    fn hash_join_on_condition(
+        &self,
+        left_rows: &[(u64, SqlRow)],
+        right_rows: &[(u64, SqlRow)],
+        left_col: &str,
+        right_col: &str,
+        on_condition: &Expr,
+        keep_left: bool,
+        keep_right: bool,
+        null_left_row: &SqlRow,
+        null_right_row: &SqlRow,
+    ) -> Result<Vec<(u64, SqlRow)>> {
+        use std::collections::HashMap;
+
+        let (left_col, right_col) =
+            Self::normalize_join_columns(left_rows, right_rows, left_col, right_col);
+        let (left_col, right_col) = (left_col.as_str(), right_col.as_str());
+        let key_rule = self.join_key_rule(left_rows, left_col, right_rows, right_col);
+        let key_of = |row: &SqlRow, col: &str| {
+            row.get(col)
+                .and_then(|value| join_hash_key(value, key_rule))
+        };
+        let condition_holds = |row: &SqlRow| {
+            self.evaluator
+                .eval(on_condition, row)
+                .and_then(|val| self.to_bool(&val))
+                .unwrap_or(false)
+        };
+
+        let mut result = Vec::new();
+        let mut next_id = 1u64;
+
+        if keep_right && !keep_left {
+            // RIGHT JOIN: each right row, then its left rows.
+            let mut table: HashMap<JoinHashKey, Vec<&SqlRow>> =
+                HashMap::with_capacity(left_rows.len());
+            for (_, left_row) in left_rows {
+                if let Some(key) = key_of(left_row, left_col) {
+                    table.entry(key).or_default().push(left_row);
+                }
+            }
+            for (_, right_row) in right_rows {
+                let mut matched = false;
+                if let Some(key) = key_of(right_row, right_col) {
+                    if let Some(candidates) = table.get(&key) {
+                        for left_row in candidates {
+                            let combined = self.combine_rows(left_row, right_row);
+                            if condition_holds(&combined) {
+                                result.push((next_id, combined));
+                                next_id += 1;
+                                matched = true;
+                            }
+                        }
+                    }
+                }
+                if !matched {
+                    result.push((next_id, self.combine_rows(null_left_row, right_row)));
+                    next_id += 1;
+                }
+            }
+            return Ok(result);
+        }
+
+        let mut table: HashMap<JoinHashKey, Vec<usize>> = HashMap::with_capacity(right_rows.len());
+        for (ri, (_, right_row)) in right_rows.iter().enumerate() {
+            if let Some(key) = key_of(right_row, right_col) {
+                table.entry(key).or_default().push(ri);
+            }
+        }
+        let mut right_matched = vec![false; right_rows.len()];
+        for (_, left_row) in left_rows {
+            let mut matched = false;
+            if let Some(key) = key_of(left_row, left_col) {
+                if let Some(candidates) = table.get(&key) {
+                    for &ri in candidates {
+                        let combined = self.combine_rows(left_row, &right_rows[ri].1);
+                        if condition_holds(&combined) {
+                            result.push((next_id, combined));
+                            next_id += 1;
+                            matched = true;
+                            right_matched[ri] = true;
+                        }
+                    }
+                }
+            }
+            if !matched && keep_left {
+                result.push((next_id, self.combine_rows(left_row, null_right_row)));
+                next_id += 1;
+            }
+        }
+        if keep_right {
+            for (ri, (_, right_row)) in right_rows.iter().enumerate() {
+                if !right_matched[ri] {
+                    result.push((next_id, self.combine_rows(null_left_row, right_row)));
+                    next_id += 1;
+                }
+            }
+        }
+        Ok(result)
+    }
+
     /// Extract equi-join columns from ON condition
     /// Returns Some((left_col, right_col)) if condition is "col1 = col2", otherwise None
     pub(super) fn extract_equi_join_columns(&self, expr: &Expr) -> Option<(String, String)> {
@@ -2543,6 +2915,13 @@ impl QueryExecutor {
                 if let (Expr::Column(left_col), Expr::Column(right_col)) =
                     (left.as_ref(), right.as_ref())
                 {
+                    // 🔴 0.18.8: `ON a.k = a.k` names one column twice. Every
+                    // hash path took it for an equi-join of the two sides —
+                    // stripped to the bare name, it joined `a.k` with `b.k`
+                    // (4 rows where the condition is true for 12).
+                    if left_col.eq_ignore_ascii_case(right_col) {
+                        return None;
+                    }
                     return Some((left_col.clone(), right_col.clone()));
                 }
             }
@@ -2569,16 +2948,7 @@ impl QueryExecutor {
         right_col: &str,
     ) -> (String, String) {
         // Check if a column name resolves against a row's keys.
-        // Matches exact key, or any key ending in ".<col>" (table-qualified).
-        #[inline]
-        fn row_has_col(row: &SqlRow, col: &str) -> bool {
-            if row.contains_key(col) {
-                return true;
-            }
-            let suffix = format!(".{}", col);
-            row.keys()
-                .any(|k| !k.starts_with("__") && k.ends_with(&suffix))
-        }
+        let row_has_col = |row: &SqlRow, col: &str| Self::row_has_col(row, col);
         let (left_sample, right_sample) = match (left_rows.first(), right_rows.first()) {
             (Some((_, l)), Some((_, r))) => (l, r),
             _ => return (left_col.to_string(), right_col.to_string()),
@@ -2601,6 +2971,47 @@ impl QueryExecutor {
                 (left_col.to_string(), right_col.to_string())
             }
         }
+    }
+
+    /// Does a column name resolve against a row's keys? The exact key, or any
+    /// key ending in ".<col>" (table-qualified).
+    #[inline]
+    fn row_has_col(row: &SqlRow, col: &str) -> bool {
+        if row.contains_key(col) {
+            return true;
+        }
+        let suffix = format!(".{}", col);
+        row.keys()
+            .any(|k| !k.starts_with("__") && k.ends_with(&suffix))
+    }
+
+    /// Do the two columns of an equi-join condition live on different sides —
+    /// one in the left rows, the other in the right rows?
+    ///
+    /// 🔴 0.18.8: the hash paths keyed the right side on whatever the right
+    /// operand named. When both operands named columns of the LEFT table
+    /// (`ON a.k = a.id`, or `a.k` next to a column no table has), the right
+    /// rows had no such key and the join came back empty. The callers fall
+    /// back to the nested loop, which evaluates the condition as written.
+    fn equi_columns_span_sides(
+        left_rows: &[(u64, SqlRow)],
+        right_rows: &[(u64, SqlRow)],
+        left_col: &str,
+        right_col: &str,
+    ) -> bool {
+        let (Some((_, l)), Some((_, r))) = (left_rows.first(), right_rows.first()) else {
+            return true;
+        };
+        let (l_in_left, l_in_right) = (
+            Self::row_has_col(l, left_col),
+            Self::row_has_col(r, left_col),
+        );
+        let (r_in_left, r_in_right) = (
+            Self::row_has_col(l, right_col),
+            Self::row_has_col(r, right_col),
+        );
+        (l_in_left && r_in_right && !l_in_right && !r_in_left)
+            || (l_in_right && r_in_left && !l_in_left && !r_in_right)
     }
 
     /// LEFT JOIN: all rows from left, matched rows from right (NULL if no match)
@@ -2636,6 +3047,18 @@ impl QueryExecutor {
             Some(e) => (e, residual),
             None => (on.clone(), Vec::new()),
         }
+    }
+
+    /// 🔴 0.18.8: the other conjuncts of an `ON` as one expression — `None`
+    /// when the equality is all there is.
+    pub(super) fn conjunction_of(leaves: &[Expr]) -> Option<Expr> {
+        let mut leaves = leaves.iter();
+        let first = leaves.next()?.clone();
+        Some(leaves.fold(first, |acc, e| Expr::BinaryOp {
+            left: Box::new(acc),
+            op: BinaryOperator::And,
+            right: Box::new(e.clone()),
+        }))
     }
 
     /// 残余叶 → (`限定列` op literal), 不做 schema 判定 (调用方判归属)。
@@ -2742,25 +3165,53 @@ impl QueryExecutor {
                     }
                 }
                 let (lc, rc) = self.extract_equi_join_columns(&on_equi).unwrap();
-                crate::trace_plan!(
-                    "join",
-                    "left hash join {lc} = {rc} (right-side ON predicates pushed down)"
-                );
-                return self.hash_join_left(left_rows, &right_f, &lc, &rc, &null_right_row);
+                if Self::equi_columns_span_sides(left_rows, right_rows, &lc, &rc) {
+                    crate::trace_plan!(
+                        "join",
+                        "left hash join {lc} = {rc} (right-side ON predicates pushed down)"
+                    );
+                    return self.hash_join_left(left_rows, &right_f, &lc, &rc, &null_right_row);
+                }
+            }
+        }
+        // 🔴 0.18.8: a residual that names both sides — the equality picks the
+        // candidate pairs, the whole `ON` is evaluated on each of them
+        // (`hash_join_on_condition`). Until now: the nested loop below.
+        if !on_residual.is_empty() {
+            if let Some((left_col, right_col)) = self.extract_equi_join_columns(&on_equi) {
+                if Self::equi_columns_span_sides(left_rows, right_rows, &left_col, &right_col) {
+                    crate::trace_plan!(
+                        "join",
+                        "left hash join {left_col} = {right_col}, then ON on each matched pair"
+                    );
+                    return self.hash_join_on_condition(
+                        left_rows,
+                        right_rows,
+                        &left_col,
+                        &right_col,
+                        on_condition,
+                        true,
+                        false,
+                        &SqlRow::new(),
+                        &null_right_row,
+                    );
+                }
             }
         }
         // Try hash join optimization for equi-join.
         // 🔑 仅当残余为空 (纯等值 ON) — 否则 hash 丢残余条件。
         if on_residual.is_empty() {
             if let Some((left_col, right_col)) = self.extract_equi_join_columns(&on_equi) {
-                crate::trace_plan!("join", "left hash join {left_col} = {right_col}");
-                return self.hash_join_left(
-                    left_rows,
-                    right_rows,
-                    &left_col,
-                    &right_col,
-                    &null_right_row,
-                );
+                if Self::equi_columns_span_sides(left_rows, right_rows, &left_col, &right_col) {
+                    crate::trace_plan!("join", "left hash join {left_col} = {right_col}");
+                    return self.hash_join_left(
+                        left_rows,
+                        right_rows,
+                        &left_col,
+                        &right_col,
+                        &null_right_row,
+                    );
+                }
             }
         }
 
@@ -2814,48 +3265,10 @@ impl QueryExecutor {
         let left_col = left_col.as_str();
         let right_col = right_col.as_str();
 
-        #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-        enum HashKey {
-            Numeric(u64),
-            Integer(u64),
-            Text(String),
-            Bool(bool),
-        }
-
-        #[inline]
-        fn to_hash_key(value: &Value) -> Option<HashKey> {
-            match value {
-                Value::Integer(i) => {
-                    // Small integers (within f64 exact range) use Numeric for cross-type
-                    // matching with Float columns. Large integers use Integer to preserve
-                    // full 64-bit precision.
-                    const EXACT_MAX: i64 = 1i64 << 53; // 2^53, max exact i64 in f64
-                    if *i >= -EXACT_MAX && *i <= EXACT_MAX {
-                        Some(HashKey::Numeric((*i as f64).to_bits()))
-                    } else {
-                        Some(HashKey::Integer((*i as u64).wrapping_add(i64::MIN as u64)))
-                    }
-                }
-                // Normalize -0.0 → +0.0 so they hash/match as equal (IEEE-754:
-                // 0.0 == -0.0, but their bit patterns differ). Adding 0.0 turns
-                // -0.0 into +0.0; non-zero values are unchanged.
-                Value::Float(f) => Some(HashKey::Numeric((f + 0.0).to_bits())),
-                Value::Text(s) => Some(HashKey::Text(s.to_string())),
-                Value::Bool(b) => Some(HashKey::Bool(*b)),
-                Value::Null => None, // SQL: NULL != NULL in joins
-                // 🚨 Timestamp: hash on micros (matches Integer). Without this,
-                // JOIN ON ts = ts returned 0 rows (fell into _ => None).
-                Value::Timestamp(t) => {
-                    let i = t.as_micros();
-                    if (-(1i64 << 53)..=(1i64 << 53)).contains(&i) {
-                        Some(HashKey::Numeric((i as f64).to_bits()))
-                    } else {
-                        Some(HashKey::Integer((i as u64).wrapping_add(i64::MIN as u64)))
-                    }
-                }
-                _ => None,
-            }
-        }
+        // 🔴 0.18.8: the key function of every hash join — see `join_hash_key`.
+        type HashKey = JoinHashKey;
+        let key_rule = self.join_key_rule(left_rows, left_col, right_rows, right_col);
+        let to_hash_key = |value: &Value| join_hash_key(value, key_rule);
 
         // Build hash table on right
         let mut hash_table: HashMap<HashKey, Vec<&SqlRow>> =
@@ -2914,16 +3327,43 @@ impl QueryExecutor {
             .map(|col| (col.name.clone(), Value::Null))
             .collect();
 
+        // 🔴 0.18.8: an `ON` of an equality AND other conditions took the
+        // nested loop below — every pair of rows combined and evaluated.
+        let (on_equi, on_residual) = Self::split_on_conjunction(on_condition);
+        if !on_residual.is_empty() {
+            if let Some((left_col, right_col)) = self.extract_equi_join_columns(&on_equi) {
+                if Self::equi_columns_span_sides(left_rows, right_rows, &left_col, &right_col) {
+                    crate::trace_plan!(
+                        "join",
+                        "right hash join {left_col} = {right_col}, then ON on each matched pair"
+                    );
+                    return self.hash_join_on_condition(
+                        left_rows,
+                        right_rows,
+                        &left_col,
+                        &right_col,
+                        on_condition,
+                        false,
+                        true,
+                        &null_left_row,
+                        &SqlRow::new(),
+                    );
+                }
+            }
+        }
+
         // Try hash join optimization for equi-join
         if let Some((left_col, right_col)) = self.extract_equi_join_columns(on_condition) {
-            crate::trace_plan!("join", "right hash join {left_col} = {right_col}");
-            return self.hash_join_right(
-                left_rows,
-                right_rows,
-                &left_col,
-                &right_col,
-                &null_left_row,
-            );
+            if Self::equi_columns_span_sides(left_rows, right_rows, &left_col, &right_col) {
+                crate::trace_plan!("join", "right hash join {left_col} = {right_col}");
+                return self.hash_join_right(
+                    left_rows,
+                    right_rows,
+                    &left_col,
+                    &right_col,
+                    &null_left_row,
+                );
+            }
         }
 
         // Fallback: nested loop
@@ -2976,48 +3416,10 @@ impl QueryExecutor {
         let left_col = left_col.as_str();
         let right_col = right_col.as_str();
 
-        #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-        enum HashKey {
-            Numeric(u64),
-            Integer(u64),
-            Text(String),
-            Bool(bool),
-        }
-
-        #[inline]
-        fn to_hash_key(value: &Value) -> Option<HashKey> {
-            match value {
-                Value::Integer(i) => {
-                    // Small integers (within f64 exact range) use Numeric for cross-type
-                    // matching with Float columns. Large integers use Integer to preserve
-                    // full 64-bit precision.
-                    const EXACT_MAX: i64 = 1i64 << 53; // 2^53, max exact i64 in f64
-                    if *i >= -EXACT_MAX && *i <= EXACT_MAX {
-                        Some(HashKey::Numeric((*i as f64).to_bits()))
-                    } else {
-                        Some(HashKey::Integer((*i as u64).wrapping_add(i64::MIN as u64)))
-                    }
-                }
-                // Normalize -0.0 → +0.0 so they hash/match as equal (IEEE-754:
-                // 0.0 == -0.0, but their bit patterns differ). Adding 0.0 turns
-                // -0.0 into +0.0; non-zero values are unchanged.
-                Value::Float(f) => Some(HashKey::Numeric((f + 0.0).to_bits())),
-                Value::Text(s) => Some(HashKey::Text(s.to_string())),
-                Value::Bool(b) => Some(HashKey::Bool(*b)),
-                Value::Null => None, // SQL: NULL != NULL in joins
-                // 🚨 Timestamp: hash on micros (matches Integer). Without this,
-                // JOIN ON ts = ts returned 0 rows (fell into _ => None).
-                Value::Timestamp(t) => {
-                    let i = t.as_micros();
-                    if (-(1i64 << 53)..=(1i64 << 53)).contains(&i) {
-                        Some(HashKey::Numeric((i as f64).to_bits()))
-                    } else {
-                        Some(HashKey::Integer((i as u64).wrapping_add(i64::MIN as u64)))
-                    }
-                }
-                _ => None,
-            }
-        }
+        // 🔴 0.18.8: the key function of every hash join — see `join_hash_key`.
+        type HashKey = JoinHashKey;
+        let key_rule = self.join_key_rule(left_rows, left_col, right_rows, right_col);
+        let to_hash_key = |value: &Value| join_hash_key(value, key_rule);
 
         // Build hash table on left
         let mut hash_table: HashMap<HashKey, Vec<&SqlRow>> =
@@ -3082,17 +3484,44 @@ impl QueryExecutor {
             .map(|col| (col.name.clone(), Value::Null))
             .collect();
 
+        // 🔴 0.18.8: an `ON` of an equality AND other conditions took the
+        // nested loop below — every pair of rows combined and evaluated.
+        let (on_equi, on_residual) = Self::split_on_conjunction(on_condition);
+        if !on_residual.is_empty() {
+            if let Some((left_col, right_col)) = self.extract_equi_join_columns(&on_equi) {
+                if Self::equi_columns_span_sides(left_rows, right_rows, &left_col, &right_col) {
+                    crate::trace_plan!(
+                        "join",
+                        "full hash join {left_col} = {right_col}, then ON on each matched pair"
+                    );
+                    return self.hash_join_on_condition(
+                        left_rows,
+                        right_rows,
+                        &left_col,
+                        &right_col,
+                        on_condition,
+                        true,
+                        true,
+                        &null_left_row,
+                        &null_right_row,
+                    );
+                }
+            }
+        }
+
         // Try hash join optimization for equi-join
         if let Some((left_col, right_col)) = self.extract_equi_join_columns(on_condition) {
-            crate::trace_plan!("join", "full hash join {left_col} = {right_col}");
-            return self.hash_join_full(
-                left_rows,
-                right_rows,
-                &left_col,
-                &right_col,
-                &null_left_row,
-                &null_right_row,
-            );
+            if Self::equi_columns_span_sides(left_rows, right_rows, &left_col, &right_col) {
+                crate::trace_plan!("join", "full hash join {left_col} = {right_col}");
+                return self.hash_join_full(
+                    left_rows,
+                    right_rows,
+                    &left_col,
+                    &right_col,
+                    &null_left_row,
+                    &null_right_row,
+                );
+            }
         }
 
         // Fallback: nested loop
@@ -3156,48 +3585,10 @@ impl QueryExecutor {
         let left_col = left_col.as_str();
         let right_col = right_col.as_str();
 
-        #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-        enum HashKey {
-            Numeric(u64),
-            Integer(u64),
-            Text(String),
-            Bool(bool),
-        }
-
-        #[inline]
-        fn to_hash_key(value: &Value) -> Option<HashKey> {
-            match value {
-                Value::Integer(i) => {
-                    // Small integers (within f64 exact range) use Numeric for cross-type
-                    // matching with Float columns. Large integers use Integer to preserve
-                    // full 64-bit precision.
-                    const EXACT_MAX: i64 = 1i64 << 53; // 2^53, max exact i64 in f64
-                    if *i >= -EXACT_MAX && *i <= EXACT_MAX {
-                        Some(HashKey::Numeric((*i as f64).to_bits()))
-                    } else {
-                        Some(HashKey::Integer((*i as u64).wrapping_add(i64::MIN as u64)))
-                    }
-                }
-                // Normalize -0.0 → +0.0 so they hash/match as equal (IEEE-754:
-                // 0.0 == -0.0, but their bit patterns differ). Adding 0.0 turns
-                // -0.0 into +0.0; non-zero values are unchanged.
-                Value::Float(f) => Some(HashKey::Numeric((f + 0.0).to_bits())),
-                Value::Text(s) => Some(HashKey::Text(s.to_string())),
-                Value::Bool(b) => Some(HashKey::Bool(*b)),
-                Value::Null => None, // SQL: NULL != NULL in joins
-                // 🚨 Timestamp: hash on micros (matches Integer). Without this,
-                // JOIN ON ts = ts returned 0 rows (fell into _ => None).
-                Value::Timestamp(t) => {
-                    let i = t.as_micros();
-                    if (-(1i64 << 53)..=(1i64 << 53)).contains(&i) {
-                        Some(HashKey::Numeric((i as f64).to_bits()))
-                    } else {
-                        Some(HashKey::Integer((i as u64).wrapping_add(i64::MIN as u64)))
-                    }
-                }
-                _ => None,
-            }
-        }
+        // 🔴 0.18.8: the key function of every hash join — see `join_hash_key`.
+        type HashKey = JoinHashKey;
+        let key_rule = self.join_key_rule(left_rows, left_col, right_rows, right_col);
+        let to_hash_key = |value: &Value| join_hash_key(value, key_rule);
 
         // Build hash table on right
         let mut hash_table: HashMap<HashKey, Vec<(usize, &SqlRow)>> =
@@ -3283,6 +3674,13 @@ impl QueryExecutor {
             || subquery_stmt.order_by.is_some()
             || subquery_stmt.distinct
             || subquery_stmt.having.is_some()
+            // 🔴 0.18.8: LIMIT / OFFSET / LATEST BY cut the subquery's result,
+            // and this path read every matching row instead — `x NOT IN
+            // (SELECT x FROM t … LIMIT 1)` answered with the whole column in
+            // the set.
+            || subquery_stmt.limit.is_some()
+            || subquery_stmt.offset.is_some()
+            || subquery_stmt.latest_by.is_some()
         {
             return None;
         }

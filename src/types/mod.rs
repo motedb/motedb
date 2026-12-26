@@ -340,7 +340,7 @@ fn float_eq(a: f64, b: f64) -> bool {
 }
 
 /// Canonical f64 bits for hashing: normalizes NaN to a single representation, -0.0 → 0.0.
-fn canonical_float_bits(f: f64) -> u64 {
+pub(crate) fn canonical_float_bits(f: f64) -> u64 {
     if f.is_nan() {
         return u64::MAX;
     }
@@ -348,6 +348,18 @@ fn canonical_float_bits(f: f64) -> u64 {
         return 0.0f64.to_bits();
     }
     f.to_bits()
+}
+
+/// 🔴 0.18.8: the `canonical_float_bits` an integer shares with every float
+/// SQL `=` calls equal to it — `Some` when one such float exists (the integer
+/// is exactly an `f64`: everything up to 2^53, and multiples of a power of two
+/// above), `None` when no float equals the integer. A hash join keys an
+/// integer and a float column together by this: `9007199254740994` and
+/// `9007199254740994.0` are equal (`int_float_eq`) and have the same key,
+/// `9007199254740993` has no float to be found under and keeps its own key.
+pub(crate) fn int_as_float_bits(i: i64) -> Option<u64> {
+    let f = i as f64;
+    (f as i64 == i).then(|| canonical_float_bits(f))
 }
 
 /// Precise integer-vs-float equality that avoids precision loss for |i| > 2^53.

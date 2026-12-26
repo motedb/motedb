@@ -1071,6 +1071,18 @@ impl MoteDB {
                         row[i] = crate::types::Value::Integer(*f as i64);
                     }
                 }
+                // 🔴 0.18.8: a TIMESTAMP value in an INT column is its
+                // microseconds — the number a timestamp compares equal to.
+                // Validation accepts the pair for compatibility, and the
+                // integer encoder, which has no arm for a timestamp, wrote 0:
+                // `INSERT INTO n SELECT id, ts FROM events` turned every
+                // timestamp into 0.
+                if *ct == crate::types::ColumnType::Integer {
+                    if let Some(crate::types::Value::Timestamp(ts)) = row.get(i) {
+                        let micros = ts.as_micros();
+                        row[i] = crate::types::Value::Integer(micros);
+                    }
+                }
             }
             if matches!(ct, crate::types::ColumnType::Float) {
                 match row.get(i) {

@@ -126,6 +126,98 @@ fn literal_column_name(v: &Value) -> String {
     }
 }
 
+/// The direct sub-expressions of a compound node — operator operands, function
+/// arguments, the parts of `IN` / `BETWEEN` / `LIKE` / `CASE` / `IS NULL`.
+/// Leaves (column, literal, window function) and nodes that hold a statement
+/// (`EXISTS`, `IN (SELECT …)`, a scalar subquery) have none here: their
+/// subqueries are other scopes.
+fn for_each_child<'a>(expr: &'a Expr, visit: &mut dyn FnMut(&'a Expr)) {
+    match expr {
+        Expr::BinaryOp { left, right, .. } => {
+            visit(left);
+            visit(right);
+        }
+        Expr::UnaryOp { expr, .. } | Expr::IsNull { expr, .. } => visit(expr),
+        Expr::FunctionCall { args, .. } => {
+            for a in args {
+                visit(a);
+            }
+        }
+        Expr::In { expr, list, .. } => {
+            visit(expr);
+            for e in list {
+                visit(e);
+            }
+        }
+        Expr::InHashset { expr, .. } => visit(expr),
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            visit(expr);
+            visit(low);
+            visit(high);
+        }
+        Expr::Like { expr, pattern, .. } => {
+            visit(expr);
+            visit(pattern);
+        }
+        Expr::Case { whens, else_expr } => {
+            for (c, v) in whens {
+                visit(c);
+                visit(v);
+            }
+            if let Some(e) = else_expr {
+                visit(e);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `for_each_child`, in place.
+fn for_each_child_mut(expr: &mut Expr, visit: &mut dyn FnMut(&mut Expr)) {
+    match expr {
+        Expr::BinaryOp { left, right, .. } => {
+            visit(left);
+            visit(right);
+        }
+        Expr::UnaryOp { expr, .. } | Expr::IsNull { expr, .. } => visit(expr),
+        Expr::FunctionCall { args, .. } => {
+            for a in args {
+                visit(a);
+            }
+        }
+        Expr::In { expr, list, .. } => {
+            visit(expr);
+            for e in list {
+                visit(e);
+            }
+        }
+        Expr::InHashset { expr, .. } => visit(expr),
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            visit(expr);
+            visit(low);
+            visit(high);
+        }
+        Expr::Like { expr, pattern, .. } => {
+            visit(expr);
+            visit(pattern);
+        }
+        Expr::Case { whens, else_expr } => {
+            for (c, v) in whens {
+                visit(c);
+                visit(v);
+            }
+            if let Some(e) = else_expr {
+                visit(e);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// SQL spelling of a binary operator, for generated column names.
 fn binary_operator_sql(op: &crate::sql::ast::BinaryOperator) -> &'static str {
     use crate::sql::ast::BinaryOperator as B;
@@ -1684,6 +1776,11 @@ impl CompiledWhere {
             CompiledWhere::InHash(pos, set, negated, has_null) => {
                 // SQL: NULL IN (...) → NULL (false); NULL NOT IN (...) → false
                 Some(row.get(*pos).is_some_and(|v| {
+                    // 🔴 0.18.8: an empty set matches nothing, so NOT IN keeps
+                    // every row — the NULL ones too.
+                    if set.is_empty() && !*has_null {
+                        return *negated;
+                    }
                     if matches!(v, Value::Null) {
                         return false;
                     }
@@ -1818,6 +1915,11 @@ impl CompiledWhere {
             CompiledWhere::InHash(pos, set, negated, has_null) => {
                 let idx = (*pos_to_idx).get(*pos)?.as_ref()?;
                 Some(row.get(*idx).is_some_and(|v| {
+                    // 🔴 0.18.8: an empty set matches nothing, so NOT IN keeps
+                    // every row — the NULL ones too.
+                    if set.is_empty() && !*has_null {
+                        return *negated;
+                    }
                     if matches!(v, Value::Null) {
                         return false;
                     }
@@ -4819,8 +4921,22 @@ impl QueryExecutor {
             // output, NULLS FIRST / LAST).
             let names: Vec<&str> = columns.iter().map(String::as_str).collect();
             for clause in order_by {
-                if let Expr::Literal(Value::Integer(n)) = &clause.expr {
-                    let in_range = usize::try_from(*n)
+                let ordinal = match &clause.expr {
+                    Expr::Literal(Value::Integer(n)) => Some(*n),
+                    // 🔴 0.18.8: `ORDER BY -1` — see `check_order_by_ordinals`.
+                    Expr::UnaryOp {
+                        op: crate::sql::ast::UnaryOperator::Minus,
+                        expr,
+                    } if matches!(expr.as_ref(), Expr::Literal(Value::Integer(_))) => {
+                        match expr.as_ref() {
+                            Expr::Literal(Value::Integer(n)) => Some(n.saturating_neg()),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(n) = ordinal {
+                    let in_range = usize::try_from(n)
                         .ok()
                         .and_then(|n| n.checked_sub(1))
                         .is_some_and(|i| i < columns.len());
@@ -5112,14 +5228,24 @@ impl QueryExecutor {
         // expression per row, so nested windows resolve like any column.
         // (v1 only recognized top-level window columns and evaluated nested
         // ones to silent NULLs.)
-        let mut base_stmt = stmt.clone();
-        let mut win_specs: Vec<(
+        type WindowSpec = (
             usize,
             WindowFunc,
             Option<Vec<String>>,
             Option<Vec<OrderByExpr>>,
             Option<crate::sql::ast::WindowFrame>,
-        )> = Vec::new();
+        );
+        let mut base_stmt = stmt.clone();
+        // 🔴 0.18.8: the base is only the window's source. `ORDER BY` / `LIMIT`
+        // / `OFFSET` belong to the result and are applied after the window
+        // (below) — on the base they cut the groups before the window saw them
+        // (`… ROW_NUMBER() OVER (ORDER BY SUM(x) DESC) … LIMIT 2` numbered two
+        // groups), and an `ORDER BY` naming a window function made the base
+        // fail outright.
+        base_stmt.order_by = None;
+        base_stmt.limit = None;
+        base_stmt.offset = None;
+        let mut win_specs: Vec<WindowSpec> = Vec::new();
         // 🔑 Two-track rewriting, ONE spec collection (from the marker pass):
         //   proj_columns — stmt.columns with every WindowFunction node →
         //     Column(__winval_k) markers; specs are collected here, k in
@@ -5129,76 +5255,193 @@ impl QueryExecutor {
         //   base_stmt — every WindowFunction node → NULL literal, so the
         //     base runs GROUP BY validation cleanly (markers are not source
         //     columns). No specs recorded.
-        fn windows_to_null(e: &mut Expr) {
-            match e {
-                Expr::WindowFunction { .. } => *e = Expr::Literal(Value::Null),
-                Expr::BinaryOp { left, right, .. } => {
-                    windows_to_null(left);
-                    windows_to_null(right);
-                }
-                Expr::UnaryOp { expr, .. } => windows_to_null(expr),
-                Expr::FunctionCall { args, .. } => {
-                    for a in args.iter_mut() {
-                        windows_to_null(a);
-                    }
-                }
-                _ => {}
-            }
-        }
         fn windows_to_markers(
             e: &mut Expr,
             next: &mut usize,
-            specs: &mut Vec<(
-                usize,
-                WindowFunc,
-                Option<Vec<String>>,
-                Option<Vec<OrderByExpr>>,
-                Option<crate::sql::ast::WindowFrame>,
-            )>,
+            specs: &mut Vec<WindowSpec>,
             marker_names: &mut Vec<String>,
         ) {
-            match e {
-                Expr::WindowFunction {
-                    func,
-                    partition_by,
-                    order_by,
-                    frame,
-                } => {
-                    let k = *next;
-                    *next += 1;
-                    specs.push((
-                        k,
-                        func.clone(),
-                        partition_by.clone(),
-                        order_by.clone(),
-                        frame.as_deref().cloned(),
-                    ));
-                    // 🔑 Pick a marker name that does NOT collide with a real
-                    // column — a user table with a literal `__winval_0` column
-                    // used to be silently OVERWRITTEN by the window value.
-                    let mut name = format!("__winval_{}", k);
-                    while marker_names.contains(&name) {
+            // 🔴 0.18.8: the walk covers every compound node now (`for_each_child`);
+            // a window function inside `CASE` / `IN` / `BETWEEN` / `LIKE` used to
+            // be left as it was and evaluated to NULL.
+            if let Expr::WindowFunction {
+                func,
+                partition_by,
+                order_by,
+                frame,
+            } = e
+            {
+                let k = *next;
+                *next += 1;
+                specs.push((
+                    k,
+                    func.clone(),
+                    partition_by.clone(),
+                    order_by.clone(),
+                    frame.as_deref().cloned(),
+                ));
+                // 🔑 Pick a marker name that does NOT collide with a real
+                // column — a user table with a literal `__winval_0` column
+                // used to be silently OVERWRITTEN by the window value.
+                let mut name = format!("__winval_{}", k);
+                while marker_names.contains(&name) {
+                    name.push('_');
+                }
+                marker_names.push(name.clone());
+                *e = Expr::Column(name);
+                return;
+            }
+            for_each_child_mut(e, &mut |c| windows_to_markers(c, next, specs, marker_names));
+        }
+        // A window column's place in the base: a NULL with a name of its own.
+        // 🔴 0.18.8: the place used to be an unnamed `NULL` (`expr_<n>` in the
+        // result) — next to an aggregate expression the base then failed with
+        // `Column not found: expr_1`.
+        for (idx, col) in base_stmt.columns.iter_mut().enumerate() {
+            if let SelectColumn::Expr(e, _) = col {
+                if Self::expr_contains_window(e) {
+                    let mut name = format!("__winnull_{idx}");
+                    while stmt.columns.iter().any(|c| {
+                        Self::column_output_name(c).is_some_and(|o| o.eq_ignore_ascii_case(&name))
+                    }) {
                         name.push('_');
                     }
-                    marker_names.push(name.clone());
-                    *e = Expr::Column(name);
+                    *col = SelectColumn::Expr(Expr::Literal(Value::Null), Some(name));
                 }
-                Expr::BinaryOp { left, right, .. } => {
-                    windows_to_markers(left, next, specs, marker_names);
-                    windows_to_markers(right, next, specs, marker_names);
-                }
-                Expr::UnaryOp { expr, .. } => windows_to_markers(expr, next, specs, marker_names),
-                Expr::FunctionCall { args, .. } => {
-                    for a in args.iter_mut() {
-                        windows_to_markers(a, next, specs, marker_names);
-                    }
-                }
-                _ => {}
             }
         }
-        for col in base_stmt.columns.iter_mut() {
-            if let SelectColumn::Expr(e, _) = col {
-                windows_to_null(e);
+        // 🔴 0.18.8: what a window needs besides plain columns — `ORDER BY`
+        // keys that are expressions (`OVER (ORDER BY x + 1)`, `… -x`) and, over
+        // a GROUP BY source, everything of the base that is not a column of
+        // it: the argument expressions of the window (`SUM(COUNT(*)) OVER ()`,
+        // `SUM(MAX(x) - MIN(x)) OVER ()`) and the parts of an expression
+        // around a window function (`RANK() OVER () + SUM(x)`). Keys were
+        // matched by name alone and dropped when they matched nothing — the
+        // rows came back unnumbered; the arguments and the surrounding
+        // expressions were looked up under a name the base never emits, or
+        // evaluated row by row on the aggregated rows, and came out NULL.
+        // Each is an output column of its own now: computed by the base
+        // (GROUP BY source), or below per source row.
+        let grouped = stmt.group_by.is_some() || stmt.having.is_some();
+        let mut hidden: Vec<(String, Expr)> = Vec::new();
+        let mut taken: Vec<String> = Vec::new();
+        let mut proj_columns: Vec<SelectColumn> = stmt.columns.clone();
+        {
+            fn collect_windows<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
+                if matches!(e, Expr::WindowFunction { .. }) {
+                    out.push(e);
+                    return;
+                }
+                for_each_child(e, &mut |c| collect_windows(c, out));
+            }
+            // The hidden output column that holds `expr`'s values.
+            fn hidden_column_of(
+                expr: &Expr,
+                stmt: &SelectStmt,
+                taken: &mut Vec<String>,
+                hidden: &mut Vec<(String, Expr)>,
+            ) -> String {
+                let shown = QueryExecutor::display_expr_name(expr);
+                if let Some(at) = taken.iter().position(|t| *t == shown) {
+                    return hidden[at].0.clone();
+                }
+                taken.push(shown);
+                // Not the name of an output, nor of a hidden column before it.
+                let mut k = 0usize;
+                let mut name = format!("__winkey_{k}");
+                while stmt.columns.iter().any(|c| {
+                    QueryExecutor::column_output_name(c)
+                        .is_some_and(|o| o.eq_ignore_ascii_case(&name))
+                }) || hidden.iter().any(|(n, _)| n.eq_ignore_ascii_case(&name))
+                {
+                    k += 1;
+                    name = format!("__winkey_{k}");
+                }
+                hidden.push((name.clone(), expr.clone()));
+                name
+            }
+            // Over a GROUP BY source: an expression around a window function,
+            // with every part that holds no window function replaced by a
+            // reference to its hidden base column.
+            fn over_base(
+                expr: &Expr,
+                stmt: &SelectStmt,
+                taken: &mut Vec<String>,
+                hidden: &mut Vec<(String, Expr)>,
+            ) -> Expr {
+                if !QueryExecutor::expr_contains_window(expr) {
+                    if matches!(expr, Expr::Literal(_)) {
+                        return expr.clone();
+                    }
+                    return Expr::Column(hidden_column_of(expr, stmt, taken, hidden));
+                }
+                if matches!(expr, Expr::WindowFunction { .. }) {
+                    return expr.clone();
+                }
+                let mut out = expr.clone();
+                for_each_child_mut(&mut out, &mut |c| {
+                    *c = over_base(c, stmt, taken, hidden);
+                });
+                out
+            }
+            if grouped {
+                for col in proj_columns.iter_mut() {
+                    if let SelectColumn::Expr(e, _) = col {
+                        if Self::expr_contains_window(e) {
+                            *e = over_base(e, stmt, &mut taken, &mut hidden);
+                        }
+                    }
+                }
+            }
+            let mut nodes: Vec<&Expr> = Vec::new();
+            for col in &stmt.columns {
+                if let SelectColumn::Expr(e, _) = col {
+                    collect_windows(e, &mut nodes);
+                }
+            }
+            if let Some(ob) = stmt.order_by.as_ref() {
+                for oe in ob {
+                    collect_windows(&oe.expr, &mut nodes);
+                }
+            }
+            for node in &nodes {
+                let Expr::WindowFunction { func, order_by, .. } = node else {
+                    continue;
+                };
+                let mut exprs: Vec<&Expr> = Vec::new();
+                match func {
+                    WindowFunc::Lag { expr, .. }
+                    | WindowFunc::Lead { expr, .. }
+                    | WindowFunc::FirstValue { expr }
+                    | WindowFunc::LastValue { expr } => exprs.push(expr),
+                    WindowFunc::Agg { arg: Some(arg), .. } => exprs.push(arg),
+                    _ => {}
+                }
+                // Over plain rows the argument is evaluated per row, as before.
+                if !grouped {
+                    exprs.clear();
+                }
+                if let Some(ords) = order_by {
+                    for oe in ords {
+                        exprs.push(&oe.expr);
+                    }
+                }
+                for e in exprs {
+                    if !matches!(e, Expr::Column(_)) {
+                        hidden_column_of(e, stmt, &mut taken, &mut hidden);
+                    }
+                }
+            }
+        }
+        if grouped {
+            for (name, expr) in &hidden {
+                // A plain column stays a column item (an `Expr(Column)` item is
+                // judged by the aggregate evaluator, which knows no column arm).
+                let item = match expr {
+                    Expr::Column(c) => SelectColumn::ColumnWithAlias(c.clone(), name.clone()),
+                    other => SelectColumn::Expr(other.clone(), Some(name.clone())),
+                };
+                base_stmt.columns.push(item);
             }
         }
         // Execute base query — ONLY for GROUP BY / HAVING shapes, where the
@@ -5287,6 +5530,24 @@ impl QueryExecutor {
                 });
             }
         }
+        if !grouped && !hidden.is_empty() {
+            let mut cols = schema.columns.clone();
+            for (name, expr) in &hidden {
+                let mut values = Vec::with_capacity(full_rows.len());
+                for row in full_rows.iter() {
+                    values.push(self.eval_projected_expr(expr, row, &schema)?);
+                }
+                for (row, v) in full_rows.iter_mut().zip(values) {
+                    row.push(v);
+                }
+                cols.push(crate::types::ColumnDef::new(
+                    name.clone(),
+                    ColumnType::Text, // only read back as a key
+                    cols.len(),
+                ));
+            }
+            schema = TableSchema::new("window_source".to_string(), cols);
+        }
         // 🔑 Marker pass runs AFTER the source schema exists: marker names
         // avoid collisions with real source columns (a user column literally
         // named `__winval_0` used to be silently OVERWRITTEN by the window
@@ -5294,36 +5555,112 @@ impl QueryExecutor {
         let mut next_k = 0usize;
         let mut marker_names: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
         let marker_base = marker_names.len();
-        let mut proj_columns: Vec<SelectColumn> = stmt.columns.clone();
         for col in proj_columns.iter_mut() {
             if let SelectColumn::Expr(e, _) = col {
                 windows_to_markers(e, &mut next_k, &mut win_specs, &mut marker_names);
             }
         }
 
+        // 🔴 0.18.8: a window function in the outer `ORDER BY` (`ORDER BY
+        // ROW_NUMBER() OVER (ORDER BY x DESC)`) gets the same markers. Its raw
+        // node used to be evaluated as a plain expression — NULL on every row:
+        // the key was dropped and the rows came back unsorted.
+        let mut order_by_storage: Option<Vec<OrderByExpr>> = None;
+        if let Some(ob) = stmt.order_by.as_ref() {
+            if ob.iter().any(|oe| Self::expr_contains_window(&oe.expr)) {
+                let mut rewritten = ob.clone();
+                for oe in rewritten.iter_mut() {
+                    windows_to_markers(
+                        &mut oe.expr,
+                        &mut next_k,
+                        &mut win_specs,
+                        &mut marker_names,
+                    );
+                }
+                order_by_storage = Some(rewritten);
+            }
+        }
         // 🔑 Aggregate ORDER BY keys (`OVER (ORDER BY SUM(v) DESC)`) must
         // resolve to the base's OUTPUT column: `SUM(v) AS s` is emitted as
         // "s", so display-name matching against the schema misses and the
         // ordering silently degraded to GROUP BY output order — which is
         // hash-unstable (same query returned different rn across runs).
-        // Rewrite each non-column key to the aliased output column name.
-        for (_k, _func, _part, order_by, _frame) in win_specs.iter_mut() {
+        // Rewrite each non-column key to the aliased output column name, or
+        // (0.18.8) to the hidden column that holds its value; the same for a
+        // window argument over a GROUP BY source.
+        for (_k, func, _part, order_by, _frame) in win_specs.iter_mut() {
+            let mut args: Vec<&mut Expr> = Vec::new();
+            match func {
+                WindowFunc::Lag { expr, .. }
+                | WindowFunc::Lead { expr, .. }
+                | WindowFunc::FirstValue { expr }
+                | WindowFunc::LastValue { expr } => args.push(expr),
+                WindowFunc::Agg { arg: Some(arg), .. } => args.push(arg),
+                _ => {}
+            }
+            if !grouped {
+                args.clear();
+            }
+            let hidden_column_of = |e: &Expr| -> Option<String> {
+                let shown = Self::display_expr_name(e);
+                hidden
+                    .iter()
+                    .find(|(_, he)| Self::display_expr_name(he) == shown)
+                    .map(|(name, _)| name.clone())
+            };
+            for arg in args {
+                if matches!(arg, Expr::Column(_)) {
+                    continue;
+                }
+                if let Some(name) = hidden_column_of(arg) {
+                    *arg = Expr::Column(name);
+                }
+            }
             if let Some(ords) = order_by {
                 for oe in ords.iter_mut() {
                     if matches!(oe.expr, Expr::Column(_)) {
                         continue;
                     }
                     let disp = Self::display_expr_name(&oe.expr);
-                    let out_name = stmt.columns.iter().find_map(|c| match c {
-                        SelectColumn::Expr(e2, Some(alias))
-                            if Self::display_expr_name(e2) == disp =>
-                        {
-                            Some(alias.clone())
+                    // An alias is a column of the base result alone.
+                    let out_name = if grouped {
+                        stmt.columns.iter().find_map(|c| match c {
+                            SelectColumn::Expr(e2, Some(alias))
+                                if Self::display_expr_name(e2) == disp =>
+                            {
+                                Some(alias.clone())
+                            }
+                            _ => None,
+                        })
+                    } else {
+                        None
+                    };
+                    match out_name {
+                        Some(name) => oe.expr = Expr::Column(name),
+                        None => {
+                            if let Some(name) = hidden_column_of(&oe.expr) {
+                                oe.expr = Expr::Column(name);
+                            }
                         }
-                        _ => None,
-                    });
-                    if let Some(name) = out_name {
-                        oe.expr = Expr::Column(name);
+                    }
+                }
+            }
+        }
+        // 🔴 0.18.8: a partition / order key that names no column of the
+        // source (`OVER (ORDER BY k)` where `k` is a SELECT alias) used to be
+        // skipped — every row in one partition, in source order, no word.
+        for (_k, _func, part, order_by, _frame) in &win_specs {
+            for name in part.iter().flatten() {
+                let bare = name.rsplit('.').next().unwrap_or(name);
+                if schema.get_column_position(bare).is_none() {
+                    return Err(MoteDBError::ColumnNotFound(name.clone()));
+                }
+            }
+            for oe in order_by.iter().flatten() {
+                if let Expr::Column(cn) = &oe.expr {
+                    let bare = cn.rsplit('.').next().unwrap_or(cn);
+                    if schema.get_column_position(bare).is_none() {
+                        return Err(MoteDBError::ColumnNotFound(cn.clone()));
                     }
                 }
             }
@@ -5369,7 +5706,6 @@ impl QueryExecutor {
         // the base (aggregated) result, so aggregate output columns resolve
         // by their base output name instead of row-level evaluation (an
         // aggregate expression cannot be re-evaluated against one row).
-        let grouped = stmt.group_by.is_some() || stmt.having.is_some();
         // 🚀 Pre-resolve projection per output column ONCE: the row loop
         // below paid a name→position string lookup per (row × column) —
         // 100K rows × C columns of hash lookups for what are constants.
@@ -5389,7 +5725,14 @@ impl QueryExecutor {
                 SelectColumn::QualifiedStar(_) => ProjCell::Star,
                 SelectColumn::Star => ProjCell::Star,
                 SelectColumn::Expr(expr, alias) => {
-                    if grouped && !matches!(expr, Expr::Column(_)) {
+                    // An expression that holds a window marker is evaluated on
+                    // the row (0.18.8: it used to be looked up in the base's
+                    // output by alias — a name the base only has as a NULL —
+                    // so `RANK() OVER () + 1` came out NULL over a GROUP BY).
+                    let holds_marker = marker_names[marker_base..]
+                        .iter()
+                        .any(|m| Self::expr_any(expr, &|e| matches!(e, Expr::Column(c) if c == m)));
+                    if grouped && !holds_marker && !matches!(expr, Expr::Column(_)) {
                         let name = alias
                             .clone()
                             .unwrap_or_else(|| Self::display_expr_name(expr));
@@ -5426,10 +5769,14 @@ impl QueryExecutor {
         let final_cols: Vec<String> = stmt
             .columns
             .iter()
-            .map(|c| match c {
+            .enumerate()
+            .map(|(idx, c)| match c {
                 SelectColumn::Column(n) | SelectColumn::ColumnWithAlias(n, _) => n.clone(),
                 SelectColumn::Expr(_, Some(a)) => a.clone(),
-                SelectColumn::Expr(e, None) => Self::display_expr_name(e),
+                // The naming every other path gives an unaliased item
+                // (`default_select_column_name`; window functions keep their
+                // SQL text).
+                SelectColumn::Expr(_, None) => Self::default_select_column_name(c, idx),
                 SelectColumn::QualifiedStar(q) => format!("{}.*", q),
                 SelectColumn::Star => "*".to_string(),
             })
@@ -5439,7 +5786,8 @@ impl QueryExecutor {
         // row (columns not in the SELECT list — `ORDER BY id`). Sorting by
         // output name alone used to degrade non-projected keys to "sort by
         // column 0"; sorting by schema alone broke alias ordering.
-        if let Some(ref ob) = stmt.order_by {
+        let outer_order_by = order_by_storage.as_ref().or(stmt.order_by.as_ref());
+        if let Some(ob) = outer_order_by {
             if !ob.is_empty() && !out_rows.is_empty() {
                 let n_full = full_rows.len();
                 let n_out = out_rows.len();
@@ -5581,10 +5929,22 @@ impl QueryExecutor {
         })
     }
 
-    /// Human-readable output name for an unaliased SELECT expression —
-    /// window functions render as `SUM(v) OVER (...)` instead of a raw Debug
-    /// dump.
+    /// Human-readable output name for an unaliased SELECT expression that
+    /// holds a window function — `SUM(v) OVER (PARTITION BY g ORDER BY ts)`,
+    /// the way the statement spells it. An expression without a window
+    /// function takes its usual name (`expr_to_column_name`), the same one
+    /// the other paths give it.
+    ///
+    /// 🔴 0.18.8: `OVER (` was missing (`ROW_NUMBER() ORDER BY x`), operators
+    /// came out as a Debug dump (`ORDER BY UnaryOp { op: Minus, expr:
+    /// Column("x") }`, `x Add 1`), and an expression next to a window
+    /// function was named by this function instead of `default_select_column_name`
+    /// — so `SELECT g, SUM(x) + 1, ROW_NUMBER() OVER () … GROUP BY g` looked
+    /// its column up under a name the base never emits and returned NULL.
     fn display_expr_name(e: &Expr) -> String {
+        if !Self::expr_contains_window(e) {
+            return Self::expr_to_column_name(e);
+        }
         if let Expr::WindowFunction {
             func,
             partition_by,
@@ -5593,16 +5953,43 @@ impl QueryExecutor {
         } = e
         {
             use crate::sql::ast::WindowFunc;
+            // `LAG(x)`, `LAG(x, 2)`, `LAG(x, 2, 0)` — as written
+            fn shift_name(
+                name: &str,
+                expr: &Expr,
+                offset: Option<usize>,
+                default: Option<&Expr>,
+            ) -> String {
+                match (offset, default) {
+                    (None, None) => {
+                        format!("{name}({})", QueryExecutor::display_expr_name(expr))
+                    }
+                    (offset, default) => {
+                        let mut args = vec![
+                            QueryExecutor::display_expr_name(expr),
+                            offset.unwrap_or(1).to_string(),
+                        ];
+                        if let Some(d) = default {
+                            args.push(QueryExecutor::display_expr_name(d));
+                        }
+                        format!("{name}({})", args.join(", "))
+                    }
+                }
+            }
             let fname = match func {
                 WindowFunc::RowNumber => "ROW_NUMBER()".into(),
                 WindowFunc::Rank => "RANK()".into(),
                 WindowFunc::DenseRank => "DENSE_RANK()".into(),
-                WindowFunc::Lag { expr, .. } => {
-                    format!("LAG({})", Self::display_expr_name(expr))
-                }
-                WindowFunc::Lead { expr, .. } => {
-                    format!("LEAD({})", Self::display_expr_name(expr))
-                }
+                WindowFunc::Lag {
+                    expr,
+                    offset,
+                    default,
+                } => shift_name("LAG", expr, *offset, default.as_deref()),
+                WindowFunc::Lead {
+                    expr,
+                    offset,
+                    default,
+                } => shift_name("LEAD", expr, *offset, default.as_deref()),
                 WindowFunc::FirstValue { expr } => {
                     format!("FIRST_VALUE({})", Self::display_expr_name(expr))
                 }
@@ -5629,14 +6016,17 @@ impl QueryExecutor {
                     }
                 }
             };
-            let mut s = fname;
+            let mut spec = String::new();
             if let Some(parts) = partition_by {
                 if !parts.is_empty() {
-                    s.push_str(&format!(" PARTITION BY {}", parts.join(", ")));
+                    spec.push_str(&format!("PARTITION BY {}", parts.join(", ")));
                 }
             }
             if let Some(ords) = order_by {
                 if !ords.is_empty() {
+                    if !spec.is_empty() {
+                        spec.push(' ');
+                    }
                     let keys: Vec<String> = ords
                         .iter()
                         .map(|o| {
@@ -5647,11 +6037,14 @@ impl QueryExecutor {
                             )
                         })
                         .collect();
-                    s.push_str(&format!(" ORDER BY {}", keys.join(", ")));
+                    spec.push_str(&format!("ORDER BY {}", keys.join(", ")));
                 }
             }
             if let Some(f) = frame {
                 use crate::sql::ast::FrameBound;
+                if !spec.is_empty() {
+                    spec.push(' ');
+                }
                 let unit = match f.units {
                     crate::sql::ast::FrameUnits::Rows => "ROWS",
                     crate::sql::ast::FrameUnits::Range => "RANGE",
@@ -5659,46 +6052,113 @@ impl QueryExecutor {
                 let b = |bd: &FrameBound| -> String {
                     match bd {
                         FrameBound::UnboundedPreceding => "UNBOUNDED PRECEDING".into(),
-                        FrameBound::Preceding(n) => format!("{} PRECEDING", n),
+                        FrameBound::Preceding(n) => format!("{n} PRECEDING"),
                         FrameBound::CurrentRow => "CURRENT ROW".into(),
-                        FrameBound::Following(n) => format!("{} FOLLOWING", n),
+                        FrameBound::Following(n) => format!("{n} FOLLOWING"),
                         FrameBound::UnboundedFollowing => "UNBOUNDED FOLLOWING".into(),
                     }
                 };
                 if f.end == FrameBound::CurrentRow {
-                    s.push_str(&format!(" {} {}", unit, b(&f.start)));
+                    spec.push_str(&format!("{unit} {}", b(&f.start)));
                 } else {
-                    s.push_str(&format!(
-                        " {} BETWEEN {} AND {}",
-                        unit,
-                        b(&f.start),
-                        b(&f.end)
-                    ));
+                    spec.push_str(&format!("{unit} BETWEEN {} AND {}", b(&f.start), b(&f.end)));
                 }
             }
-            return s;
+            return format!("{fname} OVER ({spec})");
         }
         match e {
-            Expr::Column(n) => n.clone(),
-            Expr::Literal(v) => match v {
-                Value::Integer(i) => i.to_string(),
-                Value::Float(f) => f.to_string(),
-                Value::Text(t) => format!("'{}'", t),
-                Value::Bool(b) => b.to_string(),
-                Value::Null => "NULL".into(),
-                other => format!("{:?}", other),
-            },
             Expr::BinaryOp { left, op, right } => format!(
-                "{} {:?} {}",
+                "{} {} {}",
                 Self::display_expr_name(left),
-                op,
+                binary_operator_sql(op),
                 Self::display_expr_name(right)
             ),
-            Expr::FunctionCall { name, args, .. } => {
+            Expr::UnaryOp { op, expr } => match op {
+                crate::sql::ast::UnaryOperator::Minus => {
+                    format!("-{}", Self::display_expr_name(expr))
+                }
+                crate::sql::ast::UnaryOperator::Plus => {
+                    format!("+{}", Self::display_expr_name(expr))
+                }
+                crate::sql::ast::UnaryOperator::Not => {
+                    format!("NOT {}", Self::display_expr_name(expr))
+                }
+            },
+            // `FUNC(DISTINCT a, b)`, as `expr_to_column_name` writes it
+            Expr::FunctionCall {
+                name,
+                args,
+                distinct,
+                ..
+            } => {
                 let args: Vec<String> = args.iter().map(Self::display_expr_name).collect();
-                format!("{}({})", name, args.join(", "))
+                let d = if *distinct { "DISTINCT " } else { "" };
+                format!("{}({}{})", name.to_uppercase(), d, args.join(", "))
             }
-            _ => format!("{:?}", e),
+            // the compound nodes, as `expr_to_column_name` writes a CASE —
+            // with the window functions inside spelled as above
+            Expr::Case { whens, else_expr } => {
+                let mut name = String::from("CASE");
+                for (cond, value) in whens {
+                    name.push_str(&format!(
+                        " WHEN {} THEN {}",
+                        Self::display_expr_name(cond),
+                        Self::display_expr_name(value)
+                    ));
+                }
+                if let Some(e) = else_expr {
+                    name.push_str(&format!(" ELSE {}", Self::display_expr_name(e)));
+                }
+                name.push_str(" END");
+                name
+            }
+            Expr::In {
+                expr,
+                list,
+                negated,
+            } => format!(
+                "{} {}IN ({})",
+                Self::display_expr_name(expr),
+                if *negated { "NOT " } else { "" },
+                list.iter()
+                    .map(Self::display_expr_name)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Expr::InHashset { expr, negated, .. } => format!(
+                "{} {}IN (SELECT …)",
+                Self::display_expr_name(expr),
+                if *negated { "NOT " } else { "" }
+            ),
+            Expr::Between {
+                expr,
+                low,
+                high,
+                negated,
+            } => format!(
+                "{} {}BETWEEN {} AND {}",
+                Self::display_expr_name(expr),
+                if *negated { "NOT " } else { "" },
+                Self::display_expr_name(low),
+                Self::display_expr_name(high)
+            ),
+            Expr::Like {
+                expr,
+                pattern,
+                negated,
+                ..
+            } => format!(
+                "{} {}LIKE {}",
+                Self::display_expr_name(expr),
+                if *negated { "NOT " } else { "" },
+                Self::display_expr_name(pattern)
+            ),
+            Expr::IsNull { expr, negated } => format!(
+                "{} IS {}NULL",
+                Self::display_expr_name(expr),
+                if *negated { "NOT " } else { "" }
+            ),
+            other => Self::expr_to_column_name(other),
         }
     }
 
@@ -6569,12 +7029,21 @@ impl QueryExecutor {
                 }
             }
             let mut target: Option<&str> = None;
+            // 🔴 0.18.8: a qualifier that is the name an instance goes by in this
+            // FROM — its alias, or the table name when it has no alias — names
+            // that instance and is left alone. It used to be mapped to an
+            // alias of the same table further along: in `FROM a JOIN a c` every
+            // `a.id` became `c.id` — `SELECT a.id, c.id` answered the column of
+            // `c` twice, and `JOIN a c ON c.id = a.id` compared `c.id` with
+            // itself (no row, or all of them).
+            for &(_, prefix) in &tables {
+                if qual.eq_ignore_ascii_case(prefix) {
+                    return (prefix != qual).then(|| format!("{prefix}.{bare}"));
+                }
+            }
+            // The qualifier is the table name of an instance that has an alias.
             for &(table, prefix) in &tables {
                 let t = if qual.eq_ignore_ascii_case(table) && prefix != table {
-                    // 限定名是表名，而这张表起了别名
-                    Some(prefix)
-                } else if qual.eq_ignore_ascii_case(prefix) && qual != prefix {
-                    // 限定名是别名 / 表名，只是大小写不同
                     Some(prefix)
                 } else {
                     None
@@ -6992,6 +7461,9 @@ impl QueryExecutor {
         let normalized_storage = Self::normalize_qualifiers(stmt);
         let stmt = normalized_storage.as_ref().unwrap_or(stmt);
         self.check_join_ambiguous_columns(stmt)?;
+        self.check_unknown_columns(stmt)?;
+        Self::check_having_without_group_by(stmt)?;
+        Self::check_statement_aggregates(stmt)?;
         // 🔴 事务里对 FROM 的表有未提交写入：带分组 / HAVING / 窗口 / LATEST BY
         // 的语句改在叠加了本事务写入的行集上执行（各条分组快路径直接读存储）。
         // 不分组的聚合由入口里的 txn_aggregate_overlaid 处理。
@@ -7940,7 +8412,10 @@ impl QueryExecutor {
                 // without truncation, so `SELECT DISTINCT cat LIMIT 2` would return
                 // all distinct values. Fall through to the full path which applies
                 // OFFSET/LIMIT over the deduplicated result.
+                // 🔴 0.18.8: HAVING filters before DISTINCT; this path never
+                // saw it and answered every distinct value.
                 if stmt.distinct
+                    && stmt.having.is_none()
                     && stmt.where_clause.is_none()
                     && stmt.order_by.is_none()
                     && stmt.limit.is_none()
@@ -10925,21 +11400,50 @@ impl QueryExecutor {
         // No BTree scan needed — just iterate the typed array with a HashSet.
         if self.db.columnar_sstables.contains_key(table) {
             let col_sst = self.db.columnar_sstables.get(table).unwrap();
-            if col_sst.column_tags[col_pos].is_fixed() {
+            // 🔴 0.18.8: every fixed-width column — INTEGER, BOOLEAN, TIMESTAMP
+            // and DATE included — was read as f64 and answered as `Value::Float`
+            // with the integer's bits (`SELECT DISTINCT g …` → 5e-324), and the
+            // NULL rows were dropped. The value takes the column's type now and
+            // NULL is one distinct value, as everywhere else.
+            let fixed_kind = matches!(
+                col_def.col_type,
+                crate::types::ColumnType::Integer
+                    | crate::types::ColumnType::Float
+                    | crate::types::ColumnType::Boolean
+                    | crate::types::ColumnType::Timestamp
+                    | crate::types::ColumnType::Date
+            );
+            if col_sst.column_tags[col_pos].is_fixed() && fixed_kind {
                 let seg = col_sst.read_fixed_i64_lenient(col_pos).ok();
                 if let Some(seg) = seg {
+                    use crate::types::{ColumnType, Date, Timestamp};
+                    let decode = |raw: i64| match col_def.col_type {
+                        ColumnType::Integer => Value::Integer(raw),
+                        ColumnType::Float => Value::Float(f64::from_bits(raw as u64)),
+                        ColumnType::Boolean => Value::Bool(raw != 0),
+                        ColumnType::Timestamp => Value::Timestamp(Timestamp::from_micros(raw)),
+                        ColumnType::Date => Value::Date(Date::from_days(raw as i32)),
+                        _ => Value::Null,
+                    };
                     let mut seen = std::collections::HashSet::new();
                     let mut vals = Vec::new();
+                    let mut has_null = false;
                     for i in 0..col_sst.num_rows {
                         if col_sst.row_map.is_deleted(i) {
                             continue;
                         }
-                        if let Some(v) = seg.get_f64(i) {
-                            let key = v.to_bits();
-                            if seen.insert(key) {
-                                vals.push(Value::Float(v));
+                        match seg.get_i64(i) {
+                            None => has_null = true,
+                            Some(raw) => {
+                                let v = decode(raw);
+                                if seen.insert(v.clone()) {
+                                    vals.push(v);
+                                }
                             }
                         }
+                    }
+                    if has_null {
+                        vals.push(Value::Null);
                     }
                     return Ok(Some(StreamingQueryResult::SelectReady {
                         columns: vec![col_name.to_string()],
@@ -11592,13 +12096,44 @@ impl QueryExecutor {
     /// 🔴 通用投影路径（单表与 JOIN）此前给最后一种用的是表达式的 Debug 转储
     /// （`BinaryOp { left: Column("t.id"), op: Add, … }`）。各条路径共用这一个
     /// 函数，同一个查询的列名不再随执行路径变。
-    fn default_select_column_name(col: &SelectColumn, idx: usize) -> String {
+    /// 🔴 0.18.8: the name of a SELECT item of a grouped query. An unaliased
+    /// expression that is one of the `GROUP BY` keys keeps its SQL text —
+    /// `SELECT g % 3, COUNT(*) FROM t GROUP BY g % 3` names its first column
+    /// `g % 3`, the name `HAVING` / `ORDER BY` refer to it by. Any other item
+    /// takes [`Self::default_select_column_name`]: before 0.18.8 the grouped
+    /// paths named every unaliased expression by its SQL text (`1`,
+    /// `UPPER(g)`), where every other path uses the position — and a compound
+    /// aggregate next to one of them looked its neighbour up under a name the
+    /// base never emits (`SELECT SUM(x) + 1, 1 FROM t` → `Column not found:
+    /// expr_0`). A `GROUP BY` position (`GROUP BY 1`) is not a key's text.
+    fn grouped_select_column_name(col: &SelectColumn, idx: usize, group_by: &[String]) -> String {
+        match col {
+            SelectColumn::Expr(e, None) if !Self::is_aggregate_expr(e) => {
+                let text = Self::expr_to_column_name(e);
+                if group_by
+                    .iter()
+                    .any(|item| item.parse::<usize>().is_err() && *item == text)
+                {
+                    text
+                } else {
+                    Self::default_select_column_name(col, idx)
+                }
+            }
+            _ => Self::default_select_column_name(col, idx),
+        }
+    }
+
+    pub(crate) fn default_select_column_name(col: &SelectColumn, idx: usize) -> String {
         match col {
             SelectColumn::Column(name) => name.clone(),
             SelectColumn::ColumnWithAlias(_, alias) => alias.clone(),
             SelectColumn::Expr(_, Some(alias)) => alias.clone(),
             SelectColumn::Expr(e, None) if Self::is_aggregate_expr(e) => {
                 Self::expr_to_column_name(e)
+            }
+            // 窗口函数 —— 带上 OVER (…) 的 SQL 文本
+            SelectColumn::Expr(e, None) if Self::expr_contains_window(e) => {
+                Self::display_expr_name(e)
             }
             SelectColumn::Expr(_, None) => format!("expr_{}", idx),
             SelectColumn::QualifiedStar(q) => format!("{}.*", q),
@@ -14260,6 +14795,11 @@ impl QueryExecutor {
                 // path (Expr::In with Vec<Literal>) iterated the full list per
                 // row — O(rows × list_len).
                 let val = Self::eval_expr_on_row(expr, row, schema)?;
+                // 🔴 0.18.8: an empty set is FALSE for IN and TRUE for NOT IN,
+                // a NULL operand included (see the evaluator's `Expr::In`).
+                if set.is_empty() && !*has_null {
+                    return Ok(Value::Bool(*negated));
+                }
                 // 🔑 Three-valued logic, matching the evaluator's Expr::InHashset
                 // arm: NULL IN (...) → UNKNOWN (NULL). WHERE filtering treats
                 // NULL as "not matched" (is_truthy(Null) == false).
@@ -14283,6 +14823,11 @@ impl QueryExecutor {
                 negated,
             } => {
                 let val = Self::eval_expr_on_row(expr, row, schema)?;
+                // 🔴 0.18.8: an empty list is FALSE for IN and TRUE for NOT IN,
+                // a NULL operand included (see the evaluator's `Expr::In`).
+                if list.is_empty() {
+                    return Ok(Value::Bool(*negated));
+                }
                 // 🔑 Three-valued logic: NULL IN (...) → UNKNOWN (NULL).
                 if matches!(val, Value::Null) {
                     return Ok(Value::Null);
@@ -14322,27 +14867,23 @@ impl QueryExecutor {
                 let val = Self::eval_expr_on_row(expr, row, schema)?;
                 let low_val = Self::eval_expr_on_row(low, row, schema)?;
                 let high_val = Self::eval_expr_on_row(high, row, schema)?;
-                // 🔑 Three-valued logic: any NULL operand → UNKNOWN (NULL).
-                if matches!(val, Value::Null)
-                    || matches!(low_val, Value::Null)
-                    || matches!(high_val, Value::Null)
-                {
-                    return Ok(Value::Null);
-                }
                 // 🔀 L2（PR-4）: 归一偏序（Bool↔数值 TRUE=1 等）。
-                let in_range = crate::sql::semantics::compare(
-                    &val,
-                    &low_val,
-                    crate::sql::semantics::OrdOp::Ge,
-                )
-                .is_true()
-                    && crate::sql::semantics::compare(
-                        &val,
-                        &high_val,
-                        crate::sql::semantics::OrdOp::Le,
-                    )
-                    .is_true();
-                Ok(Value::Bool(if *negated { !in_range } else { in_range }))
+                // 🔴 0.18.8: `x >= lo AND x <= hi`, three-valued on both sides —
+                // see the evaluator's `Expr::Between` arm.
+                use crate::sql::semantics::{compare, Cmp3, OrdOp};
+                let in_range = match (
+                    compare(&val, &low_val, OrdOp::Ge),
+                    compare(&val, &high_val, OrdOp::Le),
+                ) {
+                    (Cmp3::False, _) | (_, Cmp3::False) => Cmp3::False,
+                    (Cmp3::True, Cmp3::True) => Cmp3::True,
+                    _ => Cmp3::Unknown,
+                };
+                Ok(match in_range {
+                    Cmp3::True => Value::Bool(!*negated),
+                    Cmp3::False => Value::Bool(*negated),
+                    Cmp3::Unknown => Value::Null,
+                })
             }
             Expr::Like {
                 expr,
@@ -15052,6 +15593,29 @@ impl QueryExecutor {
         })
     }
 
+    /// 🔴 0.18.8: `HAVING` without `GROUP BY` on a query whose SELECT list has
+    /// no aggregate function used to be ignored silently (`SELECT g FROM t
+    /// HAVING 1 = 0` returned every row). Like SQLite, that is an error now —
+    /// with or without an aggregate inside HAVING itself.
+    fn check_having_without_group_by(stmt: &SelectStmt) -> Result<()> {
+        if stmt.having.is_none() || stmt.group_by.is_some() {
+            return Ok(());
+        }
+        if !Self::has_aggregates_static(&stmt.columns) {
+            return Err(MoteDBError::Query(
+                "HAVING clause on a non-aggregate query".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn has_aggregates_static(columns: &[SelectColumn]) -> bool {
+        columns.iter().any(|col| match col {
+            SelectColumn::Expr(expr, _) => Self::is_aggregate_expr(expr),
+            _ => false,
+        })
+    }
+
     fn hoist_group_by_keys(stmt: &SelectStmt) -> Option<(SelectStmt, usize)> {
         let group_by = stmt.group_by.as_ref()?;
         if group_by.is_empty() || stmt.distinct || stmt.latest_by.is_some() {
@@ -15333,8 +15897,24 @@ impl QueryExecutor {
             }
         }
         for clause in stmt.order_by.iter().flatten() {
-            if let Expr::Literal(Value::Integer(n)) = &clause.expr {
-                let in_range = usize::try_from(*n)
+            // 🔴 0.18.8: `ORDER BY -1` is a negative ordinal (the parser
+            // writes a leading minus as a unary op); it used to be a constant
+            // on every row — the key dropped without a word.
+            let n = match &clause.expr {
+                Expr::Literal(Value::Integer(n)) => Some(*n),
+                Expr::UnaryOp {
+                    op: crate::sql::ast::UnaryOperator::Minus,
+                    expr,
+                } if matches!(expr.as_ref(), Expr::Literal(Value::Integer(_))) => {
+                    match expr.as_ref() {
+                        Expr::Literal(Value::Integer(n)) => Some(n.saturating_neg()),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            if let Some(n) = n {
+                let in_range = usize::try_from(n)
                     .ok()
                     .and_then(|n| n.checked_sub(1))
                     .is_some_and(|i| i < width);
@@ -15355,6 +15935,19 @@ impl QueryExecutor {
         let normalized_storage = Self::normalize_qualifiers(stmt);
         let stmt = normalized_storage.as_ref().unwrap_or(stmt);
         self.check_join_ambiguous_columns(stmt)?;
+        self.check_unknown_columns(stmt)?;
+        Self::check_having_without_group_by(stmt)?;
+        Self::check_statement_aggregates(stmt)?;
+        // 🔴 0.18.8: a window function reached this entry only from a nested
+        // position — a derived table, a CTE, a subquery, a branch of a set
+        // operation, `INSERT … SELECT`, `EXPLAIN` — and was run as a plain
+        // SELECT: "Window functions must be evaluated by executor" (or a
+        // GROUP BY complaint), and NULL without a word in a scalar subquery.
+        // The top-level entry routes such statements to the window executor;
+        // so does this one now.
+        if Self::stmt_has_window(stmt) {
+            return self.execute_window_query(stmt)?.materialize();
+        }
         // 🔴 事务里对 FROM 的表有未提交写入时，聚合类语句改在叠加了本事务
         // 写入的行集上执行（见 txn_overlay_select）。放在最前面：展开 `*`、
         // 提升分组键这些改写会在换过的 FROM 上再做一遍。
@@ -15783,10 +16376,12 @@ impl QueryExecutor {
                     },
                 ) = (left.as_ref(), right.as_ref())
                 {
-                    // Only for equi-join: a.col = b.col
-                    if let Some((lcol_full, rcol_full)) =
-                        self.extract_equi_join_columns(on_condition)
-                    {
+                    // An equi-join `a.col = b.col` — 🔴 0.18.8: alone or with
+                    // other conjuncts (`… AND a.v > b.v`), which used to keep
+                    // this statement off every fast path.
+                    let (on_equi, on_residual) = Self::split_on_conjunction(on_condition);
+                    let on_residual = Self::conjunction_of(&on_residual);
+                    if let Some((lcol_full, rcol_full)) = self.extract_equi_join_columns(&on_equi) {
                         // Only when no GROUP BY / HAVING / aggregates (simple projection JOIN)
                         if stmt.group_by.is_none()
                             && stmt.having.is_none()
@@ -15804,6 +16399,7 @@ impl QueryExecutor {
                                 ralias.as_deref(),
                                 &lcol_full,
                                 &rcol_full,
+                                on_residual.as_ref(),
                             )? {
                                 return Ok(result);
                             }
@@ -19082,12 +19678,14 @@ impl QueryExecutor {
         // exactly one row (e.g., COUNT(*) over empty table returns 0, not empty set)
         if groups.is_empty() && group_by_cols.is_empty() {
             // Compute column names from column specs
-            for col_spec in columns {
+            for (idx, col_spec) in columns.iter().enumerate() {
                 let col_name = match col_spec {
                     SelectColumn::Column(name) => name.clone(),
                     SelectColumn::ColumnWithAlias(_, alias) => alias.clone(),
                     SelectColumn::Expr(_, Some(alias)) => alias.clone(),
-                    SelectColumn::Expr(expr, None) => Self::expr_to_column_name(expr),
+                    SelectColumn::Expr(_, None) => {
+                        Self::grouped_select_column_name(col_spec, idx, group_by_cols)
+                    }
                     SelectColumn::QualifiedStar(_) => {
                         return Err(MoteDBError::Query(
                             "SELECT * not allowed with GROUP BY".to_string(),
@@ -19121,12 +19719,14 @@ impl QueryExecutor {
 
         // First pass: determine column names
         if !groups.is_empty() {
-            for col_spec in columns {
+            for (idx, col_spec) in columns.iter().enumerate() {
                 let col_name = match col_spec {
                     SelectColumn::Column(name) => name.clone(),
                     SelectColumn::ColumnWithAlias(_, alias) => alias.clone(),
                     SelectColumn::Expr(_, Some(alias)) => alias.clone(),
-                    SelectColumn::Expr(expr, None) => Self::expr_to_column_name(expr),
+                    SelectColumn::Expr(_, None) => {
+                        Self::grouped_select_column_name(col_spec, idx, group_by_cols)
+                    }
                     SelectColumn::QualifiedStar(_) => {
                         return Err(MoteDBError::Query(
                             "SELECT * not allowed with GROUP BY".to_string(),
@@ -19346,13 +19946,56 @@ impl QueryExecutor {
                             Ok(Value::text(parts.join(&sep)))
                         }
                     }
+                    // 🔴 0.18.8: STDDEV / VARIANCE had no arm here at all. The one
+                    // below sent them to `eval_aggregate_compound`, whose walk
+                    // hands every aggregate call back to this function — the two
+                    // called each other until the stack ran out and the process
+                    // aborted. Reached whenever such a query left the positional
+                    // paths (`SELECT STDDEV(x), 1 FROM t`, `… STDDEV(x) * 2 …`).
+                    // Same two-pass sample statistics as `compute_aggregate_positional`.
+                    "STDDEV" | "VARIANCE" => {
+                        if args.len() != 1 {
+                            return Err(MoteDBError::InvalidArgument(format!(
+                                "wrong number of arguments to function {func_name}()"
+                            )));
+                        }
+                        let mut sum = crate::types::CompSum::default();
+                        let mut values: Vec<f64> = Vec::with_capacity(rows.len());
+                        for row in rows {
+                            match self.evaluator.eval(&args[0], row)? {
+                                Value::Integer(i) => {
+                                    sum.add(i as f64);
+                                    values.push(i as f64);
+                                }
+                                Value::Float(f) => {
+                                    sum.add(f);
+                                    values.push(f);
+                                }
+                                _ => {}
+                            }
+                        }
+                        if values.len() < 2 {
+                            return Ok(Value::Null);
+                        }
+                        let mean = sum.total() / values.len() as f64;
+                        let var_sum: f64 = values.iter().map(|v| (v - mean) * (v - mean)).sum();
+                        let variance = var_sum / (values.len() as f64 - 1.0); // sample variance
+                        if func_name == "STDDEV" {
+                            Ok(Value::Float(variance.sqrt()))
+                        } else {
+                            Ok(Value::Float(variance))
+                        }
+                    }
                     // 🔴 标量函数包着聚合（`COALESCE(SUM(v), 0)`、`ROUND(AVG(x), 2)`、
                     // `ABS(SUM(v))`、`CAST(SUM(v) AS TEXT)` …）: 先算出聚合子式，
                     // 再把外层函数当纯标量表达式求值。此前这种形状落进下面的
                     // "分组键表达式" 分支逐行求值，求值器碰到 SUM 直接报
                     // "Aggregate function SUM not yet implemented"（两种执行器模式
-                    // 下都如此）。
-                    _ if Self::is_aggregate_expr(expr) => self.eval_aggregate_compound(expr, rows),
+                    // 下都如此）。名字本身是聚合的调用不走这里 —— 它们由上面的
+                    // 分支算，绕回 `eval_aggregate_compound` 就是互相递归。
+                    _ if !Self::is_aggregate_name(name) && Self::is_aggregate_expr(expr) => {
+                        self.eval_aggregate_compound(expr, rows)
+                    }
                     // Non-aggregate function in a GROUP BY SELECT list
                     // (e.g. the group-key expression `TIME_BUCKET('5s', ts)`
                     // itself): evaluate it as a scalar on the group's
@@ -19386,6 +20029,14 @@ impl QueryExecutor {
             // 🔓 v2 窗口路径: base 把窗口列改写为 NULL 字面量 — 常量在
             // GROUP BY 上下文合法(每个输出行都是这个常量)。
             Expr::Literal(v) => Ok(v.clone()),
+            // 🔴 0.18.8: a bare column that reaches this evaluator as an
+            // expression item (an aliased reference the window path hands its
+            // base, `g AS __winkey_0`) used to fall into the error below.
+            // Same treatment as a bare column item: the group's first row.
+            Expr::Column(_) => match rows.first() {
+                Some(row) => self.evaluator.eval(expr, row),
+                None => Ok(Value::Null),
+            },
             _ => {
                 // Non-aggregate expression in GROUP BY context
                 Err(MoteDBError::Query(
@@ -19535,10 +20186,7 @@ impl QueryExecutor {
 
     /// Check if column list contains any aggregate functions
     fn has_aggregates(&self, columns: &[SelectColumn]) -> bool {
-        columns.iter().any(|col| match col {
-            SelectColumn::Expr(expr, _) => Self::is_aggregate_expr(expr),
-            _ => false,
-        })
+        Self::has_aggregates_static(columns)
     }
 
     /// Check if an expression is a compile-time constant (can be evaluated with
@@ -19565,15 +20213,16 @@ impl QueryExecutor {
     /// `Star` and `Column`/`ColumnWithAlias` are NOT computed.
     /// Does an expression tree contain a WindowFunction node at any depth?
     fn expr_contains_window(e: &Expr) -> bool {
-        match e {
-            Expr::WindowFunction { .. } => true,
-            Expr::BinaryOp { left, right, .. } => {
-                Self::expr_contains_window(left) || Self::expr_contains_window(right)
-            }
-            Expr::UnaryOp { expr, .. } => Self::expr_contains_window(expr),
-            Expr::FunctionCall { args, .. } => args.iter().any(Self::expr_contains_window),
-            _ => false,
+        // 🔴 0.18.8: used to look into operators and function arguments only —
+        // a window function inside `CASE` / `IN` / `BETWEEN` / `LIKE` / `IS
+        // NULL` was not seen, the statement went down the plain path and
+        // failed with "Window functions must be evaluated by executor".
+        if matches!(e, Expr::WindowFunction { .. }) {
+            return true;
         }
+        let mut found = false;
+        for_each_child(e, &mut |c| found |= Self::expr_contains_window(c));
+        found
     }
 
     fn select_has_computed_expression(columns: &[SelectColumn]) -> bool {
@@ -20896,6 +21545,9 @@ impl QueryExecutor {
                             return Ok(None);
                         }
                         // (组项全被 SELECT 覆盖由函数末尾的长度相等检查保证)
+                        // 🔴 0.18.8: 这一项是一个分组键 —— 没起别名时列名是它的 SQL
+                        // 文本（`HAVING` / `ORDER BY` 就按这个名字引用它）, 与逐行路径
+                        // 同一个约定（`grouped_select_column_name`）。
                         out_names.push(name);
                         out_cols.push(Out::Key(key_exprs.len()));
                         key_exprs.push((*expr).clone());
@@ -22207,6 +22859,246 @@ impl QueryExecutor {
                     name,
                     hits.join(", ")
                 )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Visits every node of the expression trees a statement holds (subqueries
+    /// and window specifications are not entered).
+    fn walk_statement_exprs(expr: &Expr, visit: &mut impl FnMut(&Expr)) {
+        visit(expr);
+        let mut visit_child = |c: &Expr| Self::walk_statement_exprs(c, visit);
+        for_each_child(expr, &mut visit_child);
+    }
+
+    /// The first aggregate function the expression holds, upper-case.
+    fn first_aggregate_name(expr: &Expr) -> Option<String> {
+        let mut found: Option<String> = None;
+        Self::walk_statement_exprs(expr, &mut |e| {
+            if found.is_none() {
+                if let Expr::FunctionCall { name, .. } = e {
+                    if Self::is_aggregate_name(name) {
+                        found = Some(name.to_ascii_uppercase());
+                    }
+                }
+            }
+        });
+        found
+    }
+
+    /// 🔴 0.18.8: an aggregate function with the wrong number of arguments was
+    /// evaluated on its first argument only — `SUM(x, y)` summed `x`,
+    /// `MIN(a, b)` returned the minimum of `a`, `AVG(1, 2)` averaged the `1`.
+    /// An error now, as in SQLite / PostgreSQL.
+    fn check_aggregate_arity(expr: &Expr) -> Result<()> {
+        let mut first_bad: Option<String> = None;
+        Self::walk_statement_exprs(expr, &mut |e| {
+            if let (None, Expr::FunctionCall { name, args, .. }) = (&first_bad, e) {
+                if Self::is_aggregate_name(name) {
+                    let upper = name.to_ascii_uppercase();
+                    let ok = match upper.as_str() {
+                        "COUNT" => args.len() <= 1,
+                        "GROUP_CONCAT" => (1..=2).contains(&args.len()),
+                        "FIRST" | "LAST" => args.len() == 2,
+                        _ => args.len() == 1,
+                    };
+                    if !ok {
+                        first_bad = Some(upper);
+                    }
+                }
+            }
+        });
+        match first_bad {
+            Some(name) => Err(MoteDBError::InvalidArgument(format!(
+                "wrong number of arguments to function {name}()"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// 🔴 0.18.8: aggregate arity everywhere; an aggregate in `WHERE` / `ON`
+    /// used to be evaluated per row and answered with no row at all (`… WHERE
+    /// SUM(x) > 0`).
+    fn check_statement_aggregates(stmt: &SelectStmt) -> Result<()> {
+        for col in &stmt.columns {
+            if let SelectColumn::Expr(expr, _) = col {
+                Self::check_aggregate_arity(expr)?;
+            }
+        }
+        let in_where_or_on = |expr: &Expr| -> Result<()> {
+            Self::check_aggregate_arity(expr)?;
+            match Self::first_aggregate_name(expr) {
+                Some(name) => Err(MoteDBError::Query(format!(
+                    "misuse of aggregate function {name}()"
+                ))),
+                None => Ok(()),
+            }
+        };
+        if let Some(where_clause) = &stmt.where_clause {
+            in_where_or_on(where_clause)?;
+        }
+        fn on_conditions(
+            from: &TableRef,
+            in_where_or_on: &dyn Fn(&Expr) -> Result<()>,
+        ) -> Result<()> {
+            if let TableRef::Join {
+                left,
+                right,
+                on_condition,
+                ..
+            } = from
+            {
+                in_where_or_on(on_condition)?;
+                on_conditions(left, in_where_or_on)?;
+                on_conditions(right, in_where_or_on)?;
+            }
+            Ok(())
+        }
+        if let Some(from) = stmt.from.as_ref() {
+            on_conditions(from, &in_where_or_on)?;
+        }
+        if let Some(having) = &stmt.having {
+            Self::check_aggregate_arity(having)?;
+        }
+        if let Some(order_by) = &stmt.order_by {
+            for item in order_by {
+                Self::check_aggregate_arity(&item.expr)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 🔴 0.18.8: a column a SELECT names that none of its tables has is an
+    /// error. The paths that evaluated such a name to NULL — or dropped the
+    /// key — answered with no row at all, or with a wrong one: `… FROM a JOIN b
+    /// ON a.k = b.k WHERE nosuch = 1`, `… ON a.k = nosuch`, `… GROUP BY a.id
+    /// HAVING nosuch > 1`, `SUM(nosuch)` (= 0), a window query's `SELECT …,
+    /// nosuch` (= NULL).
+    ///
+    /// Checked: the SELECT list, `WHERE`, every `ON`, `GROUP BY`, `HAVING` and
+    /// `ORDER BY`. Outside `WHERE` / `ON` a bare name may also be an output
+    /// column of the SELECT list (`GROUP BY h`, `HAVING c > 1`, `ORDER BY rn`)
+    /// — what it then means is judged where it runs. Subqueries are not
+    /// entered — a correlated one may name columns of this FROM under names
+    /// of its own. Nothing is checked when the sides cannot be told (a
+    /// subquery, a table function, a materialized CTE), or when a text search
+    /// answers with a `score` of its own.
+    fn check_unknown_columns(&self, stmt: &SelectStmt) -> Result<()> {
+        if !matches!(
+            stmt.from,
+            Some(TableRef::Table { .. } | TableRef::Join { .. })
+        ) {
+            return Ok(());
+        }
+        if stmt
+            .where_clause
+            .as_ref()
+            .is_some_and(|wc| Self::expr_any(wc, &|e| matches!(e, Expr::Match { .. })))
+        {
+            return Ok(());
+        }
+        let sides = match stmt.from.as_ref().and_then(|f| self.join_table_sides(f)) {
+            Some(sides) => sides,
+            None => return Ok(()),
+        };
+        let mut outputs: Vec<String> = Vec::new();
+        for (idx, col) in stmt.columns.iter().enumerate() {
+            let name = Self::default_select_column_name(col, idx);
+            outputs.push(name.to_ascii_lowercase());
+            if let Some(bare) = name.rsplit('.').next() {
+                outputs.push(bare.to_ascii_lowercase());
+            }
+        }
+        // (列名, 是不是可以指输出列)
+        let mut referenced: Vec<(String, bool)> = Vec::new();
+        let push_expr = |expr: &Expr, may_be_output: bool, referenced: &mut Vec<(String, bool)>| {
+            let mut names = Vec::new();
+            Self::collect_column_names(expr, &mut names);
+            referenced.extend(names.into_iter().map(|n| (n, may_be_output)));
+        };
+        for col in &stmt.columns {
+            match col {
+                SelectColumn::Column(name) | SelectColumn::ColumnWithAlias(name, _) => {
+                    referenced.push((name.clone(), false));
+                }
+                SelectColumn::Expr(expr, _) => push_expr(expr, false, &mut referenced),
+                SelectColumn::Star | SelectColumn::QualifiedStar(_) => {}
+            }
+        }
+        if let Some(where_clause) = &stmt.where_clause {
+            push_expr(where_clause, false, &mut referenced);
+        }
+        fn on_condition_names(from: &TableRef, referenced: &mut Vec<(String, bool)>) {
+            if let TableRef::Join {
+                left,
+                right,
+                on_condition,
+                ..
+            } = from
+            {
+                let mut names = Vec::new();
+                QueryExecutor::collect_column_names(on_condition, &mut names);
+                referenced.extend(names.into_iter().map(|n| (n, false)));
+                on_condition_names(left, referenced);
+                on_condition_names(right, referenced);
+            }
+        }
+        if let Some(from) = stmt.from.as_ref() {
+            on_condition_names(from, &mut referenced);
+        }
+        // Only a GROUP BY item that is a name — `d`, `t.v`. An ordinal is
+        // judged by `check_group_by_ordinals`; an expression (`t.v % 5`) by
+        // the path that evaluates it.
+        if let Some(group_by) = &stmt.group_by {
+            referenced.extend(
+                group_by
+                    .iter()
+                    .filter(|item| {
+                        !item.is_empty()
+                            && !item.starts_with('.')
+                            && !item.ends_with('.')
+                            // an ordinal (`GROUP BY 1`) is judged by
+                            // `check_group_by_ordinals`
+                            && item.parse::<usize>().is_err()
+                            && item
+                                .chars()
+                                .all(|c| c.is_alphanumeric() || c == '_' || c == '.')
+                    })
+                    .map(|item| (item.clone(), true)),
+            );
+        }
+        if let Some(having) = &stmt.having {
+            push_expr(having, true, &mut referenced);
+        }
+        if let Some(order_by) = &stmt.order_by {
+            for item in order_by {
+                push_expr(&item.expr, true, &mut referenced);
+            }
+        }
+        for (name, may_be_output) in referenced {
+            if name == "*" || name.starts_with("__") {
+                continue;
+            }
+            let key = name.to_ascii_lowercase();
+            if may_be_output && outputs.contains(&key) {
+                continue;
+            }
+            // A qualified name is judged by its column alone: the table part
+            // is not checked here. `SELECT q.id FROM q t`, a qualifier that is
+            // neither the name nor the alias, is accepted by the KNN paths and
+            // covered by tests — the evaluator falls back to the bare name.
+            let known = match name.split_once('.') {
+                Some((_, bare)) => {
+                    !bare.is_empty()
+                        && sides
+                            .iter()
+                            .any(|(_, columns)| columns.contains(&bare.to_ascii_lowercase()))
+                }
+                None => sides.iter().any(|(_, columns)| columns.contains(&key)),
+            };
+            if !known {
+                return Err(MoteDBError::ColumnNotFound(name));
             }
         }
         Ok(())

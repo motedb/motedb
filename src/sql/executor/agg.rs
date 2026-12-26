@@ -423,6 +423,11 @@ impl QueryExecutor {
                     // produces no rows (UNKNOWN).
                     if *negated && *has_null {
                         count = 0;
+                    } else if *negated && set.is_empty() {
+                        // 🔴 0.18.8: NOT IN over an empty set keeps every row,
+                        // the NULL ones too — the general path knows; this
+                        // count excluded them.
+                        return Ok(None);
                     } else if let crate::sql::ast::Expr::Column(cn) = expr.as_ref() {
                         let bare = cn.rsplit('.').next().unwrap_or(cn);
                         if let Some(pos) = schema.get_column_position(bare) {
@@ -621,7 +626,10 @@ impl QueryExecutor {
         // as-is. WHERE must be applied before dedup (it used to be ignored:
         // `SELECT DISTINCT c FROM t WHERE …` returned the unfiltered values),
         // and ORDER BY / OFFSET / LIMIT apply after it.
+        // 🔴 0.18.8: HAVING filters before DISTINCT; this path never saw it and
+        // answered every distinct value.
         if stmt.distinct
+            && stmt.having.is_none()
             && stmt.where_clause.is_none()
             && stmt.order_by.is_none()
             && stmt.limit.is_none()
