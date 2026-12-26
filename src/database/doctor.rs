@@ -93,6 +93,29 @@ impl DoctorReport {
         ));
         out
     }
+
+    /// Machine-readable report (what `motedb-cli doctor --json` prints): one
+    /// object with the same statuses and names as [`Self::format_text`].
+    /// `status` is the verdict; `checks` keeps the report's order.
+    pub fn format_json(&self) -> String {
+        let count = |s: DoctorStatus| self.checks.iter().filter(|c| c.status == s).count();
+        let value = serde_json::json!({
+            "status": self.worst().label(),
+            "version": self.version,
+            "db_path": self.db_path,
+            "checks": self.checks.iter().map(|c| serde_json::json!({
+                "name": c.name,
+                "status": c.status.label(),
+                "detail": c.detail,
+            })).collect::<Vec<_>>(),
+            "summary": {
+                "pass": count(DoctorStatus::Pass),
+                "warn": count(DoctorStatus::Warn),
+                "fail": count(DoctorStatus::Fail),
+            },
+        });
+        value.to_string()
+    }
 }
 
 fn dir_size(p: &Path) -> u64 {

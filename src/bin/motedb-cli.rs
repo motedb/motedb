@@ -57,15 +57,24 @@ fn run() -> Result<()> {
     Ok(())
 }
 
-/// `motedb doctor <path> [--verify-segments]`
+/// `motedb doctor <path> [--verify-segments] [--json]`
 fn doctor_command(args: &[String]) -> Result<()> {
     use motedb::database::doctor::{DoctorOptions, DoctorStatus};
-    let verify_segment_files = args[1..].iter().any(|a| a == "--verify-segments");
-    let db = MoteDB::open(&args[0])?;
+    let verify_segment_files = args.iter().any(|a| a == "--verify-segments");
+    let json = args.iter().any(|a| a == "--json");
+    let path = args
+        .iter()
+        .find(|a| !a.starts_with("--"))
+        .ok_or_else(|| StorageError::InvalidData("doctor: missing <path>".to_string()))?;
+    let db = MoteDB::open(path)?;
     let report = db.doctor_with_options(&DoctorOptions {
         verify_segment_files,
     });
-    print!("{}", report.format_text());
+    if json {
+        println!("{}", report.format_json());
+    } else {
+        print!("{}", report.format_text());
+    }
     drop(db);
     match report.worst() {
         DoctorStatus::Fail => std::process::exit(2),
@@ -154,7 +163,7 @@ MoteDB v{} - 高性能嵌入式数据库引擎
 用法:
   motedb                启动交互式 SQL shell (默认数据库: ./motedb_data)
   motedb <db_path>      打开指定数据库
-  motedb doctor <path>  运维自检（表布局/内存/索引覆盖/磁盘），退出码 0/1/2
+  motedb doctor <path> [--json]  运维自检（表布局/内存/索引覆盖/磁盘），退出码 0/1/2；--json 输出一个 JSON 对象
           [--verify-segments]  再把每个段文件逐块对一遍校验和（读整个文件; 0.18.8 之前写的
                               文件没有校验和, 报为未核对）
   motedb import mcap <db> <file> [--include s] [--exclude s] [--prefix p]
