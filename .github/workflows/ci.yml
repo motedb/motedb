@@ -270,7 +270,13 @@ jobs:
       # 事务里的 upsert、非整数主键重开之后的约束、崩溃重开之后的行数。
       # 末尾的十一个是 0.18.8 最后几批: TTL 清理、预编译语句之后的 DDL、1970 年之前的
       # 时间戳、长运算符链、CLI 的 shell、按页合并的索引删除, 然后 ORDER BY 丢掉的键、
-      # 时间戳索引的重放、LIKE 里的 `_`、LIKE 的转义字符与 `%`、JOIN 里选两次的列。
+      # 时间戳索引的重放、LIKE 里的 `_`、LIKE 的转义字符与 `%`、JOIN 里选两次的列;
+      # 再五个: GROUP BY 之上的窗口函数、STDDEV 在通用聚合路径上、不存在的列 / 聚合的
+      # 参数个数 / HAVING、`NOT IN` 空集合与 BETWEEN 的 NULL 边界、自连接的别名与
+      # 只写一侧的连接条件; 再一个: 连接的键（TEXT 主键、TIMESTAMP / DATE / BLOB 列）、
+      # 连接条件的书写顺序与无 ORDER BY 的连接; 再两个: 按整数主键取行的连接（表比主键
+      # 缓存大、32 位之外的键）、等值再加条件的 `ON`; 再一个: 连接的键跟着 `=` 走
+      # （BOOLEAN↔INT、-0.0、恰好是浮点数的大整数、带聚合的 DATE↔TIMESTAMP、ASOF）。
       - name: regression matrix with the vectorized executor off (MOTE_VEC=off)
         if: matrix.os == 'ubuntu-latest'
         env:
@@ -381,6 +387,15 @@ jobs:
             --test test_like_underscore_wildcard \
             --test test_like_escape_and_percent \
             --test test_join_same_column_twice \
+            --test test_window_over_group_by \
+            --test test_aggregate_general_path_stddev \
+            --test test_select_names_arity_and_having \
+            --test test_empty_in_set_and_null_bounds \
+            --test test_join_same_table_and_one_side_conditions \
+            --test test_join_key_types_and_orientation \
+            --test test_join_integer_pk_beyond_key_cache \
+            --test test_join_equi_with_extra_conditions \
+            --test test_join_keys_follow_equality \
             -- --test-threads=1
       - name: diagnostics (per-binary pass → step summary + annotations)
         if: failure()

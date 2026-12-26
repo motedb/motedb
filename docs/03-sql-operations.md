@@ -239,7 +239,9 @@ ALTER TABLE t FORGET MISSING SEGMENTS;
 | `TEXT` | String | `'Hello'` |
 | `BOOL` | Boolean | `TRUE`, `FALSE` |
 | `VECTOR(n)` | n-dimensional vector | `[0.1, 0.2, 0.3]` |
-| `TIMESTAMP` | Unix timestamp | `1609459200` |
+| `TIMESTAMP` | Unix timestamp — microseconds, or an ISO string | `1609459200`, `'2024-01-01 10:00:00'` |
+| `DATE` | a calendar day | `'2024-01-01'` |
+| `BLOB` | raw bytes; equal bytes are equal, there is no order | `x'0102'` |
 
 ## DML (Data Manipulation Language)
 
@@ -269,6 +271,22 @@ batch paths wrote over that row).
 ```rust
 db.execute("INSERT INTO users (id, name, email) VALUES (4, 'Dave', 'dave@example.com')")?;
 ```
+
+A value goes into a column of its own type. A few conversions are accepted —
+a whole number into a `FLOAT` or `TIMESTAMP` column, an ISO string into a
+`DATE` or `TIMESTAMP` column, a `TIMESTAMP` into a `DATE` (the day) or into an
+`INT` column (its microseconds) — and anything else fails the statement:
+`Type mismatch for column 'v': expected Integer`. The rule is the same for
+`INSERT … SELECT`: before 0.18.8 it wrote a `TIMESTAMP` into an `INT` column
+as 0.
+
+A row may carry fewer values than the table has columns: the columns it leaves
+out get their `DEFAULT`, else NULL, and a `NOT NULL` column without a default
+fails the statement (`Column 'a' cannot be null`) — with a column list and
+without one (`INSERT INTO users (id) VALUES (4)` and `INSERT INTO users VALUES
+(4)` both fill the rest). More values than columns, or a count that differs
+from the column list, is an error. SQLite refuses every row with fewer values
+than columns.
 
 #### Insert Vector Data
 
@@ -492,12 +510,27 @@ replaces the column name. An unaliased expression is named by convention:
 | `t.g`, `d.label` from a JOIN | `g`, `label` (the column name without its table qualifier, on every join path) |
 | `g AS bucket` | `bucket` |
 | `COUNT(*)`, `SUM(v) + 1`, `COUNT(DISTINCT g)` | the SQL text, `DISTINCT` included |
+| `ROW_NUMBER() OVER (ORDER BY x DESC)`, `RANK() OVER (PARTITION BY g ORDER BY x)` | the SQL text, `OVER (…)` included |
 | `v * 2`, `UPPER(name)`, `1 + 1` | `expr_<SELECT position>` (`expr_0` is the first item) |
+| `id % 3` that is also a `GROUP BY` key (`… GROUP BY id % 3`) | the SQL text, `id % 3` — the name `HAVING` / `ORDER BY` refer to it by |
 
 The name does not depend on which execution path ran, and `COUNT(g)` and
 `COUNT(DISTINCT g)` never share a name. Reference a value by an alias when
 you need a stable name — one SELECT item cannot refer to another item's
-alias (`SELECT g AS w, w * 2 AS d` raises `ColumnNotFound`).
+alias (`SELECT g AS w, w * 2 AS d` raises `ColumnNotFound`). The last row
+holds next to an aggregate and in a grouped query as well
+(`SELECT g, SUM(x), 1 FROM t GROUP BY g` → `g`, `SUM(x)`, `expr_2`; an
+expression built around a key without being one, `id % 3 + 1`, is named by
+its position too). An expression that is itself one of the `GROUP BY` keys
+keeps its SQL text: `SELECT id % 3, COUNT(*) FROM t GROUP BY id % 3` → `id % 3`,
+`COUNT(*)`. Before 0.18.8 the grouped and aggregate paths named every such
+item by its SQL text (`1`, `x + 1`, `UPPER(g)`) while every other path used
+the position, and a compound aggregate next to one of them — `SELECT SUM(x) +
+1, 1 FROM t`, or `SELECT g, SUM(x) + 1, x % 2 FROM t GROUP BY g, x % 2` next
+to a key expression — failed with `Column not found: expr_0` / `expr_1`. A window function without an alias
+was named without its `OVER (…)` and with operators spelled as in the
+implementation (`ROW_NUMBER() ORDER BY x Add 1`). Regression:
+`tests/test_aggregate_general_path_stddev.rs`, `tests/test_window_over_group_by.rs`.
 
 ### Column Names in a JOIN
 
@@ -535,6 +568,90 @@ the other table with the same bare name — `emp.name` here — or failed with
 (`SELECT dept.budget AS a, dept.budget AS b`).
 
 Regression: `tests/test_join_ambiguous_column_semantics.rs`.
+
+A column that no table of the join has is an error, wherever the statement
+names it — the SELECT list, `WHERE`, an `ON` condition, `GROUP BY`,
+`HAVING`, `ORDER BY`: `… FROM emp JOIN dept ON emp.id = dept.id WHERE
+nosuch = 1` raises `Column not found: nosuch` (before 0.18.8 the statement
+was accepted and answered with no row). The table part of a qualified name
+is not what is checked: `SELECT emp.id FROM emp e` is still accepted, as
+before. A bare name in `GROUP BY` / `HAVING` / `ORDER BY` may be an output
+column of the SELECT list (`HAVING c > 1` for `COUNT(*) AS c`); what it then
+refers to is decided where the clause runs.
+
+A table joined with itself keeps its own name on the un-aliased side:
+`SELECT t.id, c.id FROM t JOIN t c ON c.id = t.id` compares the two sides,
+`t LEFT JOIN t c ON c.k = t.k` the two, and a third table joined to `t`
+(`… JOIN t c ON c.id = t.id JOIN u ON u.t_id = t.id`) finds its rows. Before
+0.18.8 every `t.<column>` of such a statement was rewritten to
+`c.<column>`: the `LEFT JOIN` answered with NULLs only, `COUNT(*)` with 0,
+the three-table join with nothing.
+
+A join condition may name one side only. It is not an equi-join then: the
+rows are paired as the condition says — `ON a.k = a.k` is true whenever
+`a.k` is not NULL, so it pairs every row with a non-NULL `a.k` with every
+row of `c`, where `ON a.k = c.k` keeps the pairs that share a value. A
+`LEFT` / `RIGHT` / `FULL JOIN` with such a condition (`ON c.v = c.v`) is an
+inner join when the condition holds for every row — no row is left
+unmatched. Before 0.18.8 the condition was taken for an equi-join of the two
+sides: `ON a.k = a.k` gave 6 pairs where 20 were right, `LEFT JOIN t c ON
+a.id = a.id` gave NULLs where every row matches. Regression:
+`tests/test_join_same_table_and_one_side_conditions.rs`.
+
+An equi-join is keyed on a value of any column type — `INT`, `FLOAT`, `TEXT`,
+`BOOL`, `TIMESTAMP`, `DATE`, `BLOB` — and on a primary key of any of them. A
+`DATE` column joined with a `TIMESTAMP` column compares by the day of the
+timestamp, and a `TIMESTAMP` column with an `INT` column by the microseconds,
+as in `WHERE`. Before 0.18.8 a join on a `TEXT` primary key (`orders JOIN
+customers ON orders.customer_id = customers.id`) or on a `TIMESTAMP`, `DATE`
+or `BLOB` column answered with no row — NULL on every row for a `LEFT JOIN`,
+no group for a `GROUP BY` over it`.
+
+A join key follows `=`: two values that compare equal are joined, on every
+path — `JOIN`, `LEFT` / `RIGHT` / `FULL JOIN`, with `GROUP BY`, in a chain of
+three tables, in an `ASOF JOIN`. A `BOOLEAN` column joins the `INT` or `FLOAT`
+column that holds `1` / `0` (`TRUE = 1`), `-0.0` joins `0.0`, and an integer
+above 2^53 that is exactly a float joins that float (`9007199254740994` and
+`9007199254740994.0`; `9007199254740993` is no float and joins none). A
+`DATE` column does not join an `INT` column: `d = n` is false for a date.
+A `TEXT` column joined with a `TIMESTAMP` or `DATE` column is read as a
+timestamp or a date, as `WHERE ts = '2024-01-02'` reads it. Before 0.18.8
+each path built its keys its own way and none of these pairs met — `flags f
+JOIN codes c ON f.flag = c.n` had no row where `f.flag = c.n` is true,
+`COUNT(*)` over it said 0 — except on the nested loop. One case is still
+apart from `=`: a `DATE` column with a `TIMESTAMP` column across
+`IN (SELECT …)`. Regression: `tests/test_join_keys_follow_equality.rs`.
+
+The two ways of writing a condition run the same way: `… ON
+orders.customer_id = customers.id` and `… ON customers.id =
+orders.customer_id`, with or without an `ORDER BY`. Before 0.18.8 the second
+form, every join without an `ORDER BY`, and an aggregate over a self-join
+under two aliases (`SELECT COUNT(*) FROM t a JOIN t b ON b.id = a.id`) took
+the general path, four to ten times slower. Regression:
+`tests/test_join_key_types_and_orientation.rs`.
+
+An equi-join into a table whose primary key is an `INT` column reads each
+matching row by its key, however large the table is and whether or not the key
+is `AUTO_INCREMENT`: a table of an integer primary key keeps every row under
+the key itself. Only the row of the key counts — a value with more than 32
+bits is not the key of the row that has its low 32 bits, so `c.cid =
+4294967306` joins nothing where `p` has the primary key 10. Before 0.18.8 a
+table that does not assign its keys was read through a bounded cache of the
+last keys inserted or looked up (`pk_lookup_capacity`: 5000 by default, 10000
+for `DBConfig::for_robotics()`): with 32768 rows in `p`, `c JOIN p ON c.cid =
+p.id` found the rows from id 27769 on only — `WHERE c.cid < 10` gave no row.
+Regression: `tests/test_join_integer_pk_beyond_key_cache.rs`.
+
+An `ON` condition may be an equality and more: `ON a.k = b.k AND a.v > b.v`,
+`ON a.id = b.id AND a.ts >= b.start AND a.ts < b.end`. The equality joins and
+the whole condition is evaluated on each pair of rows the equality brings
+together, for `JOIN`, `LEFT JOIN`, `RIGHT JOIN` and `FULL JOIN`; a left row
+none of whose partners satisfy the rest of the condition is kept by a `LEFT
+JOIN` as a row with NULLs. Before 0.18.8 such a statement paired every row of
+one table with every row of the other and evaluated the condition on each pair
+— 12 seconds for two 4096-row tables — unless every other conjunct was a
+`column op literal` of one side. Regression:
+`tests/test_join_equi_with_extra_conditions.rs`.
 
 ### WHERE Conditions
 
@@ -751,6 +868,105 @@ correlated subquery too; and `ORDER BY` written as the correlated expression
 itself rather than as its alias — the matching `SELECT` item then comes out
 NULL. Write these with `EXISTS`, put the correlated subquery into the
 `WHERE`, or give the expression an alias for the `ORDER BY`.
+
+#### Window functions
+
+```sql
+SELECT id, ROW_NUMBER() OVER (ORDER BY x DESC) AS rn,
+       RANK() OVER (PARTITION BY g ORDER BY x) AS r,
+       SUM(x) OVER (ORDER BY x % 3) AS running
+FROM t ORDER BY rn;
+-- over GROUP BY: the window sees the groups, an aggregate is a valid
+-- argument or key — also when it is not in the SELECT list
+SELECT g, RANK() OVER (ORDER BY SUM(x) DESC) AS r FROM t GROUP BY g ORDER BY r;
+SELECT g, SUM(COUNT(*)) OVER () AS total_rows FROM t GROUP BY g;
+SELECT g, SUM(MAX(x) - MIN(x)) OVER () FROM t GROUP BY g;
+-- in the outer ORDER BY, inside an expression, anywhere a query can stand
+SELECT id FROM t ORDER BY ROW_NUMBER() OVER (ORDER BY x DESC);
+SELECT id, CASE WHEN RANK() OVER (ORDER BY x) = 1 THEN 'top' ELSE g END FROM t;
+SELECT q.id FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY x) AS r FROM t) q WHERE q.r <= 2;
+```
+
+A window function may be written wherever one belongs: in the top-level
+statement, in a derived table, a CTE, a subquery, a branch of a set
+operation, in `INSERT … SELECT`, under `EXPLAIN`; inside an expression
+(`RANK() OVER (…) + 1`, a `CASE`, `IN`, `BETWEEN`, `LIKE`); and in the outer
+`ORDER BY`. An `ORDER BY` key of the window may be any expression of the
+source's columns (`OVER (ORDER BY x + 1)`, `OVER (ORDER BY -x)`).
+`PARTITION BY` takes column names only.
+
+The statement's `ORDER BY` / `LIMIT` / `OFFSET` apply after the window:
+`… ROW_NUMBER() OVER (ORDER BY SUM(x) DESC) AS r FROM t GROUP BY g ORDER BY r
+LIMIT 1` keeps the first group of the window's order, not of the group-key
+order. A key that names no column of the source — `OVER (ORDER BY k)` where
+`k` is a SELECT alias — raises `ColumnNotFound`, as in SQLite and
+PostgreSQL; before 0.18.8 it was skipped and the rows came back unnumbered.
+
+Before 0.18.8 only a window function directly in the SELECT list of the
+top-level statement was evaluated: in a derived table, a CTE, a subquery, a
+set operation, `INSERT … SELECT` or under `EXPLAIN` the statement failed
+with `Window functions must be evaluated by executor` (in a scalar subquery
+it returned NULL), a window function inside a `CASE` failed the same way,
+one in the outer `ORDER BY` was dropped from the sort, an aggregate over
+the groups (`SUM(COUNT(*)) OVER ()`) came out NULL, `RANK() OVER (ORDER BY
+SUM(x))` ranked every group 1 unless `SUM(x)` was an aliased output column,
+an expression key ordered by nothing, and the statement's `LIMIT` /
+`OFFSET` / `ORDER BY` cut the groups before the window saw them. Regression:
+`tests/test_window_over_group_by.rs`.
+
+#### Aggregates: arguments, `WHERE`, `HAVING`
+
+An aggregate function takes its own number of arguments — one for `SUM`,
+`AVG`, `MIN`, `MAX`, `STDDEV`, `VARIANCE`, one or two for `COUNT` and
+`GROUP_CONCAT`, two for `FIRST` / `LAST` — and a different number is an
+error (`wrong number of arguments to function SUM()`). Before 0.18.8 the
+first argument was used and the others dropped: `SUM(x, y)` summed `x`,
+`MIN(a, b)` returned the minimum of `a`, `AVG(1, 2)` averaged the `1`.
+SQLite's two-argument `MIN(a, b)` / `MAX(a, b)` — the smaller or larger of
+the two, per row — is not available; write a `CASE` expression.
+
+An aggregate belongs in the SELECT list, in `HAVING` or in `ORDER BY`. In
+`WHERE` or in the `ON` of a join it is an error (`misuse of aggregate
+function SUM()`); before 0.18.8 `WHERE SUM(x) > 0` returned no row.
+
+`HAVING` without `GROUP BY` needs an aggregate function in the SELECT list:
+`SELECT COUNT(*) FROM t HAVING COUNT(*) > 10` is one implicit group, kept
+or dropped by the condition. `SELECT g FROM t HAVING 1 = 0` raises `HAVING
+clause on a non-aggregate query` (the SQLite message), with or without an
+aggregate inside the `HAVING` itself. Before 0.18.8 the clause was ignored
+and every row came back; `SELECT DISTINCT x FROM t HAVING COUNT(*) > 0` came
+back with the integers turned into tiny floats.
+
+`STDDEV` / `VARIANCE` are the sample statistics (NULL for fewer than two
+values), on every path. Before 0.18.8 a shape that left the positional
+paths — `STDDEV(x)` next to a constant or a column that is not a group key,
+`STDDEV(x) * 2` — aborted the process with a stack overflow. Regression:
+`tests/test_aggregate_general_path_stddev.rs`.
+
+#### A column that does not exist is an error
+
+Wherever a statement names a column that its table does not have — the
+SELECT list, `WHERE`, an `ON` condition, `GROUP BY`, `HAVING`, `ORDER BY`,
+inside an aggregate — the statement raises `Column not found: <name>`, as in
+SQLite and PostgreSQL. Before 0.18.8 the name was checked in the `WHERE` of
+a single table and in a plain SELECT list only; elsewhere it was read as
+NULL: `COUNT(nosuch)` counted every row, `SUM(nosuch)` gave 0, `… GROUP BY g
+HAVING nosuch > 1` gave no row, a window query's `SELECT …, nosuch` gave
+NULL. Not checked: a name inside a subquery (it belongs to the subquery's
+own tables), and the table part of a qualified name.
+
+#### `NOT IN` an empty set; `BETWEEN` with a NULL bound; `IN (SELECT … LIMIT …)`
+
+`x NOT IN (<empty set>)` is true for every row, NULL included — an empty
+set holds no NULL to make the comparison unknown — and `x IN (<empty set>)`
+is false for every row. `x NOT IN (5, NULL)` is true for `x < 5`, unknown
+for `x >= 5`; `x BETWEEN 5 AND NULL` is unknown for every non-NULL `x`.
+Before 0.18.8 the first gave no row at all (in `COUNT(*)` too) and `IN` an
+empty set matched every row; a NULL bound made `BETWEEN` unknown for every
+row, in the SELECT list as well. `LIMIT` / `OFFSET` in the subquery of an
+`IN` are honored (`x IN (SELECT … ORDER BY x LIMIT 1 OFFSET 1)` is the
+second value); before, the set was the subquery's whole result. Regression:
+`tests/test_empty_in_set_and_null_bounds.rs`.
 
 #### `LATEST BY` — one row per group
 

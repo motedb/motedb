@@ -2,6 +2,370 @@
 
 ## [0.18.8] — 开发中
 
+### 🔴 连接按整数主键取行: 表比主键缓存大时丢行, 32 位之外的键配错行
+
+0.18.7 及以前, 两表快路径在右表的连接列是主键、左表的连接列是整数时按主键逐行取, 取法分
+两种: 主键是 `AUTO_INCREMENT` 的, 把键值的低 32 位当行号; 不是的（`id INT PRIMARY KEY`,
+值由用户给）, 到主键缓存 `pk_lookup` 里查键 → 行号 —— 那是个有界的缓存
+（`pk_lookup_capacity`, 默认 5000 行, `for_robotics()` 10000）, 查不到就当"没有这一行"。
+
+- 主键不自动分配、行数超过缓存容量的表, 连接只找得到最后进缓存的那些行。32768 行的 `p`:
+  `SELECT c.cid, p.v FROM c JOIN p ON c.cid = p.id WHERE c.cid < 10 ORDER BY 1` 0 行,
+  `… ORDER BY c.cid LIMIT 5` 给出 27769 起的五个, `… WHERE c.cid IN (2, 9000, 32000)` 只有
+  32000 那一行, 不报错。带 `ORDER BY` / `LIMIT` / `WHERE` 的写法 0.18.7 就是这样; 不带这些的
+  整表连接在 0.18.7 走通用路径, 是对的 —— 这一轮让它们也上快路径, 把这个错带了过去
+  （5000 行, 该 32768）, 在这里一并修掉
+- 键值超出 32 位范围的按低 32 位取行, 不看取到的行是不是这个键的行: `c.cid =
+  4294967306`（2^32 + 10）与主键为 10 的那一行连接上了, 另一头的 `-4294967286` 同样
+
+修复（`src/sql/executor/join.rs`）: 整数主键的表（自增与否）每一行都存在它的键下面
+（`pk_key`）, 连接直接按这个键取行, 不经过缓存, 表多大都一样; 取到的行核对键列, 是这个
+键的行才算 —— 与 `WHERE pk = v`、UPDATE、DELETE 按键取行是同一条规则。回归:
+`tests/test_join_integer_pk_beyond_key_cache.rs`（3 条, 0.18.7 上两种模式各 3 条全失败）。
+
+### 🔴 `ON` 是"等值再加条件": 每一对行都拼起来求值
+
+`ON a.k = b.k AND a.v > b.v`、`ON a.id = b.id AND a.ts >= b.start AND a.ts < b.end`:
+等值之外的条件写了两侧的列。0.18.7 及以前没有一条快路径接这样的语句 —— 两表快路径要
+`ON` 只有一个等值, 通用路径的哈希连接要求其余每个合取都是一侧的 `列 op 字面量`; 剩下的
+是嵌套循环: 两张表每一对行拼成一行、求值一遍, N × M。4096 行 × 4096 行的一条连接 12 秒,
+32768 行 × 32768 行的四分钟没跑完。只有带聚合的写法（`SELECT COUNT(*) …`）例外, 多表路径
+接了它。
+
+修复（`src/sql/executor/join.rs`、`src/sql/executor/mod.rs`）: 等值挑出候选的行对（与纯等值
+连接同一套键）, 整个 `ON` 在每个候选上求值 —— 与嵌套循环求的是同一个式子。通用路径的
+INNER / LEFT / RIGHT / FULL 四种连接都走它; 两表快路径也接了: `ON` 的其余合取像 `WHERE`
+一样在连接后的行上判（带 `LIMIT` 时不再提前停）。`LEFT JOIN` 里一行左表没有一个通过条件
+的右行时照旧补 NULL。回归: `tests/test_join_equi_with_extra_conditions.rs`（4 条, 期望值与
+SQLite 一致; 0.18.7 上两种模式各 4 条全失败 —— 计划是嵌套循环、带别名的三表链 0 行、
+8192 行的一条连接超过了 10 秒）。
+
+### 🔴 连接的键与 `=` 不是一条规则: BOOLEAN↔INT、TEXT↔TIMESTAMP 的连接 0 行, `-0.0` 遇不到 `0.0`, 恰好是浮点数的大整数遇不到那个浮点数
+
+连接靠哈希键配对, 键相等才算候选。0.18.7 及以前每条连接路径各造一套键, 没有一套跟着 `=`
+的规则（`semantics::equal`）; 两个值 `=` 说相等、键却不相等, 连接就少给行 —— 只有嵌套循环
+（逐对求值）给得出对的结果:
+
+- 布尔值自成一类: `TRUE = 1` 为真, 而 `BOOLEAN` 列与 `INT` 列的连接一行也没有 ——
+  `SELECT f.id, c.id FROM flags f JOIN codes c ON f.flag = c.n` 0 行（该 2 行）, `LEFT JOIN`
+  整列 NULL, `COUNT(*)` 是 0, 带它的三表链 0 行。两表快路径、通用路径的四种连接、多表路径、
+  向量化的分组连接、ASOF JOIN 都是这样。同一件事写成 `WHERE f.flag = c.n`、
+  `f.flag IN (SELECT n FROM codes)` 是对的
+- 浮点数按位形做键: `-0.0` 与 `0.0` 相等, 键却不相等。两表快路径的 `ON a.f = b.g`（DOUBLE 对
+  DOUBLE）该 7 行, 给 4 行; `LEFT JOIN` 的同一条连接在 DOUBLE 对 DOUBLE 上是对的（它把 `-0.0`
+  归一了）, 换成 INT 对 DOUBLE（`ON a.x = b.g`、`ON a.f = b.y`）两表快路径与通用路径都遇不到
+  —— 同一条语句换一种连接方式结果不一样
+- 2^53 之上的整数一律保全 64 位, 恰好是某个浮点数的也是: `9007199254740994` 遇不到
+  `9007199254740994.0`（两表快路径、通用路径、向量化的分组连接）; `9007199254740993` 遇不到
+  `9007199254740992.0` 才是对的
+- `DATE` 列与 `TIMESTAMP` 列按"时间戳所在的那一天"比较: 带聚合的两表连接（`SELECT
+  COUNT(*) FROM a JOIN b ON a.d = b.ts`、带 `GROUP BY`）走多表路径, 给 0; 同一条连接选出列
+  来是对的
+- ASOF JOIN 的键把整数、浮点数、布尔值各分一类: `frames f ASOF JOIN joints j ON f.k = j.k`
+  在 `f.k` 是 `INT`、`j.k` 是 `FLOAT` 时 0 行, `BOOLEAN` 对 `INT` 同样
+- 文本遇不到时间戳与日期: `WHERE ts = '2024-01-02'` 把文本当时间戳比, 是真的; 而 `TEXT` 列
+  与 `TIMESTAMP` 列做连接 0 行（`logs l JOIN days d ON l.day = d.d`、`d.d` 是 `DATE` 也一样）
+
+修复（`src/sql/executor/join.rs`、`src/sql/vector_exec.rs`、`src/sql/semantics.rs`、
+`src/types/mod.rs`）: 一个键函数
+`join_hash_key`, 每条哈希连接都用它 —— 两表快路径、通用路径的四种连接与"等值再加条件"、
+计算键的连接（`ON a.id = b.id - 1`）、ASOF JOIN; 多表路径按同一规则的值做键
+（`join_set_key`）; 向量化的分组连接照同一规则取键。布尔值是 1 / 0; 浮点数用
+`canonical_float_bits`（`-0.0` 与 `0.0`、各个 NaN 同键, 与 `Value::hash` 一样）; 恰好是某个
+f64 的整数与那个浮点数同键（`int_as_float_bits`）, 别的整数保全 64 位; `DATE` 自成一类
+（天数）, 只在另一侧是 `TIMESTAMP` 时按天数配对; 另一侧是 `TIMESTAMP` 或 `DATE` 时文本按
+它读出的时间戳 / 日期取键, 读不出的还是文本（`semantics::JoinKeyRule`, 两个列的类型说了
+算; 通用路径没有 schema, 看两侧头一个非 NULL 的值）。回归:
+`tests/test_join_keys_follow_equality.rs`（7 条, 期望值与 SQLite 一致; 0.18.7 上两种模式各 6
+条失败, 第 7 条守住"`DATE` 列不与 `INT` 列配对"）。
+
+### 🔴 JOIN 的键: TEXT 主键、TIMESTAMP / DATE / BLOB 列上返回 0 行
+
+0.18.7 及以前, 连接的各条快路径各自造哈希键, 每一处都只认整数、浮点数、文本和布尔值。
+
+- 两表快路径（`FROM orders JOIN customers ON orders.customer_id = customers.id`）在右表的
+  连接列是主键时按主键取行, 取法只认整数: TEXT 主键的每一个值都落到"没有这一行"。这条
+  语句 0 行（该 3 行）, `SELECT * FROM orders o JOIN customers c …`、带它的三表链同样, 不报错
+- 哈希键不认别的类型: 两表快路径的键连 TIMESTAMP 都不认, 通用路径的四个哈希连接
+  （INNER / LEFT / RIGHT / FULL）认 TIMESTAMP、不认 DATE 和 BLOB。`ON a.ts = b.ts` 的内连接
+  0 行, `LEFT JOIN … ON a.d = b.d` 每一行都是 NULL, 三表链的第二步接不上, `GROUP BY` 之下
+  一个组都没有; 同一个条件写成 `ON a.ts = b.ts AND 1 = 1`（嵌套循环）是对的
+- 开启向量化时的"等值连接 + GROUP BY"在 BLOB 键上也是 0 行
+
+修复（`src/sql/executor/join.rs`、`src/sql/vector_exec.rs`）:
+
+- 两表快路径: 连接列不是整数列时不走按主键取行, 走哈希; 它的哈希键认 TIMESTAMP（微秒）、
+  DATE（天）、BLOB（字节）
+- 通用路径的四个哈希连接共用一个键函数 `join_hash_key`（此前是四份拷贝）, 认 DATE 和 BLOB
+- DATE 列与 TIMESTAMP 列互相连接按"时间戳所在的那一天"比较, 与 `WHERE` 里一样 —— 两侧
+  各取一个数做键, 所以一边是 DATE、另一边是 TIMESTAMP 时时间戳按天取键; TIMESTAMP 列与
+  INT 列按微秒比较（`Value` 比较时间戳与整数的那条规则）
+- 向量化的等值连接 + GROUP BY: 键是它取不了键的列类型, 或一边 DATE 一边 TIMESTAMP 时让路
+  给逐行路径
+- 回归: `tests/test_join_key_types_and_orientation.rs`（6 条, 0.18.7 上两种模式各 6 条全
+  失败）
+
+### 🔴 `INSERT … SELECT` 把 TIMESTAMP 写进 INT 列: 存成 0
+
+0.18.7 及以前, 行的校验为了兼容放行"TIMESTAMP 值进 INT 列", 而整数列的编码器没有
+TIMESTAMP 的分支, 写下去的是 0: `INSERT INTO n SELECT id, ts FROM events` 之后 `n.v` 整列
+是 0, 没有任何报错。同一件事用字面量写（`INSERT INTO n VALUES (1, '2024-01-01')`）是被拒的:
+`Type mismatch for column 'v': expected Integer`。
+
+修复（`src/database/crud.rs`）: INT 列拿到 TIMESTAMP 值时存它的微秒数 —— `WHERE v = ts` 里
+两者比较相等所用的那个数。TIMESTAMP 列拿 INT 值本来就存成微秒, 两个方向一致。
+
+### 🔴 自连接的别名把每一列改到另一侧; 只写一侧的连接条件被当成等值连接
+
+- `FROM t JOIN t c`: 限定名的归一化把语句里每一个 `t.<列>` 改写成 `c.<列>` —— `ON c.id =
+  t.id` 是 `c.id` 与自己比, `t LEFT JOIN t c ON c.k = t.k` 整列 NULL, 带这样一个别名的三表
+  连接 0 行, `COUNT(*)` 是 0
+- `ON a.k = a.k`（以及 `LEFT` / `RIGHT` / `FULL JOIN` 里只写一侧的条件）被当成 `a.k = c.k`
+  的等值连接: 条件对 20 对成立的地方给了 6 对; `LEFT JOIN t c ON a.id = a.id` 每一行都匹配,
+  却给出补了 NULL 的行
+- 开启向量化时, 连接之后的 `GROUP BY` 带着两侧的键（`GROUP BY a.v, b.v`）只按一侧的键分组:
+  每一行都是 `x, x, 4`
+- 连接语句里写了哪张表都没有的列（`WHERE`、`ON`、`HAVING`、`ORDER BY`、聚合的参数里）: 接受,
+  0 行
+
+修复（`src/sql/executor/join.rs`、`src/sql/vector_exec.rs`、`src/sql/executor/mod.rs`）:
+别名只改写它自己那一侧的限定名; 等值连接要求条件里的两个列名不是同一个, 左右各一; 连接
+语句里不存在的列报 `Column not found`; 向量化的分组路径在两侧的键混着时让路。回归:
+`tests/test_join_same_table_and_one_side_conditions.rs`（5 条, 0.18.7 上开启模式通过 1 条、
+关闭模式通过 2 条）。
+
+### 🔴 窗口函数: GROUP BY 之上的聚合是 NULL、按聚合排序不排、嵌在别处不执行
+
+0.18.7 及以前:
+
+- 分组之上的聚合（`SELECT g, SUM(COUNT(*)) OVER () FROM t GROUP BY g`）是 NULL: 参数在已经
+  聚合过的行上逐行求值, `COUNT(*)` 这一列已经没有了
+- `RANK() OVER (ORDER BY SUM(x))`: 除非 `SUM(x)` 是一个起了别名的输出列, 否则不排序, 每个
+  组都是第 1 名
+- 窗口 `ORDER BY` 的键是表达式（`ORDER BY x + 1`、`ORDER BY -x`）时跳过
+- 基查询留着语句自己的 `ORDER BY` / `LIMIT` / `OFFSET`, 在窗口看到行之前就用掉了:
+  `ROW_NUMBER() OVER (ORDER BY x) … LIMIT 2` 给出的是前两行（编号 4、5）, 不是编号 1、2
+- 窗口函数写在外层 `ORDER BY` 里、`CASE` 里, 或者除了顶层语句之外的任何地方（派生表、CTE、
+  子查询、`UNION` 的一个分支、`INSERT … SELECT`）: 报 `Window functions must be evaluated
+  by executor`, 或者不执行
+- 结果列名没有 `OVER (…)`、运算符照实现里的写法（`RANK() ORDER BY SUM(x)`、`ROW_NUMBER()
+  ORDER BY x Add 1`）; 窗口旁边的表达式按一个基查询从不给出的名字去找, 取到 NULL
+
+修复（`src/sql/executor/mod.rs`）: 窗口查询的基查询只带窗口需要的列（分组键、聚合、排序键、
+表达式里窗口之外的部分）, 语句自己的 `ORDER BY` / `LIMIT` / `OFFSET` 留到窗口算完之后;
+窗口参数与排序键里的聚合在分组结果上求值; 两条 SELECT 入口都把带窗口的语句（嵌在派生表、
+CTE、子查询、集合运算的分支、`INSERT … SELECT`、`EXPLAIN` 里的也是）送到窗口路径; 结果列名
+是语句的写法（`ROW_NUMBER() OVER (ORDER BY x + 1)`、`CASE WHEN ROW_NUMBER() OVER (ORDER BY
+id) = 1 THEN 'first' ELSE 'other' END`）; 窗口的 `PARTITION BY` / `ORDER BY` 里不存在的列报
+`Column not found`。回归: `tests/test_window_over_group_by.rs`（8 条, 0.18.7 上 0 条通过）。
+
+### 🔴 `STDDEV` / `VARIANCE` 在通用聚合路径上: 递归到栈用完, 进程中止
+
+0.18.7 及以前 `eval_aggregate` 没有这两个函数的分支, 把它们交给复合表达式的求值器, 那里的
+遍历又把每一个聚合调用原样交回来 —— 两个函数互相调用到栈用完, 进程中止（`SELECT STDDEV(x),
+1 FROM t`、`STDDEV(x) * 2`、`SELECT region, STDDEV(price), 'x' … GROUP BY region`）。只有位置
+聚合路径上的裸 `STDDEV(x)` 算得出来。
+
+修复（`src/sql/executor/mod.rs`）: 两遍的样本标准差 / 方差（`CompSum` 累加）, 少于两个值是
+NULL, 与位置路径一致; 只收一个参数。回归: `tests/test_aggregate_general_path_stddev.rs`。
+
+### 🔴 聚合旁边没起别名的表达式: 列名不是 `expr_<位置>`, 或者整条语句报 `Column not found`
+
+- `SELECT SUM(x) + 1, 1 FROM t`: `Column not found: expr_0` —— 分组的几条路径按 SQL 文本给
+  没起别名的表达式命名, 复合聚合却按文档里的 `expr_<位置>` 去找
+- `SELECT g, SUM(x), 1 FROM t GROUP BY g` 的第三列叫 `1`, `SELECT g, SUM(x), 1 AS c,
+  UPPER(g) … GROUP BY g` 的第四列叫 `UPPER(g)`; 同样的语句不带 `GROUP BY` 叫 `expr_2`、
+  `expr_1`
+- 复合聚合挨着一个没起别名的分组键表达式也是报错: `SELECT g, SUM(x) + 1, x % 2 FROM t
+  GROUP BY g, x % 2` → `Column not found: expr_1`（拆分路径的内层语句按 SQL 文本给键
+  命名, 外层按位置去找）
+
+修复（`src/sql/executor/mod.rs`、`src/sql/executor/compound.rs`、
+`src/sql/vector_exec.rs`）: 分组查询的 SELECT 项经 `grouped_select_column_name` 取名
+—— 没起别名、既不是列也不是聚合、也不是分组键的表达式叫 `expr_<位置>`; 是分组键的
+表达式照旧是它的 SQL 文本（`SELECT id % 3, COUNT(*) … GROUP BY id % 3` → `id % 3`,
+`HAVING` / `ORDER BY` 就按这个名字引用它）, 键外面的表达式（`id % 3 + 1`）按位置。
+拆分路径内外两层用同一个取名。行为变化: 上面两列现在叫 `expr_2`、`expr_3`;
+`id % 3 + 1` 这样的项在分组的几条路径上从 SQL 文本变成了 `expr_<位置>`。
+
+### 🔴 不存在的列、聚合的参数个数、`WHERE` 里的聚合、没有 `GROUP BY` 的 `HAVING`、`ORDER BY -1`: 不报错, 给出错答案
+
+0.18.7 及以前, 这些检查只在单表的 `WHERE` 和普通的 SELECT 列表里做:
+
+- 聚合里的 `COUNT(nosuch)` 数的是行数、`SUM(nosuch)` 是 0; `HAVING nosuch > 1` 没有行; 窗口
+  查询的 SELECT 列表里是 NULL; `ORDER BY nosuch` 不排序
+- 参数个数不对的聚合按第一个参数算: `SUM(x, y)` 加的是 `x`, `MIN(a, b)` 给 `a`、`b` 里小的
+- `WHERE SUM(x) > 0`、连接条件里的聚合按行求值: 一行也没有
+- 没有 `GROUP BY`、SELECT 列表里也没有聚合的 `HAVING` 被忽略: `SELECT g FROM t HAVING 1 = 0`
+  是全部行; `SELECT DISTINCT x FROM t HAVING COUNT(*) > 100` 走到列索引的 DISTINCT 路径,
+  整数成了非规格化的浮点数（见下一节）
+- `ORDER BY -1`、`ORDER BY 0`: 负数当成位置之外的东西, 键被忽略
+
+修复（`src/sql/executor/mod.rs`、`src/sql/executor/agg.rs`）: 两条 SELECT 入口逐条语句核对 ——
+SELECT 列表、`WHERE`、每一个 `ON`、`HAVING`、`ORDER BY` 里的列都要有表带着（限定名只看列
+名那一半: `SELECT emp.id FROM emp e` 照旧接受）; 聚合的参数个数（COUNT 至多一个,
+GROUP_CONCAT 一到两个, FIRST / LAST 恰好两个, 其余恰好一个）; `WHERE` / `ON` 里的聚合是
+`misuse of aggregate function SUM()`; 没有 `GROUP BY` 的 `HAVING` 要求 SELECT 列表里有聚合,
+否则 `HAVING clause on a non-aggregate query`; 位置超出范围的 `ORDER BY` 报
+`ORDER BY 3: the SELECT list has 2 item(s)`。回归:
+`tests/test_select_names_arity_and_having.rs`（5 条, 0.18.7 上 0 条通过）。
+
+### 🔴 `SELECT DISTINCT` 读旧版的列存缓存: 整数成了非规格化的浮点数, NULL 行不见
+
+一张表上先跑过聚合, 它的行会留在旧版的列存缓存（`columnar_sstables`）里; 此后的
+`SELECT DISTINCT g FROM t` 读这个缓存, 每一种定长列（INTEGER、BOOLEAN、TIMESTAMP、DATE）都
+按 f64 读出来再包成 `Value::Float` —— `SELECT DISTINCT g` 给出 `5e-324` 这样的数 —— NULL 行
+也不算一个值。0.18.7 及以前如此, 开启 / 关闭向量化都一样。
+
+修复（`src/sql/executor/mod.rs`）: 按列的类型解码, NULL 是一个值, 与别处一致; `HAVING` 与
+`DISTINCT` 同时出现时快路径让路（它从没见过 `HAVING`）。
+
+### 🔴 `NOT IN` 空集合、`BETWEEN` 的 NULL 边界、`IN (SELECT … LIMIT …)`: 少给行或多给行
+
+- `x NOT IN (<空集合>)` 对每一行都是真的 —— 空集合里没有 NULL。0.18.7 及以前是假的, NULL
+  的那一行也是: `WHERE x NOT IN (SELECT … WHERE 1 = 0)` 0 行, `COUNT(*)` 是 0; `IN (<空>)`
+  反而每一行都匹配
+- `x NOT BETWEEN 5 AND NULL`: `x < 5` 时为真, 其余是未知。0.18.7 及以前 NULL 的边界让每一
+  行都是未知 —— `WHERE` 里一行不剩, SELECT 列表里整个表达式是 NULL
+- `x IN (SELECT … LIMIT 1 OFFSET 1)`: 子查询的 `LIMIT` / `OFFSET` 被丢掉, 集合是整个子查询
+  的结果
+
+修复（`src/sql/evaluator.rs`、`src/sql/executor/mod.rs`、`src/sql/executor/join.rs`）: 空集合
+对 `IN` 为假、对 `NOT IN` 为真（`COUNT(*)` 的下推、`IN` 子查询转成哈希集合的快路径同一规则）;
+`BETWEEN` 是 `x >= lo AND x <= hi`, 两侧各自三值; 带 `LIMIT` / `OFFSET` / `LATEST BY` 的子查询
+不经流式快路径建集合。回归: `tests/test_empty_in_set_and_null_bounds.rs`（3 条, 0.18.7 上 0
+条通过）。
+
+### 性能: JOIN
+
+release-test、10 万行的表、同一台机器上 0.18.7 与"现在"交替着量、三轮取最小值。量的中途
+机器上另有别的程序在跑（负载 7 到 20）, 小的差别只在噪声里; 表里的 `id` 是 `INT PRIMARY
+KEY`（值由语句写入, 不是自增）。下面每对数字是 0.18.7 → 现在, 微秒。
+
+- 没有 `ORDER BY` 的两表连接走快路径了。此前快路径把"没有 `ORDER BY`"当成"有排不了的键",
+  语句落到通用路径（每侧一行一个 `SqlRow`, 每个连接行一个 `HashMap`）:
+  - `SELECT t.id, c.id FROM t JOIN t c ON c.k = t.k`（非主键列, 10 万行 × 约 10 个匹配）:
+    2097644 → 243976（开启向量化）, 2065885 → 227456（关闭）
+  - `SELECT t.id, u.w FROM t JOIN u ON u.t_id = t.id`: 236107 → 28971, 184078 → 30257
+- 连接条件里右表的列写在前面（`FROM t JOIN u ON u.t_id = t.id`）此前在左表里找 `t_id`, 找不到
+  就落到通用路径: `SELECT t.id, u.w … ORDER BY t.id` 237748 → 30867（开启）, 184542 → 31520
+  （关闭）
+- 别名下的自连接上的聚合走多表哈希连接了（此前多表路径按裸列名回退解析, 把 `b.id` 在累积的
+  乘积里也认成 `a.id`, 判成有歧义而让路）:
+  - `SELECT COUNT(*) FROM t a JOIN t b ON b.id = a.id`: 237559 → 26544（开启）, 195888 →
+    26125（关闭）
+  - `SELECT COUNT(*) FROM t JOIN t c ON c.id = t.id`: 400309 → 26399, 325456 → 26465
+  - `SELECT t.g, c.g, COUNT(*) … GROUP BY t.g, c.g`: 238316 → 36402, 196182 → 36225
+  - `SELECT a.g, b.g, COUNT(*) … GROUP BY a.g, b.g`: 426402 → 37173, 342331 → 34646
+  - `SELECT a.k, COUNT(*) … GROUP BY a.k ORDER BY 1 LIMIT 5`（带序号的 `ORDER BY` 同样让路
+    过）: 435641 → 38202, 344009 → 35923
+  - `SELECT COUNT(a.x), SUM(b.x) FROM t a JOIN t b ON b.id = a.id`: 458297 → 33832,
+    332795 → 31534
+- 按主键取行的连接（`SELECT t.id, c.id FROM t JOIN t c ON c.id = t.id`）给出行数变了, 时间也
+  变了。0.18.7 带 `ORDER BY` 时 22 毫秒, 但只有 5000 行 —— 主键缓存丢行（最上面那一节）;
+  现在是全部 10 万行, 132231 / 132516, 每个驱动行按主键取一次、解码整行。不带 `ORDER BY` 的
+  写法 0.18.7 走通用路径、行数是对的: 226250 → 128225, 190230 → 128782。
+  `SELECT a.id, b.id FROM t a JOIN t b ON b.id = a.id ORDER BY a.id` 同理: 20709 / 21225（各
+  5000 行）→ 135366 / 149261（10 万行）。这条路径现在也把驱动侧的单表条件（`WHERE t.id <
+  2000` 这样的 `列 op 字面量`）下推到扫描里, 只对通过条件的行取键: 该语句 19 毫秒（下推之前
+  对 10 万行各取一次再过滤, 136 毫秒; 0.18.7 给 0 行）
+- `ON` 是"等值 + 跨表条件"的连接不再逐对求值（上面第二节）。0.18.7 上每条语句一轮, 现在三轮
+  取最小值:
+  - 4096 行 × 4096 行（键 64 个值, 每行 64 个候选）:
+    - `SELECT a.id, b.id FROM a JOIN b ON a.k = b.k AND a.v > b.v`: 12.2 秒 → 36.7 毫秒
+      （开启）, 12.2 秒 → 35.5 毫秒（关闭）
+    - 同一对表的 `LEFT JOIN`: 12.0 秒 → 240 毫秒, `RIGHT JOIN`: 12.0 秒 → 243 毫秒,
+      `FULL JOIN`: 12.3 秒 → 239 毫秒（关闭: 13.0 秒 → 240 毫秒, 12.0 秒 → 240 毫秒,
+      12.3 秒 → 236 毫秒）—— 三种外连接走通用路径, 每个连接行一个 `HashMap`
+    - 带 `ORDER BY` 43.8 / 43.0 毫秒, SELECT 列表里带子查询 38.9 / 39.4 毫秒（两表快路径
+      让路, 通用路径的哈希连接接）
+    - 主键做键（`… ON a.id = b.id AND a.v > b.v ORDER BY a.id LIMIT 10`）: 12.0 秒 → 1.7
+      毫秒, 11.9 秒 → 1.7 毫秒
+    - `ON a.k = b.k AND b.v > 50`（其余条件只写一侧; 0.18.7 走通用路径, 带下推）:
+      119 毫秒 → 30 毫秒, 121 毫秒 → 30 毫秒
+    - 结果不变、时间也不变的: `SELECT COUNT(*) FROM a JOIN b ON a.k = b.k AND a.v > b.v`
+      33264 → 32565, 33165 → 32433（多表路径, 0.18.7 已经接了带聚合的写法）
+  - 8192 行 × 8192 行（每行 128 个候选）: 内连接 47.8 秒 → 145 毫秒, 49.5 秒 → 148 毫秒;
+    `LEFT JOIN` 47.9 秒 → 946 毫秒, 48.5 秒 → 947 毫秒; 主键做键 47.3 秒 → 3.9 毫秒,
+    48.1 秒 → 3.8 毫秒
+  - 32768 行 × 32768 行（每行 512 个候选, 等值连接出 1600 万对）: 0.18.7 上四分钟没跑完;
+    现在 `JOIN` 2.3 秒, `LEFT JOIN` 17.3 秒, `RIGHT JOIN` 18.5 秒, `FULL JOIN` 18.4 秒,
+    主键做键的 18 毫秒
+- 这一轮修掉的东西原先的代价, 或者原先给不出的结果: `SELECT STDDEV(x), 1 FROM t` 进程中止
+  → 89806 / 92977; `SELECT SUM(x) + 1, 1 FROM t` 报 `Column not found` → 89700 / 97335;
+  `SELECT id FROM t ORDER BY ROW_NUMBER() OVER (ORDER BY x DESC)` 此前不排序（23516 /
+  23960）, 现在排了 95845 / 102899; `WHERE k NOT IN (SELECT … WHERE 1 = 0)` 此前 0 行, 现在
+  12256 / 13848（与 `NOT IN` 一个非空集合的 18998 / 20483 同一条路）
+- 窗口函数: `ROW_NUMBER() OVER (ORDER BY x)` 55835 → 57792（开启）, 60329 → 59426（关闭）;
+  `SUM(x) OVER (PARTITION BY g ORDER BY id)` 48358 → 43896, 42875 → 44492; `GROUP BY g` 之上
+  的 `RANK() OVER (ORDER BY SUM(x) DESC)` 123169 → 141609, 134695 → 145988 —— 入口处的核对、
+  基查询多带的列, 约一到两成, 是这一轮唯一量得出的代价
+- 其余与 0.18.7 相同（差别在噪声里; 下面都是微秒）: `SELECT COUNT(*) FROM t` 40 → 28
+  （开启）, 6 → 6（关闭）; 按主键范围取 100 行再排序（`WHERE id < 100 ORDER BY g, id`）
+  2893 → 2964 / 3312 → 2935; `WHERE x BETWEEN 1000 AND 2000` 232 → 221 / 1020 → 932;
+  `WHERE k IN (6 个值)` 7101 → 8483 / 7957 → 8372; `SELECT DISTINCT g` 11487 → 11637 /
+  14398 → 11937; `GROUP BY g` 7881 → 5459 / 14707 → 15316; `SELECT STDDEV(x) FROM t`
+  10415 → 12374 / 11294 → 12054; `SELECT COUNT(*) FROM t JOIN u ON u.t_id = t.id`
+  20602 → 17678 / 17558 → 18099; `SELECT t.g, COUNT(*) FROM t JOIN u … GROUP BY t.g`
+  19478 → 20518 / 21640 → 25813
+
+### 其它
+
+- **行为变化, 现在是报错**: 没有 `GROUP BY`、SELECT 列表里也没有聚合的 `HAVING`; 语句里
+  （含 `HAVING`、`ORDER BY`、聚合的参数里、连接的 `ON`）不存在的列; 参数个数不对的聚合;
+  `WHERE` / `ON` 里的聚合; 超出范围的 `ORDER BY` 位置（含 `-1`、`0`）; 窗口的 `PARTITION BY` /
+  `ORDER BY` 里不存在的列
+- **行为变化, 列名**: 聚合旁边没起别名、也不是分组键的表达式叫 `expr_<位置>`（见上面
+  那一节）
+- **行为变化, 连接的结果**: 按整数主键取行的连接核对键列 —— 键值超出 32 位范围的不再与低
+  32 位相同的那一行配上（`c.cid = 4294967306` 不再连上主键为 10 的那一行; `LEFT JOIN`
+  里是 NULL）; 主键不自动分配的大表找得到每一行（见最上面那一节）; `BOOLEAN` 列与 `INT` /
+  `FLOAT` 列、`TEXT` 列与 `TIMESTAMP` / `DATE` 列、`-0.0` 与 `0.0`、恰好是浮点数的大整数与
+  那个浮点数, 现在连得上（第三节）
+- 文档: `docs/03-sql-operations.md`（数据类型表补了 DATE、BLOB 与 TIMESTAMP 的写法; INSERT
+  接受的几种转换; 结果列名: 窗口函数与 `expr_N`; JOIN: 不存在的列、自连接的别名、只写一侧
+  的条件、每一种列类型都能做键、键跟着 `=` 走、条件的两种写法、按整数主键取行与 32 位之外的
+  键、等值再加条件的 `ON`; INSERT 不带列清单时省略的列; 新增"窗口函数"、"聚合: 参数、
+  `WHERE`、`HAVING`"、"不存在的列是报错"、"`NOT IN` 空集合 / `BETWEEN` 的 NULL 边界 / 带
+  LIMIT 的 IN 子查询"四小节）、`docs/16-faq.md`
+  （`SUM(nosuch)` 那一问改了答案; 新增 STDDEV 中止、窗口函数能写在哪、`NOT IN` / `BETWEEN`、
+  没有 `GROUP BY` 的 `HAVING`、`expr_2` 这个列名、自连接的别名、TEXT 主键的连接、条件的书写
+  顺序、整数主键的连接丢行、等值再加条件的 `ON` 慢、连接的键与 `=`、`INSERT … SELECT`
+  写了 0 十二问）
+- 关闭模式的回归矩阵（`MOTE_VEC=off`）+9 个套件: `test_window_over_group_by`、
+  `test_aggregate_general_path_stddev`、`test_select_names_arity_and_having`、
+  `test_empty_in_set_and_null_bounds`、`test_join_same_table_and_one_side_conditions`、
+  `test_join_key_types_and_orientation`、`test_join_integer_pk_beyond_key_cache`、
+  `test_join_equi_with_extra_conditions`、`test_join_keys_follow_equality`
+- 修这一轮的中途带进来又修掉的几处（都没有进过任何一个提交）: 连接条件"右表的列在前"的
+  修复让带索引谓词的连接（`KNN_SEARCH`、`ST_RADIUS_3D` 在 SELECT 列表或 `WHERE` 里）进了
+  两表快路径 —— 0.18.7 里它们只是碰巧被这个方向问题挡在外面, 快路径现在明确让路
+  （`test_join_index_predicate_semantics` 守着）; 没有 `ORDER BY` 的连接上了两表快路径, 把
+  "按主键缓存取行"的丢行带了过去（最上面那一节）; "等值再加条件"上了两表快路径, 继承了它
+  按位形做的浮点键（`-0.0`, 0.18.7 的嵌套循环是对的）; 给 `DATE` 列做键时先按天数当数字,
+  与 `INT` 列里同一个数配了对（第三节与它的第 6 条测试）
+- 留给维护者的清单（都是现状, 这一轮没有动）:
+  - `LEFT JOIN` 没有位置快路径: `SELECT t.id, u.w FROM t LEFT JOIN u ON t.id = u.t_id ORDER
+    BY t.id` 291 ms, 同样的内连接 36 ms; `SELECT t.id, COUNT(u.id) FROM t LEFT JOIN u …
+    GROUP BY t.id ORDER BY t.id LIMIT 5` 375 ms。带跨表条件的 `ON` 也一样: 32768 行 × 32768 行
+    （每行 512 个候选）`LEFT JOIN` 17 秒, 同样的内连接 2.3 秒
+  - 两表哈希快路径读两张表的全部列, 再投影: 35 ms, 多表路径只读用到的列, 同样一对表的
+    `COUNT(*)` 20 ms
+  - 按主键取行的两表连接: 驱动侧只下推 `列 op 字面量` 这一种形状的单表条件, `WHERE t.id IN
+    (3, 500, 90000)`、`BETWEEN`、OR、不带表名的列都留到连接之后才判 —— 10 万行各取一次键再
+    过滤, 144 ms（`WHERE t.id < 2000` 下推之后 19 ms）; 每次取键解码整行, 驱动侧是整张表时
+    与哈希路径差不多（同一句自连接 132 ms 对 138–165 ms）
+  - 复合聚合与 `STDDEV` 旁边带着常量走通用聚合路径: `SELECT SUM(x) + 1, 1 FROM t` 129 ms,
+    `STDDEV(x), 1` 99–132 ms, 位置路径上的 `SUM(x)` 是微秒级
+  - `IN (SELECT …)` 的集合按值本身做哈希: `DATE` 列对 `TIMESTAMP` 列的子查询 0 行
+    （`d IN (SELECT ts FROM tb)`, 两列直接比较按天相等）; 连接的键这一轮跟上了 `=`, 这里还没有
+  - 相关子查询的几处仍是"当成不相关的执行"或 NULL（`COALESCE` / `CASE` 里的相关子查询、
+    子查询里带 JOIN 的 `EXISTS`、相关 `IN`、连接条件里的相关 `EXISTS`、匹配多行的标量子查询）,
+    0.18.7 相同, 见 `docs/03` 的相关子查询一节
+  - 聚合查询的 `HAVING` / SELECT 列表里裸写的非分组列是 NULL; `LIMIT n OFFSET m` 之外的书写
+    顺序; `SUM(ALL x)`、`MIN(a, b)` 的标量形式、括号里的集合运算、`USING` / `NATURAL`、
+    `IS TRUE` / `IS FALSE`、命名窗口、`PARTITION BY <表达式>` 等语法不支持 —— 与 0.18.7 相同
+
 ### 🔴 段文件的载荷带校验和: 长度对得上的垃圾不再当值读出来
 
 0.18.7 及以前, 段文件里只有头部、页脚和列索引有人核对。一列的字节改成别的、总长不变,
