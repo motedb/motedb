@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.18.8] — 开发中
+## [0.18.8] — 2026-12-26
 
 ### 🔴 连接按整数主键取行: 表比主键缓存大时丢行, 32 位之外的键配错行
 
@@ -1512,6 +1512,13 @@ checkpoint 之后再查, 另带一个非空的前缀做对照。0.18.7 源码上
 - 关闭模式的回归矩阵（`MOTE_VEC=off`）+35 个套件（最后加的五个: `test_order_by_unprojected_keys`、
   `test_timestamp_index_replay`、`test_like_underscore_wildcard`、`test_like_escape_and_percent`、
   `test_join_same_column_twice`）
+
+发版之前，在版本号改成 0.18.8 之后的源码上又跑了一遍，这次不带跳过清单: 417 个测试二进制
+（387 个 `test_*` 套件，带 `--all-features` 构建; 30 个基准 / 压力 / 探针二进制）+ lib 单元
+测试 + 文档测试，向量化执行器关 / 开各一遍 —— 各 4,946 条通过、0 失败（413 条是既有的
+ignored; 文档测试各 1 条通过、93 条 ignored）。`cargo fmt` / clippy（0 错误）/ check_sql_cmp
+40/40 / check_doc_versions / check_docs_language / 公开 API 基线（只有既有的 6 项）/ 两个绑定
+crate 的 check、`cargo deny check advisories licenses sources` 通过。
 
 ## [0.18.7] — 2026-12-18
 
