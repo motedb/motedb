@@ -11853,15 +11853,7 @@ impl QueryExecutor {
     /// Fast table scan for JOIN — uses ColSegmentStore directly (no compaction,
     /// no legacy LSM path). Returns Vec<(composite_key, Vec<Value>)>.
     /// Falls back to scan_table_rows_streaming for non-ColSegmentStore tables.
-    fn scan_table_rows_fast(
-        &self,
-        table: &str,
-        schema: &TableSchema,
-    ) -> Result<Vec<(u64, Vec<Value>)>> {
-        self.scan_table_rows_fast_projected(table, schema, None)
-    }
-
-    /// Projected variant of [`Self::scan_table_rows_fast`]: when `project` is
+    /// A table's rows for the join and subquery fast paths. When `project` is
     /// given (ascending schema positions), returned rows contain ONLY those
     /// columns. Used by the join fast paths so a query referencing 2 of 6
     /// columns never decodes the other 4 — on a table with a 384-dim VECTOR
@@ -14187,10 +14179,12 @@ impl QueryExecutor {
         }
         let bare = name.rsplit('.').next().unwrap_or(name);
         schema.get_column_position(bare).is_some()
-            || schema
-                .columns
-                .iter()
-                .any(|c| c.name.rsplit('.').next().unwrap_or(&c.name) == bare)
+            || schema.columns.iter().any(|c| {
+                // 🔴 0.18.9: not a dropped column — `WHERE f > 1` read the
+                // values `f` held before `ALTER TABLE … DROP COLUMN` (and so
+                // did `DELETE … WHERE f > 1`).
+                !c.dropped && c.name.rsplit('.').next().unwrap_or(&c.name) == bare
+            })
     }
 
     fn compiled_or_eval_row(
@@ -15104,10 +15098,11 @@ impl QueryExecutor {
                 // (e.g. "b.status") but the WHERE references the bare name
                 // ("status"). Match by stripping the table prefix from each
                 // schema column name.
-                let pos = schema
-                    .columns
-                    .iter()
-                    .position(|c| c.name.rsplit('.').next().unwrap_or(&c.name) == col_name);
+                let pos = schema.columns.iter().position(|c| {
+                    // 🔴 0.18.9: a dropped column (`ALTER TABLE … DROP COLUMN`)
+                    // is not read, on any path.
+                    !c.dropped && c.name.rsplit('.').next().unwrap_or(&c.name) == col_name
+                });
                 pos.and_then(|p| row.get(p).cloned())
                     .ok_or_else(|| MoteDBError::ColumnNotFound(name.clone()))
             }
@@ -15803,9 +15798,21 @@ impl QueryExecutor {
         // GROUP BY 查询保持原样: `SELECT *, COUNT(*) … GROUP BY g` 此前报
         // "SELECT * not allowed with GROUP BY"，展开成具体列反而会让不该出现
         // 的非聚合列跟着结果出来。
+        // 🔴 0.18.9: a lone `SELECT *` over a JOIN of tables is expanded too.
+        // Each join path listed the tables' columns itself — a dropped column
+        // (`ALTER TABLE … DROP COLUMN`) among them, with the values it held
+        // before the drop, where a single-table `SELECT *` leaves it out.
+        // `star_sources` reads the visible columns; a JOIN with a derived
+        // table or a table function in it is left as written (that would run
+        // the subquery for its column names alone), and the general path
+        // lists those rows' columns itself.
+        let tables_only_join = stmt
+            .from
+            .as_ref()
+            .is_some_and(|f| self.is_join_of_tables(f));
         let needs_expansion = stmt.group_by.as_ref().is_none_or(|g| g.is_empty())
             && stmt.columns.iter().any(|c| match c {
-                SelectColumn::Star => stmt.columns.len() > 1,
+                SelectColumn::Star => stmt.columns.len() > 1 || tables_only_join,
                 SelectColumn::QualifiedStar(_) => true,
                 _ => false,
             });
@@ -15878,6 +15885,30 @@ impl QueryExecutor {
         let mut expanded = stmt.clone();
         expanded.columns = columns;
         Ok(Some(expanded))
+    }
+
+    /// Whether `from` is a JOIN whose leaves are all tables (`star_sources`
+    /// reads their columns without running anything). A single table is not:
+    /// its `SELECT *` is every scan's own. Nor is a name that is served from
+    /// somewhere else at run time — a materialized CTE, the transaction
+    /// overlay — which has no schema to read.
+    fn is_join_of_tables(&self, from: &TableRef) -> bool {
+        match from {
+            TableRef::Join { left, right, .. } => {
+                self.has_tables_only(left) && self.has_tables_only(right)
+            }
+            _ => false,
+        }
+    }
+
+    fn has_tables_only(&self, from: &TableRef) -> bool {
+        match from {
+            TableRef::Table { name, .. } => self.db.get_table_schema(name).is_ok(),
+            TableRef::Join { left, right, .. } => {
+                self.has_tables_only(left) && self.has_tables_only(right)
+            }
+            _ => false,
+        }
     }
 
     /// `expand_stars` 的数据源: FROM 里每个叶子（表 / 派生表 / 表函数）的
@@ -18355,6 +18386,34 @@ impl QueryExecutor {
         self.execute_from_with_limit(table_ref, None, push, true)
     }
 
+    /// 🔴 0.18.9: a table's rows for the general path without its dropped
+    /// columns (`ALTER TABLE … DROP COLUMN`), and a schema of the columns that
+    /// remain, numbered as the rows are read (`bind_outer_columns` indexes a
+    /// positional row by it). The values of a dropped column were carried
+    /// along with every row of a JOIN — readable through the row's keys —
+    /// though no statement could name the column on a single table.
+    fn without_dropped_columns(
+        schema: Arc<TableSchema>,
+        rows: &mut [(u64, SqlRow)],
+    ) -> Arc<TableSchema> {
+        let kept: Vec<usize> = schema
+            .columns
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| !c.dropped)
+            .map(|(i, _)| i)
+            .collect();
+        if kept.len() == schema.columns.len() {
+            return schema;
+        }
+        for (_, row) in rows.iter_mut() {
+            for c in schema.columns.iter().filter(|c| c.dropped) {
+                row.remove(c.name.as_str());
+            }
+        }
+        Arc::new(join::positional_projected_schema(&schema, &kept))
+    }
+
     /// 🚀 P0 OPTIMIZATION: Execute FROM clause with limit passed to storage layer
     /// Serve a FROM reference to a materialized CTE: build SqlRows + a
     /// schema with the same `table.`-prefix conventions as a real-table scan
@@ -18744,6 +18803,12 @@ impl QueryExecutor {
                 let all_rows = all_rows?;
 
                 let mut sql_rows = rows_to_sql_rows(all_rows, &schema)?;
+                // 🔴 0.18.9: a dropped column (`ALTER TABLE … DROP COLUMN`)
+                // leaves this scan with the row's other columns — neither the
+                // rows nor the schema carry it. `SELECT * FROM a JOIN b …`
+                // listed it on this path with the values it held before the
+                // drop; `SELECT a.f …` read them.
+                let schema = Self::without_dropped_columns(schema, &mut sql_rows);
 
                 // Always prefix column names with table or alias for JOIN compatibility
                 let prefix = alias.as_ref().unwrap_or(name);
@@ -18866,8 +18931,25 @@ impl QueryExecutor {
                 let (right_rows, right_schema) = self.execute_from_push(right, push)?;
 
                 // Combine schemas
+                //
+                // 🔴 0.18.9: the right side's columns are numbered after the
+                // left side's, as the rows of this path list them. They kept
+                // the positions of their own table (0..n) — the same numbers
+                // as the left side's columns — and whatever read a column of
+                // the right side by position read the left side's column of
+                // that number instead: with a subquery in the WHERE (which is
+                // evaluated by binding the outer columns of each row, by
+                // position), `… FROM c JOIN p ON … WHERE p.g = 1 AND EXISTS
+                // (SELECT 1 FROM p)` tested `c.g`, `p.id IS NOT NULL` tested
+                // `c.cid`, and a correlated subquery in the SELECT list
+                // (`… WHERE x.g = p.g`) was given `c.g` for `p.g`.
                 let mut combined_schema = (*left_schema).clone();
-                combined_schema.columns.extend(right_schema.columns.clone());
+                let left_width = left_schema.columns.len();
+                let mut right_cols = right_schema.columns.clone();
+                for c in &mut right_cols {
+                    c.position += left_width;
+                }
+                combined_schema.columns.extend(right_cols);
 
                 // 🔑 通用 join 路径的单表谓词预过滤: WHERE `alias.col op literal`
                 // 在进 join 前按表前缀过滤两侧 SqlRow (INNER: 显然等价;
@@ -23675,12 +23757,25 @@ impl QueryExecutor {
             // is not checked here. `SELECT q.id FROM q t`, a qualifier that is
             // neither the name nor the alias, is accepted by the KNN paths and
             // covered by tests — the evaluator falls back to the bare name.
+            //
+            // 🔴 0.18.9: a qualifier that does name a side of the FROM names
+            // that side's column. `t1.c`, with `c` on `t2` alone, was taken
+            // for known — the bare name is — and then read as `t2.c`:
+            // `… FROM t1 JOIN t2 ON t1.id = t2.id AND t1.c > 3` joined on
+            // `t2.c`'s values without a word.
             let known = match name.split_once('.') {
-                Some((_, bare)) => {
-                    !bare.is_empty()
-                        && sides
-                            .iter()
-                            .any(|(_, columns)| columns.contains(&bare.to_ascii_lowercase()))
+                Some((qual, bare)) => {
+                    let bare = bare.to_ascii_lowercase();
+                    match sides
+                        .iter()
+                        .find(|(prefix, _)| prefix.eq_ignore_ascii_case(qual))
+                    {
+                        Some((_, columns)) => columns.contains(&bare),
+                        None => {
+                            !bare.is_empty()
+                                && sides.iter().any(|(_, columns)| columns.contains(&bare))
+                        }
+                    }
                 }
                 None => sides.iter().any(|(_, columns)| columns.contains(&key)),
             };
@@ -23705,11 +23800,14 @@ impl QueryExecutor {
             }
             TableRef::Table { name, alias } => {
                 let schema = self.db.get_table_schema(name).ok()?;
+                // 🔴 0.18.9: a dropped column is not one of the table's —
+                // `check_unknown_columns` took it for known, and `SELECT a.f`,
+                // `WHERE a.f > 1`, `ORDER BY a.f`, `GROUP BY a.f` read the
+                // values the column held before `ALTER TABLE … DROP COLUMN`.
                 Some(vec![(
                     alias.clone().unwrap_or_else(|| name.clone()),
                     schema
-                        .columns
-                        .iter()
+                        .visible_columns()
                         .map(|c| c.name.to_ascii_lowercase())
                         .collect(),
                 )])
