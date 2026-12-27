@@ -396,6 +396,11 @@ jobs:
             --test test_join_integer_pk_beyond_key_cache \
             --test test_join_equi_with_extra_conditions \
             --test test_join_keys_follow_equality \
+            --test test_correlated_subquery_binding \
+            --test test_window_distinct_partition_ntile \
+            --test test_window_over_join \
+            --test test_window_over_group_by_arguments \
+            --test test_outer_join_fast_path \
             -- --test-threads=1
       - name: diagnostics (per-binary pass → step summary + annotations)
         if: failure()

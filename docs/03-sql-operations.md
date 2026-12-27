@@ -435,11 +435,20 @@ UPDATE emp SET avg_dept =
     (SELECT AVG(salary) FROM emp e2 WHERE e2.dept_id = emp.dept_id);
 ```
 
-Known gap: a **correlated** `IN (SELECT …)` — the inner query referring to
-the outer row — is still evaluated as an uncorrelated subquery, once, with
-the outer reference unbound; `SELECT`, `UPDATE` and `DELETE` agree on that
-result. Write it as `EXISTS (SELECT 1 FROM … WHERE inner.k = outer.k AND …)`
-instead. A correlated subquery runs once per row; there is no caching.
+A **correlated** `IN (SELECT …)` — the inner query referring to the outer
+row — is evaluated per outer row too, in a `SELECT`, an `UPDATE` and a
+`DELETE` alike:
+
+```sql
+-- Employees paid above everyone in their own grade
+UPDATE emp SET flag = 1 WHERE emp.id NOT IN
+    (SELECT n.id FROM n WHERE n.g = emp.grade AND n.v > emp.sal);
+```
+
+Before 0.18.9 it was evaluated once, as an uncorrelated subquery, with the
+outer reference unbound (`SELECT`, `UPDATE` and `DELETE` agreed on that
+result). Regression: `tests/test_correlated_subquery_binding.rs`. A
+correlated subquery runs once per row; there is no caching.
 
 Before 0.18.7 an `UPDATE` / `DELETE` whose `WHERE` contained `EXISTS (…)` or
 a correlated scalar subquery touched **no row at all** (18 rows selected, 0
@@ -860,14 +869,22 @@ Before 0.18.7 every subquery in a `SELECT` list was evaluated once, as an
 uncorrelated one, so this returned the table-wide maximum for every row.
 Regression: `tests/test_subquery_correlation_semantics.rs`.
 
-Still evaluated as uncorrelated, or NULL — the same as in 0.18.6: a
-correlated `IN (SELECT …)` (see UPDATE above); a correlated subquery in the
-`SELECT` list of a `JOIN` (also inside `COALESCE`); a correlated subquery
-that is a whole `SELECT` item while the statement's `WHERE` holds a
-correlated subquery too; and `ORDER BY` written as the correlated expression
-itself rather than as its alias — the matching `SELECT` item then comes out
-NULL. Write these with `EXISTS`, put the correlated subquery into the
-`WHERE`, or give the expression an alias for the `ORDER BY`.
+A correlated subquery in the `SELECT` list of a `JOIN` or of a derived
+table, and one under a function (`COALESCE((SELECT … WHERE inner.k =
+outer.k), -1)`), is evaluated per row as well. Before 0.18.9 the first gave
+one value for every row — the subquery run once, unbound — and so did the
+second on a `JOIN`. A subquery whose own `FROM` is a `JOIN` or a derived
+table binds its outer references by the tables that `FROM` names. An error
+inside a correlated subquery — a column that does not exist, a scalar
+subquery with several rows — fails the statement; before 0.18.9 it came out
+as NULL, or as no row. A correlated `IN (SELECT …)` runs per row too (see
+UPDATE above). Regression: `tests/test_correlated_subquery_binding.rs`.
+
+Not supported: `ORDER BY` written as the correlated expression itself while
+no SELECT item carries it (`ORDER BY (SELECT … WHERE inner.k = outer.k)`) —
+`Subquery evaluation must be done by executor`; and on a `JOIN` the sort
+runs on the output columns, so an expression of the base tables needs a
+SELECT alias there in any case.
 
 #### Window functions
 
@@ -893,7 +910,8 @@ operation, in `INSERT … SELECT`, under `EXPLAIN`; inside an expression
 (`RANK() OVER (…) + 1`, a `CASE`, `IN`, `BETWEEN`, `LIKE`); and in the outer
 `ORDER BY`. An `ORDER BY` key of the window may be any expression of the
 source's columns (`OVER (ORDER BY x + 1)`, `OVER (ORDER BY -x)`).
-`PARTITION BY` takes column names only.
+`PARTITION BY` takes column names only — bare, or with their table or alias
+(`PARTITION BY e.dept_id`). `NTILE(n)` is one of them.
 
 The statement's `ORDER BY` / `LIMIT` / `OFFSET` apply after the window:
 `… ROW_NUMBER() OVER (ORDER BY SUM(x) DESC) AS r FROM t GROUP BY g ORDER BY r
@@ -901,6 +919,33 @@ LIMIT 1` keeps the first group of the window's order, not of the group-key
 order. A key that names no column of the source — `OVER (ORDER BY k)` where
 `k` is a SELECT alias — raises `ColumnNotFound`, as in SQLite and
 PostgreSQL; before 0.18.8 it was skipped and the rows came back unnumbered.
+
+The source of the window may be a `JOIN` — `SELECT e.name, ROW_NUMBER()
+OVER (PARTITION BY d.name ORDER BY e.sal DESC) AS rn FROM emp e JOIN dept d
+ON e.dept_id = d.id` — with every kind of join and the statement's `WHERE`;
+a derived table or a CTE may be one of its sides. A column is named as in
+every join: `d.name` is exact, a bare name that exists on one side only needs
+no qualifier, a bare name that exists on both sides is an error (`Ambiguous
+column 'name' matches: d.name, e.name`). `SELECT DISTINCT` applies after the
+window, as on every other path.
+
+Over `GROUP BY`, an argument or key of a window that is a column the SELECT
+list does not carry is read like the SELECT list of a grouped query reads a
+column: `COUNT(e.id) OVER (PARTITION BY d.name)` next to `GROUP BY d.id,
+e.id` counts, per department, the rows with an employee.
+
+Before 0.18.9: a window over a `JOIN` was refused as a whole (`Window query
+needs FROM table`); `DISTINCT` was dropped (`SELECT DISTINCT g, RANK() OVER
+(PARTITION BY g ORDER BY x)` returned every row); `PARTITION BY t.g` did not
+parse; `NTILE` was refused as unsupported; a column's alias was lost as the
+output name (`SELECT id AS a, ROW_NUMBER() OVER (…) …` named the column
+`id`) and `ORDER BY a` sorted by nothing — with `LIMIT` the wrong rows; a
+qualified `ORDER BY` key picked an output column carrying its bare name
+(`ORDER BY d.name` next to `e.name` sorted by the employee's name); and over
+`GROUP BY` such a column as above gave `COUNT` 0 on every row and `SUM` /
+`AVG` / `MIN` / `MAX` / `LAG` NULL. Regression:
+`tests/test_window_over_join.rs`, `tests/test_window_distinct_partition_ntile.rs`,
+`tests/test_window_over_group_by_arguments.rs`.
 
 Before 0.18.8 only a window function directly in the SELECT list of the
 top-level statement was evaluated: in a derived table, a CTE, a subquery, a

@@ -1,5 +1,164 @@
 # Changelog
 
+## [0.18.9] — 开发中
+
+### 🔴 相关子查询: 外层列写在比较之外就不绑定, 相关的 `IN (SELECT …)` 只算一次, 子查询里的错误不出声
+
+相关子查询（内层引用外层的列）在执行前把外层的列换成当前行的值。0.18.8 及以前只认几种形状 ——
+比较的两边、算术运算符、函数调用、`NOT`; 写在别处的外层列不换, 由内层查询自己解析: 内层有同名
+的列就当成内层的, 没有就是 NULL。
+
+- `… WHERE t2.k BETWEEN t1.k - 1 AND t1.k + 1`: 两个边界里的 `t1.k` 没换, 内层把它读成自己的 `k`,
+  条件成了 `t2.k BETWEEN t2.k - 1 AND t2.k + 1`, 每一行都成立 —— `SELECT id, (SELECT COUNT(*) …)
+  FROM t1` 三行各给 4（该 2、0、1）。`IN` 列表、`LIKE`、`CASE`、`IS NULL` 里的外层列, 以及子查询
+  自己 SELECT 列表里的, 同样
+- 相关的 `IN (SELECT …)`（0.18.7 起写在文档里的缺口）整个只算一次: `SELECT id FROM o WHERE id IN
+  (SELECT id FROM n WHERE n.g = o.g AND n.v > 4)` 给 1、2 两行（该只有 1）, 与去掉 `n.g = o.g`
+  一模一样; SELECT、UPDATE、DELETE 都如此
+- JOIN 的 SELECT 列表里、派生表的 SELECT 列表里, 以及 `COALESCE(…)` 这类函数下面, 相关的标量子查询
+  也只算一次、不绑定: `SELECT o.id, (SELECT MAX(n.v) FROM n WHERE n.g = o.g) FROM o JOIN t3 ON
+  t3.id = o.id` 四行都是 10（该 10、1、10）
+- 子查询自己的 FROM 是 JOIN 或派生表时, 它一律被当成"不相关": 外层列不绑定, 内层自己解析
+- 子查询里出了错 —— 列不存在、标量子查询多于一行 —— SELECT 列表里给 NULL, WHERE 里给"没有这一行"
+
+修复（`src/sql/executor/mod.rs`、`src/sql/executor/scan.rs`）: 外层列在每个复合节点里都换
+（`BETWEEN`、`IN`、`LIKE`、`CASE`、`IS NULL`, 子查询的 SELECT 列表、HAVING、ORDER BY）; 一个子查询
+是不是相关, 只看它写的表名是不是自己 FROM 里的（JOIN 的每一张表、派生表的别名都算）, 不再要求手头有
+外层表的 schema; 相关的 `IN (SELECT …)` 按外层行各算一次, 规则与不相关的一样（空集合、集合里的
+NULL、左值的 NULL）; JOIN 路径的 SELECT 列表按行求值带子查询的项, 函数的参数逐个求值; 相关子查询
+里的错误让语句失败。
+
+行为变化: 相关路径上多于一行的标量子查询现在报错（`Scalar subquery returned more than one row`, 与
+不相关的子查询同一条规则; PostgreSQL 也是这样, SQLite 取第一行）; 子查询里的错误不再变成 NULL 或
+"没有这一行"。仍然不支持: `ORDER BY` 直接写相关子查询、而 SELECT 列表里没有同一表达式时报
+`Subquery evaluation must be done by executor`（给它起个别名, 按别名排）。回归:
+`tests/test_correlated_subquery_binding.rs`（7 条, 期望值与 SQLite 一致; 0.18.8 上两种模式各 7 条全
+失败）。
+
+### 🔴 窗口函数: 来源是 JOIN 被整条拒绝; `DISTINCT` 被丢掉; `PARTITION BY t.c` 不认; `NTILE` 缺失
+
+- `SELECT …, ROW_NUMBER() OVER (…) FROM a JOIN b ON …` 报 `Window query needs FROM table` —— 窗口
+  的来源只认一张表、一个 CTE、一个派生表
+- `SELECT DISTINCT g, RANK() OVER (PARTITION BY g ORDER BY x) FROM w`: 7 行表原样返回 7 行, 重复的
+  `g, r` 没去掉（该 6 行）
+- `PARTITION BY w.g`（带表名 / 别名的列）: `Parse error: Expected RParen`
+- `NTILE(n)` 在 README 列出的窗口函数里, 执行时报 `Unsupported window function 'NTILE'`
+
+修复（`src/sql/parser.rs`、`src/sql/executor/mod.rs`、`src/sql/ast.rs`）: 来源是 JOIN 时行由通用的
+连接路径取（每一种连接、它的 WHERE、它的快路径）, 列名按 JOIN 的规矩 —— `d.name` 精确, 只在一侧有的
+裸名可以省表名, 两侧都有的裸名报 `Ambiguous column 'name' matches: d.name, e.name`; 派生表、CTE 可以
+做其中一侧。`DISTINCT` 在窗口之后作用在输出的行上。`PARTITION BY` 接受带表名 / 别名的列。`NTILE(n)`
+按 SQLite / PostgreSQL 的分法把每个分区的行分进 n 个桶（多出来的行给前面的桶, 没有ORDER BY 时按行
+的顺序; `n` 是正整数, `NTILE(0)`、`NTILE(-1)`、`NTILE(2.5)` 报错）。
+
+### 🔴 窗口函数: 列的别名不作输出名, `ORDER BY` 认错列; GROUP BY 之上参数读错行; 没选出来的排序键被跳过
+
+- `SELECT id AS a, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM w ORDER BY a DESC LIMIT 1`: 列名是
+  `id` 不是 `a`, `ORDER BY a` 对不上任何输出列, 被悄悄跳过 —— 取回的是 id 为 1 的那一行（该 7）。
+  单表的窗口查询就是这样, 不只 JOIN
+- `ORDER BY` 的键写了表名时按去掉表名的名字去对输出列: `… ORDER BY d.name` 旁边有 `e.name`, 排序
+  排的是员工的名字; `SELECT a.id, b.id … ORDER BY b.id` 排的是第一列 `id`
+- GROUP BY 之上, 窗口的参数是 SELECT 列表没带的列时, 在分组后的行上找这张表的列, 找不到:
+  `SELECT g, COUNT(x) OVER (PARTITION BY g) FROM w GROUP BY id, g` 每一行给 0（该 3、3、3、3、0、
+  3、3）, `SUM(x)` / `AVG` / `MIN` / `MAX` 给 NULL; 窗口里 `ORDER BY` 的键、`LAG` 的参数同样
+  （`LAG(x) OVER (ORDER BY g)` 直接报 `Column not found: g`）
+- 语句自己的 `ORDER BY` 写了没选出来的分组列（`GROUP BY id, g … ORDER BY id`, SELECT 只有 `g`）,
+  或没选出来的聚合（`ORDER BY SUM(x)`）: 在分组结果里找不到, 被跳过, 行按分组的顺序回来
+
+修复（`src/sql/executor/mod.rs`）: 别名是输出名; 带表名的排序键只与带同样表名的输出列相配, 否则就是
+它写的那一列; GROUP BY 之上窗口要的、基座没输出的列和表达式（参数、窗口 ORDER BY 的键、语句 ORDER BY
+的键）都做成基座的隐藏输出列 —— 读法与分组查询的 SELECT 列表读一列相同（分组的列, 或组里某一行的
+值）。
+
+回归: `tests/test_window_over_join.rs`（6 条）、`tests/test_window_distinct_partition_ntile.rs`
+（6 条）、`tests/test_window_over_group_by_arguments.rs`（4 条）, 期望值与 SQLite 一致; 0.18.8 上
+两种模式分别 0/6、0/6、1/4。
+
+### 🚀 性能: LEFT / RIGHT JOIN 走两表快路径
+
+两表 INNER JOIN 的等值连接有一条按位置走的快路径（两边的行都是 `Vec<Value>`, 不建 `SqlRow`）;
+`LEFT JOIN` / `RIGHT JOIN` 没有份, 每条语句都走通用路径 —— 每张表的每一行一个以带前缀的字符串为键的
+`SqlRow`, 每个连接行再拼一个。
+
+现在等值连接、简单投影的两表 LEFT / RIGHT JOIN 也走这条路径（`src/sql/executor/join.rs`、
+`src/sql/executor/mod.rs`）: 没有相配行的一侧补 NULL; `ON` 里等值之外的条件只判相配的行对（它们是
+连接的条件, 不碰补出来 NULL 的行）; RIGHT JOIN 是两侧对调的 LEFT JOIN, 输出的列仍按语句的次序。
+按主键取行的那条路线同样支持。release 构建、32768 行 × 32768 行、同一台机器上 v0.18.8 与本版交替跑
+两轮、每个取 5 次的最小值:
+
+| 语句 | 0.18.8 | 本版 |
+| --- | ---: | ---: |
+| `SELECT a.id, b.w FROM a LEFT JOIN b ON a.k = b.k` | 93.9 / 94.6 ms | 12.0 / 11.1 ms |
+| `… FROM a RIGHT JOIN b ON a.k = b.k` | 95.0 / 95.0 ms | 11.2 / 11.5 ms |
+| LEFT JOIN + `WHERE a.v < 500` | 92.1 / 90.3 ms | 9.8 / 10.2 ms |
+| LEFT JOIN + `WHERE b.w < 500` | 88.3 / 87.9 ms | 10.4 / 10.8 ms |
+| LEFT JOIN + `ORDER BY a.id DESC LIMIT 5` | 92.6 / 96.5 ms | 13.3 / 13.9 ms |
+| LEFT JOIN, `ON a.k = b.k AND b.w > 500` | 89.9 / 92.0 ms | 13.3 / 12.9 ms |
+| RIGHT JOIN + `ON … AND …` + `ORDER BY … LIMIT 10` | 101.9 / 100.1 ms | 15.2 / 15.0 ms |
+| LEFT JOIN, 两侧都有别名, `ON y.k = x.k` | 92.9 / 86.2 ms | 11.3 / 12.1 ms |
+| `SELECT * FROM a LEFT JOIN b …` | 88.4 / 83.5 ms | 9.1 / 9.4 ms |
+| 同一条 INNER JOIN（对照, 没变） | 10.7 / 11.5 ms | 10.8 / 10.3 ms |
+
+7 到 9 倍, 与 INNER JOIN 相当; 每条语句的行数两版逐条相同。带聚合 / GROUP BY、三表以上、子查询做
+一侧、ASOF / FULL JOIN 的外连接照旧走通用路径。回归: `tests/test_outer_join_fast_path.rs`（6 条、
+62 条语句, 期望值取自 SQLite: 没有相配的行、`ON` 里带条件、WHERE 在哪一侧、别名、`ON` 的两种写法、
+`*`、分页、按主键取行、事务里的行、不存在的列）。
+
+### 其它
+
+- **行为变化, 现在是报错**: 相关子查询里不存在的列、多于一行的标量子查询; 窗口来源是 JOIN 时两侧
+  同名的裸列
+- clippy: 清掉 lib 里原有的 9 条警告（UPDATE 按主键取行处的 8 处多余的借用、`crud.rs` 里一个可以
+  合并的 `if`）; `materialize_subqueries_checked` 不再要外层表的 schema（相关性只看子查询自己写的
+  表名）
+- 文档: `docs/03-sql-operations.md`（UPDATE / DELETE 里的相关 `IN`: 去掉"已知缺口", 改成现在按行
+  求值; "相关子查询"一节重写: JOIN 的 SELECT 列表、函数下面、子查询 FROM 是 JOIN 的, 还不支持的
+  写法; "窗口函数"一节: 来源是 JOIN 与列名的规矩、GROUP BY 之上的参数、`PARTITION BY` 带表名、
+  `NTILE`、`DISTINCT`, 以及 0.18.9 之前的各种表现）、`docs/16-faq.md`（+3 条）
+- CI: 关闭向量化执行器的回归矩阵 +5 个套件（上面五个）
+- 全量矩阵跑出一处要跟着改的断言: `tests/test_join_equi_with_extra_conditions.rs` 里"LEFT / RIGHT
+  JOIN 走通用路径"的那一条（计划文本）—— 它们现在走快路径; 结果那一半不用动
+
+### 验证
+
+在第四轮最终的源码上（版本号仍是 0.18.8）: 422 个测试二进制（392 个 `test_*` 套件、30 个基准 /
+压力 / 探针二进制, 带 `--all-features` 构建）+ lib 单元测试 + 文档测试, 向量化执行器关 / 开各一遍
+—— 各 4,975 条通过、0 失败（413 条是既有的 ignored; lib 571 条、文档测试各 1 条通过）。其中 17 个看
+`CI` 环境变量的二进制不带 `CI=1` 又各跑一遍（两种模式各 17 / 17 通过）。`cargo fmt --check` /
+clippy（0 错误, lib 0 警告; 剩下 8 条在三个既有测试文件里）/ check_sql_cmp 40/40 /
+check_doc_versions / check_docs_language / 公开 API 基线（只有既有的 6 项）/ 两个绑定 crate 的 check /
+`cargo deny check advisories licenses sources` 通过。
+
+差分探针（SQLite 3.50.4, 6 种形状各 400 轮、共 289,600 次核对）: 窗口形状的分歧 3,999 → 2,120,
+剩下的 2,120 条是同一批带 UNION 的派生表（不支持）和 TEXT 排序键上的 RANGE 偏移（按设计报错）,
+行一级的分歧一条不剩; 其余五种形状的分歧数与上一轮逐种相同 —— 没有新的分歧。
+
+### 留给维护者
+
+- **npm 没有发出去（0.18.7、0.18.8 两次）**: "Node SDK publish (npm)" 的 `build (macos-latest,
+  x86_64-apple-darwin)` 作业在排队等 macOS runner 时被取消 —— 0.18.8 这次排了约 25 分钟
+  （15:11:36Z → 15:36:28Z）, 0 步骤执行、没有日志; 同一运行的另一个 macOS 作业排了 20 分钟后拿到
+  runner、5 分钟构建完。package / publish / report 随之跳过, 5 个 npm 包都没有 0.18.8;
+  "Release smoke" 的 4 个 node 作业等不到包而失败, 开了 issue #22（它的 `python (macos-latest)` 作业
+  排了 29 分钟后同样被取消）。恢复: 在 Actions 里对运行 51966245192 "Re-run failed jobs"（npm
+  publish 幂等, 没发过的包照常发）。之后建议把两个 macOS 目标并进一个作业（同一台 arm64 runner 上先
+  `napi build --target aarch64-apple-darwin` 再 `--target x86_64-apple-darwin`, 各自上传产物）,
+  macOS runner 的需求减半, 少一个会被排队取消的作业; 或给这两个作业加 `timeout-minutes` 与失败重试
+- 表的限定名不核对（引擎范围）: `SELECT zz.g FROM w` 只要 `w` 有 `g` 就通过, GROUP BY 是例外
+  （报 `Column not found: zz.g`）; 这一次把它写进了窗口来源是 JOIN 的路径（`d.name` 精确命中, 认不出
+  的限定名按裸名找）
+- 还没做的性能项: 两表快路径把两张表的全部列都读出来再投影（`scan_table_rows_fast`; 按需读列的
+  变体 `scan_table_rows_fast_projected` 已经有了）; 按主键取行的连接路线只推 `列 op 字面量`, `IN` /
+  `BETWEEN` / `OR` / 不带表名的谓词留在连接之后判; 多段表的 `COUNT(*)` 每段约 0.5 ms（1280 段
+  0.63 s）; `ORDER BY` 主键不利用扫描顺序
+- 差分探针（SQLite 3.50.4）剩下的分歧都是不支持的语法或既定设计: 派生表 / `IN (SELECT …)` 里的
+  UNION、FROM 里带括号的连接、行值 IN、`RECURSIVE` 关键字、`SELECT 1 UNION SELECT 1.0` 的类型、
+  TEXT 排序键上的 RANGE 偏移报错、INSERT … SELECT / UPDATE 的严格类型、`INSERT … VALUES` 少写
+  的值补 NULL、`INSERT … SELECT … ON CONFLICT` 不支持
+- 窗口的参数是既没分组也没聚合的列、而一组有好几行时（`SELECT g, SUM(x) OVER () FROM t GROUP
+  BY g`）: 标准 SQL 不允许（PostgreSQL 报错）; MoteDB 与 SQLite、与 MoteDB 分组查询的 SELECT 列表
+  读裸列一样, 读的是组里某一行的值 —— 不是各组 `SUM(x)` 的和
+
 ## [0.18.8] — 2026-12-26
 
 ### 🔴 连接按整数主键取行: 表比主键缓存大时丢行, 32 位之外的键配错行
