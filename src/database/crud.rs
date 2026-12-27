@@ -4851,10 +4851,10 @@ impl MoteDB {
                 ));
             }
             if let Some(store) = &store {
-                if id as u64 <= store.highest_row_id() {
-                    if store.has_live_key(self.make_composite_key(table_name, id as u64))? {
-                        continue;
-                    }
+                if id as u64 <= store.highest_row_id()
+                    && store.has_live_key(self.make_composite_key(table_name, id as u64))?
+                {
+                    continue;
                 }
             }
             return Ok(id);

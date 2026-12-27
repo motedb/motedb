@@ -5214,8 +5214,230 @@ impl QueryExecutor {
                     )),
                 }
             }
+            Some(crate::sql::ast::TableRef::Join { .. }) => self.window_join_source(stmt),
             _ => Err(MoteDBError::Query("Window query needs FROM table".into())),
         }
+    }
+
+    /// 窗口来源里 `name` 这一列的位置: 限定名精确命中 → 写了表名 / 别名时的
+    /// 裸名 → 带前缀的列里唯一相配的一个。来源是 JOIN 时 schema 的列都带前缀
+    /// （`a.k`、`b.v`）: `a.k` 精确命中，只在一侧的 `v` 按尾部命中，两侧都有的
+    /// `k` 裸写不命中 —— 调用方报错（`window_ambiguous_column` 给出是哪几列）。
+    /// 单表来源的列不带前缀，前两步与原来的裸名查找相同。
+    fn window_source_position(schema: &TableSchema, name: &str) -> Option<usize> {
+        if let Some(pos) = schema.get_column_position(name) {
+            return Some(pos);
+        }
+        let bare = name.rsplit('.').next().unwrap_or(name);
+        if bare != name {
+            if let Some(pos) = schema.get_column_position(bare) {
+                return Some(pos);
+            }
+        }
+        let suffix = format!(".{bare}");
+        let mut found = None;
+        for (pos, c) in schema.columns.iter().enumerate() {
+            if c.name.ends_with(&suffix) {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(pos);
+            }
+        }
+        found
+    }
+
+    /// `name` 裸写而窗口来源里不止一列叫这个名字（JOIN 两侧都有 `k`）:
+    /// 相配的列，按名字排序 —— 与通用连接路径同一条报错。
+    fn window_ambiguous_column(schema: &TableSchema, name: &str) -> Option<String> {
+        if Self::window_source_position(schema, name).is_some() {
+            return None;
+        }
+        let bare = name.rsplit('.').next().unwrap_or(name);
+        let suffix = format!(".{bare}");
+        let mut matches: Vec<&str> = schema
+            .columns
+            .iter()
+            .filter(|c| c.name.ends_with(&suffix))
+            .map(|c| c.name.as_str())
+            .collect();
+        if matches.len() < 2 {
+            return None;
+        }
+        matches.sort_unstable();
+        Some(matches.join(", "))
+    }
+
+    /// 🔴 0.18.9: 窗口来源是 JOIN 时的列名规则与通用连接路径相同 —— 两侧都有的
+    /// 列裸写是歧义。窗口路径的位置求值器对裸名取第一个尾部相配的列（单表
+    /// 来源没有重名，从未出错），所以语句里的每一处列引用先在这里核对一遍。
+    /// 子查询里面的列属于它自己的表，不看。
+    fn window_check_ambiguous(stmt: &SelectStmt, schema: &TableSchema) -> Result<()> {
+        use crate::sql::ast::WindowFunc;
+        fn walk(e: &Expr, schema: &TableSchema) -> Result<()> {
+            match e {
+                Expr::Column(name) => match QueryExecutor::window_ambiguous_column(schema, name) {
+                    Some(matches) => Err(MoteDBError::ColumnNotFound(format!(
+                        "Ambiguous column '{name}' matches: {matches}"
+                    ))),
+                    None => Ok(()),
+                },
+                Expr::WindowFunction {
+                    func,
+                    partition_by,
+                    order_by,
+                    ..
+                } => {
+                    let arg = match func {
+                        WindowFunc::Lag { expr, .. }
+                        | WindowFunc::Lead { expr, .. }
+                        | WindowFunc::FirstValue { expr }
+                        | WindowFunc::LastValue { expr } => Some(&**expr),
+                        WindowFunc::Agg { arg, .. } => arg.as_deref(),
+                        _ => None,
+                    };
+                    if let Some(arg) = arg {
+                        walk(arg, schema)?;
+                    }
+                    for name in partition_by.iter().flatten() {
+                        walk(&Expr::Column(name.clone()), schema)?;
+                    }
+                    for oe in order_by.iter().flatten() {
+                        walk(&oe.expr, schema)?;
+                    }
+                    Ok(())
+                }
+                _ => {
+                    let mut err: Option<MoteDBError> = None;
+                    for_each_child(e, &mut |c| {
+                        if err.is_none() {
+                            err = walk(c, schema).err();
+                        }
+                    });
+                    match err {
+                        Some(e) => Err(e),
+                        None => Ok(()),
+                    }
+                }
+            }
+        }
+        for col in &stmt.columns {
+            match col {
+                SelectColumn::Expr(e, _) => walk(e, schema)?,
+                SelectColumn::Column(name) | SelectColumn::ColumnWithAlias(name, _) => {
+                    walk(&Expr::Column(name.clone()), schema)?;
+                }
+                _ => {}
+            }
+        }
+        if let Some(w) = &stmt.where_clause {
+            walk(w, schema)?;
+        }
+        if let Some(h) = &stmt.having {
+            walk(h, schema)?;
+        }
+        // An `ORDER BY` key that is the name of an output column (`SELECT
+        // e.id AS id, d.id AS b … ORDER BY id`) names that output, as in SQL.
+        let out_names: Vec<String> = stmt
+            .columns
+            .iter()
+            .filter_map(Self::column_output_name)
+            .collect();
+        for oe in stmt.order_by.iter().flatten() {
+            if let Expr::Column(n) = &oe.expr {
+                if !n.contains('.') && out_names.iter().any(|o| o == n) {
+                    continue;
+                }
+            }
+            walk(&oe.expr, schema)?;
+        }
+        Ok(())
+    }
+
+    /// 🔴 0.18.9: 窗口的来源是一个 JOIN（`FROM a JOIN b ON …`）。此前整条语句
+    /// 被拒: "Window query needs FROM table"。行由通用的连接路径取 —— 同一条
+    /// `WHERE`、每一种连接、每一条快路径都在里面; 列按 FROM 里从左到右的次序，
+    /// 名字带表名 / 别名的前缀，与通用连接路径的 schema 是同一套。
+    fn window_join_source(
+        &self,
+        stmt: &SelectStmt,
+    ) -> Result<(crate::types::TableSchema, Vec<Vec<Value>>)> {
+        // FROM 里的每张表（从左到右）的限定名与列名 —— 与 `SELECT *` 展开成的是
+        // 同一份（`expand_stars`）。
+        let sources = self.star_sources(stmt.from.as_ref().unwrap())?;
+        // 来源语句: 每一列按限定名列出（次序由这里定，不依赖 `*` 的展开），
+        // 带着原来的 WHERE，没有 ORDER BY / LIMIT / OFFSET / DISTINCT。
+        let mut src_stmt = stmt.clone();
+        src_stmt.columns = Vec::new();
+        let mut names: Vec<String> = Vec::new();
+        for (qualifier, cols) in &sources {
+            for c in cols {
+                let bare = c.rsplit('.').next().unwrap_or(c);
+                names.push(format!("{qualifier}.{bare}"));
+            }
+        }
+        src_stmt.columns = names
+            .iter()
+            .map(|n| SelectColumn::Column(n.clone()))
+            .collect();
+        src_stmt.order_by = None;
+        src_stmt.limit = None;
+        src_stmt.offset = None;
+        src_stmt.distinct = false;
+        let QueryResult::Select { rows, .. } =
+            self.materialize_as_streaming(&src_stmt)?.materialize()?
+        else {
+            return Err(MoteDBError::Query("Window base query failed".into()));
+        };
+        if rows.first().is_some_and(|r| r.len() != names.len()) {
+            return Err(MoteDBError::Query("Window base query failed".into()));
+        }
+        // 列类型取自首行（与派生表来源的窗口相同）。
+        let cols: Vec<crate::types::ColumnDef> = names
+            .iter()
+            .enumerate()
+            .map(|(idx, name)| {
+                let col_type = rows
+                    .first()
+                    .and_then(|r| r.get(idx))
+                    .map(|v| match v {
+                        Value::Integer(_) => ColumnType::Integer,
+                        Value::Float(_) => ColumnType::Float,
+                        Value::Text(_) | Value::TextDoc(_) => ColumnType::Text,
+                        Value::Bool(_) => ColumnType::Boolean,
+                        Value::Timestamp(_) => ColumnType::Timestamp,
+                        Value::Date(_) => ColumnType::Date,
+                        Value::Tensor(t) => ColumnType::Tensor(t.dimension()),
+                        Value::Spatial(_) => ColumnType::Spatial,
+                        Value::Blob(_) => ColumnType::Blob,
+                        Value::Vector(v) => ColumnType::Tensor(v.len()),
+                        Value::Null => ColumnType::Text,
+                    })
+                    .unwrap_or(ColumnType::Text);
+                crate::types::ColumnDef::new(name.clone(), col_type, idx)
+            })
+            .collect();
+        let schema = TableSchema::new("window_source".to_string(), cols);
+        Self::window_check_ambiguous(stmt, &schema)?;
+        Ok((schema, rows))
+    }
+
+    /// 🔴 0.18.9: whether the base of a window query (over a GROUP BY source)
+    /// outputs column `c` under that name — a column it selects, the alias of a
+    /// SELECT item, an unaliased item's own name. Such a column is read on the
+    /// base's rows; any other column or expression a window needs is made an
+    /// output column of the base (`__winkey_n`).
+    fn window_base_outputs_column(stmt: &SelectStmt, c: &str) -> bool {
+        let bare = c.rsplit('.').next().unwrap_or(c);
+        stmt.columns.iter().any(|item| match item {
+            SelectColumn::Column(n) => n == c || n.rsplit('.').next() == Some(bare),
+            SelectColumn::ColumnWithAlias(_, a) => a == c,
+            SelectColumn::Expr(_, Some(a)) => a == c,
+            SelectColumn::Expr(e, None) => {
+                !Self::expr_contains_window(e) && Self::default_select_column_name(item, 0) == c
+            }
+            _ => false,
+        })
     }
 
     fn execute_window_query(&self, stmt: &SelectStmt) -> Result<StreamingQueryResult> {
@@ -5245,6 +5467,13 @@ impl QueryExecutor {
         base_stmt.order_by = None;
         base_stmt.limit = None;
         base_stmt.offset = None;
+        // 🔴 0.18.9: the same for `DISTINCT` — it applies to the rows the
+        // statement outputs, after the window. It is applied below; on the
+        // base it cut the rows (of a GROUP BY / CTE / subquery source) before
+        // the window saw them, and over a table it was simply dropped:
+        // `SELECT DISTINCT g, RANK() OVER (PARTITION BY g ORDER BY x) …`
+        // returned every row of the table.
+        base_stmt.distinct = false;
         let mut win_specs: Vec<WindowSpec> = Vec::new();
         // 🔑 Two-track rewriting, ONE spec collection (from the marker pass):
         //   proj_columns — stmt.columns with every WindowFunction node →
@@ -5427,8 +5656,41 @@ impl QueryExecutor {
                     }
                 }
                 for e in exprs {
-                    if !matches!(e, Expr::Column(_)) {
-                        hidden_column_of(e, stmt, &mut taken, &mut hidden);
+                    // 🔴 0.18.9: over a GROUP BY source a plain column is read on
+                    // the base's rows only if the base outputs it (a grouping
+                    // column that is selected, a SELECT alias); any other is an
+                    // output column of the base of its own, like an expression.
+                    // It used to be looked up on the aggregated rows, where the
+                    // table's column does not exist: `COUNT(k) OVER (PARTITION BY
+                    // c)` gave 0 on every row, SUM / AVG / MIN / MAX NULL, a
+                    // `LAG(k)` NULL.
+                    if matches!(e, Expr::Column(c) if Self::window_base_outputs_column(stmt, c)) {
+                        continue;
+                    }
+                    hidden_column_of(e, stmt, &mut taken, &mut hidden);
+                }
+            }
+            // 🔴 0.18.9: the same for a key of the statement's `ORDER BY` over a
+            // GROUP BY source that the base does not output — a grouping column
+            // the SELECT list leaves out (`GROUP BY id, g … ORDER BY id` next to
+            // `SELECT g`), an aggregate that is not selected. The sort looked
+            // it up on the base result, did not find it, and skipped it: the
+            // rows came back in the order of the groups. A key made of output
+            // columns only (a SELECT alias, a window's) is not one of these.
+            if grouped {
+                if let Some(ob) = stmt.order_by.as_ref() {
+                    for oe in ob {
+                        if Self::expr_contains_window(&oe.expr) {
+                            continue;
+                        }
+                        let mut refs = Vec::new();
+                        let on_outputs = Self::collect_column_names_strict(&oe.expr, &mut refs)
+                            && refs
+                                .iter()
+                                .all(|r| Self::window_base_outputs_column(stmt, r));
+                        if !on_outputs {
+                            hidden_column_of(&oe.expr, stmt, &mut taken, &mut hidden);
+                        }
                     }
                 }
             }
@@ -5506,16 +5768,22 @@ impl QueryExecutor {
         // per-row filter (v1 evaluated them to NULL → EVERY row filtered →
         // silently empty result for `... WHERE v IN (SELECT ...)`). GROUP BY
         // queries already applied WHERE inside the base.
-        // （WHERE 是行号集合的成员判定时窗口源已经应用了 WHERE，见 window_raw_source）
+        // （WHERE 是行号集合的成员判定时窗口源已经应用了 WHERE，见 window_raw_source；
+        // 来源是 JOIN 时也是 —— 行由通用连接路径取，WHERE 在那里求值过一遍，
+        // 位置求值器不认识的形状在这里再把行全滤掉。）
         if stmt.group_by.is_none()
             && !stmt
                 .where_clause
                 .as_ref()
                 .is_some_and(Self::expr_contains_st_knn)
+            && !matches!(
+                stmt.from.as_ref(),
+                Some(crate::sql::ast::TableRef::Join { .. })
+            )
         {
             if let Some(wc) = stmt.where_clause.as_ref() {
                 let effective = if Self::expr_contains_subquery(wc) {
-                    self.materialize_subqueries_checked(wc, Some(&schema))?
+                    self.materialize_subqueries_checked(wc)?
                 } else {
                     wc.clone()
                 };
@@ -5608,8 +5876,13 @@ impl QueryExecutor {
                     .find(|(_, he)| Self::display_expr_name(he) == shown)
                     .map(|(name, _)| name.clone())
             };
+            // 🔴 0.18.9: a plain column that is not an output of the base is the
+            // hidden column holding it (see the collection above); one the base
+            // outputs — a grouping column that is selected, a SELECT alias — is
+            // read on the base's rows.
+            let is_base_output = |e: &Expr| matches!(e, Expr::Column(c) if Self::window_base_outputs_column(stmt, c));
             for arg in args {
-                if matches!(arg, Expr::Column(_)) {
+                if is_base_output(arg) {
                     continue;
                 }
                 if let Some(name) = hidden_column_of(arg) {
@@ -5618,7 +5891,13 @@ impl QueryExecutor {
             }
             if let Some(ords) = order_by {
                 for oe in ords.iter_mut() {
-                    if matches!(oe.expr, Expr::Column(_)) {
+                    if is_base_output(&oe.expr) {
+                        continue;
+                    }
+                    if let Expr::Column(_) = &oe.expr {
+                        if let Some(name) = hidden_column_of(&oe.expr) {
+                            oe.expr = Expr::Column(name);
+                        }
                         continue;
                     }
                     let disp = Self::display_expr_name(&oe.expr);
@@ -5651,15 +5930,13 @@ impl QueryExecutor {
         // skipped — every row in one partition, in source order, no word.
         for (_k, _func, part, order_by, _frame) in &win_specs {
             for name in part.iter().flatten() {
-                let bare = name.rsplit('.').next().unwrap_or(name);
-                if schema.get_column_position(bare).is_none() {
+                if Self::window_source_position(&schema, name).is_none() {
                     return Err(MoteDBError::ColumnNotFound(name.clone()));
                 }
             }
             for oe in order_by.iter().flatten() {
                 if let Expr::Column(cn) = &oe.expr {
-                    let bare = cn.rsplit('.').next().unwrap_or(cn);
-                    if schema.get_column_position(bare).is_none() {
+                    if Self::window_source_position(&schema, cn).is_none() {
                         return Err(MoteDBError::ColumnNotFound(cn.clone()));
                     }
                 }
@@ -5719,8 +5996,7 @@ impl QueryExecutor {
             .iter()
             .map(|c| match c {
                 SelectColumn::Column(name) | SelectColumn::ColumnWithAlias(name, _) => {
-                    let bare = name.rsplit('.').next().unwrap_or(name);
-                    ProjCell::Pos(schema.get_column_position(bare))
+                    ProjCell::Pos(Self::window_source_position(&schema, name))
                 }
                 SelectColumn::QualifiedStar(_) => ProjCell::Star,
                 SelectColumn::Star => ProjCell::Star,
@@ -5746,7 +6022,7 @@ impl QueryExecutor {
                 }
             })
             .collect();
-        let mut out_rows: Vec<Vec<Value>> = full_rows
+        let out_rows: Vec<Vec<Value>> = full_rows
             .iter()
             .map(|row| {
                 proj_plan
@@ -5766,12 +6042,37 @@ impl QueryExecutor {
                     .collect::<Result<Vec<_>>>()
             })
             .collect::<Result<Vec<_>>>()?;
+        // 🔴 0.18.9: `SELECT DISTINCT` — the first occurrence of every output
+        // row, as on every other path. The source rows go with them, so the
+        // outer ORDER BY still finds the columns that are not in the SELECT
+        // list (it takes the row the output was kept from).
+        let (mut out_rows, mut full_rows) = (out_rows, full_rows);
+        if stmt.distinct {
+            let mut seen: std::collections::HashSet<Vec<Value>> =
+                std::collections::HashSet::with_capacity(out_rows.len());
+            let mut kept_out = Vec::with_capacity(out_rows.len());
+            let mut kept_full = Vec::with_capacity(full_rows.len());
+            for (o, f) in out_rows.into_iter().zip(full_rows.into_iter()) {
+                if seen.insert(o.clone()) {
+                    kept_out.push(o);
+                    kept_full.push(f);
+                }
+            }
+            out_rows = kept_out;
+            full_rows = kept_full;
+        }
         let final_cols: Vec<String> = stmt
             .columns
             .iter()
             .enumerate()
             .map(|(idx, c)| match c {
-                SelectColumn::Column(n) | SelectColumn::ColumnWithAlias(n, _) => n.clone(),
+                SelectColumn::Column(n) => n.clone(),
+                // 🔴 0.18.9: the alias is the output name, as on every other
+                // path. `SELECT id AS a, ROW_NUMBER() OVER (…) … ORDER BY a`
+                // named the column `id`, and the key `a` matched nothing — it
+                // was dropped and the rows came back unsorted (with LIMIT:
+                // the wrong rows).
+                SelectColumn::ColumnWithAlias(_, a) => a.clone(),
                 SelectColumn::Expr(_, Some(a)) => a.clone(),
                 // The naming every other path gives an unaliased item
                 // (`default_select_column_name`; window functions keep their
@@ -5817,16 +6118,37 @@ impl QueryExecutor {
                     .map(|oe| {
                         let k = match &oe.expr {
                             Expr::Column(cn) => {
-                                let bare = cn.rsplit('.').next().unwrap_or(cn);
-                                // Output name match first (alias wins)
-                                let out_pos = final_cols
-                                    .iter()
-                                    .position(|n| n == bare || n.rsplit('.').next() == Some(bare));
+                                // Output name match first (alias wins). 🔴 0.18.9:
+                                // a qualified key matches a qualified output name
+                                // exactly and nothing else — its bare part is no
+                                // alias. `ORDER BY d.name` next to a SELECT list
+                                // with `e.name` sorted by the employee's name;
+                                // `ORDER BY b.id` next to `a.id` by the first
+                                // column named `id`.
+                                let out_pos =
+                                    final_cols.iter().position(|n| n == cn).or_else(|| {
+                                        if cn.contains('.') {
+                                            return None;
+                                        }
+                                        final_cols
+                                            .iter()
+                                            .position(|n| n.rsplit('.').next() == Some(cn.as_str()))
+                                    });
                                 if let Some(p) = out_pos {
                                     KeyRef::Output(p)
                                 } else {
+                                    // 🔴 0.18.9: a column the base outputs as a hidden one
+                                    // (a grouping column the SELECT list leaves out)
+                                    let hidden_pos = hidden
+                                        .iter()
+                                        .find(|(_, he)| matches!(he, Expr::Column(c) if c == cn))
+                                        .and_then(|(n, _)| {
+                                            Self::window_source_position(&schema, n)
+                                        });
                                     KeyRef::Full(
-                                        schema.get_column_position(bare).unwrap_or(usize::MAX),
+                                        Self::window_source_position(&schema, cn)
+                                            .or(hidden_pos)
+                                            .unwrap_or(usize::MAX),
                                     )
                                 }
                             }
@@ -5834,32 +6156,51 @@ impl QueryExecutor {
                                 KeyRef::Output((*n as usize).saturating_sub(1))
                             }
                             other => {
-                                let mut refs = Vec::new();
-                                let over_output =
-                                    Self::collect_column_names_strict(other, &mut refs)
-                                        && refs.iter().all(|r| names_carry(&out_names, r));
-                                let keys: Vec<Value> = (0..order)
-                                    .map(|i| {
-                                        if over_output {
-                                            let mut sql_row: crate::types::SqlRow =
-                                                std::collections::HashMap::with_capacity(
-                                                    final_cols.len(),
-                                                );
-                                            for (c, v) in final_cols.iter().zip(out_rows[i].iter())
-                                            {
-                                                sql_row.insert(c.clone(), v.clone());
-                                            }
-                                            ExprEvaluator::new()
-                                                .eval(other, &sql_row)
-                                                .unwrap_or(Value::Null)
-                                        } else {
-                                            Self::eval_expr_on_row(other, &full_rows[i], &schema)
-                                                .unwrap_or(Value::Null)
-                                        }
+                                // 🔴 0.18.9: a key the base computes as a hidden
+                                // output column (`ORDER BY SUM(x)` over GROUP BY,
+                                // `SUM(x)` not selected) is read there.
+                                let hidden_pos = hidden
+                                    .iter()
+                                    .find(|(_, he)| {
+                                        Self::display_expr_name(he)
+                                            == Self::display_expr_name(other)
                                     })
-                                    .collect();
-                                expr_keys.push(keys);
-                                KeyRef::Expr(expr_keys.len() - 1)
+                                    .and_then(|(n, _)| Self::window_source_position(&schema, n));
+                                if let Some(p) = hidden_pos {
+                                    KeyRef::Full(p)
+                                } else {
+                                    let mut refs = Vec::new();
+                                    let over_output =
+                                        Self::collect_column_names_strict(other, &mut refs)
+                                            && refs.iter().all(|r| names_carry(&out_names, r));
+                                    let keys: Vec<Value> = (0..order)
+                                        .map(|i| {
+                                            if over_output {
+                                                let mut sql_row: crate::types::SqlRow =
+                                                    std::collections::HashMap::with_capacity(
+                                                        final_cols.len(),
+                                                    );
+                                                for (c, v) in
+                                                    final_cols.iter().zip(out_rows[i].iter())
+                                                {
+                                                    sql_row.insert(c.clone(), v.clone());
+                                                }
+                                                ExprEvaluator::new()
+                                                    .eval(other, &sql_row)
+                                                    .unwrap_or(Value::Null)
+                                            } else {
+                                                Self::eval_expr_on_row(
+                                                    other,
+                                                    &full_rows[i],
+                                                    &schema,
+                                                )
+                                                .unwrap_or(Value::Null)
+                                            }
+                                        })
+                                        .collect();
+                                    expr_keys.push(keys);
+                                    KeyRef::Expr(expr_keys.len() - 1)
+                                }
                             }
                         };
                         (k, oe.asc, oe.nulls_first)
@@ -5980,6 +6321,7 @@ impl QueryExecutor {
                 WindowFunc::RowNumber => "ROW_NUMBER()".into(),
                 WindowFunc::Rank => "RANK()".into(),
                 WindowFunc::DenseRank => "DENSE_RANK()".into(),
+                WindowFunc::Ntile { buckets } => format!("NTILE({buckets})"),
                 WindowFunc::Lag {
                     expr,
                     offset,
@@ -6181,10 +6523,7 @@ impl QueryExecutor {
         let part_cols: Vec<usize> = partition_by
             .map(|cols| {
                 cols.iter()
-                    .filter_map(|c| {
-                        let bare = c.rsplit('.').next().unwrap_or(c);
-                        schema.get_column_position(bare)
-                    })
+                    .filter_map(|c| Self::window_source_position(schema, c))
                     .collect()
             })
             .unwrap_or_default();
@@ -6196,8 +6535,7 @@ impl QueryExecutor {
                 ords.iter()
                     .filter_map(|oe| {
                         if let Expr::Column(cn) = &oe.expr {
-                            let bare = cn.rsplit('.').next().unwrap_or(cn);
-                            schema.get_column_position(bare).map(|p| (p, oe.asc))
+                            Self::window_source_position(schema, cn).map(|p| (p, oe.asc))
                         } else {
                             let name = Self::display_expr_name(&oe.expr);
                             schema
@@ -6474,6 +6812,28 @@ impl QueryExecutor {
                             // append only once per row — ensure capacity
                         }
                         rows[idx].push(Value::Integer(r));
+                    }
+                }
+                // 🔴 0.18.9: `NTILE(n)` — the rows of the partition in window
+                // order, in `n` buckets as equal as the count allows: the
+                // first `count % n` buckets hold one row more. With `n` at
+                // least the count every row is in a bucket of its own.
+                WindowFunc::Ntile { buckets } => {
+                    let buckets = (*buckets).max(1);
+                    let base = n_part / buckets;
+                    let extra = n_part % buckets;
+                    let mut pos = 0usize;
+                    for (zero_based, _) in (0..buckets).enumerate() {
+                        let size = base + if zero_based < extra { 1 } else { 0 };
+                        for _ in 0..size {
+                            if let Some(&idx) = indices.get(pos) {
+                                rows[idx].push(Value::Integer(zero_based as i64 + 1));
+                            }
+                            pos += 1;
+                        }
+                        if pos >= n_part {
+                            break;
+                        }
                     }
                 }
                 WindowFunc::Rank => {
@@ -7768,14 +8128,6 @@ impl QueryExecutor {
         }) {
             resolved_select_stmt = {
                 let mut s = stmt.clone();
-                // 外层表的 schema: 判断子查询是否相关要用（相关的一律留到按行求值）
-                let outer_schema = stmt.from.as_ref().and_then(|f| {
-                    if let TableRef::Table { name, .. } = f {
-                        self.db.get_table_schema(name).ok()
-                    } else {
-                        None
-                    }
-                });
                 for col in &mut s.columns {
                     if let crate::sql::ast::SelectColumn::Expr(ref mut expr, _) = col {
                         let sub = match expr {
@@ -7785,10 +8137,11 @@ impl QueryExecutor {
                         if let Some(sub) = sub {
                             // 🔑 Skip correlated subqueries — they reference outer
                             // columns and must be evaluated per-row, not pre-resolved.
-                            let is_correlated = outer_schema
-                                .as_ref()
-                                .map(|s| Self::is_correlated_subquery(&sub, s))
-                                .unwrap_or(false);
+                            // 🔴 0.18.9: by the subquery's own qualifiers, also
+                            // where the FROM is a JOIN and there is no outer
+                            // schema here — such an item was executed once,
+                            // unbound, and every row got the same value.
+                            let is_correlated = Self::subquery_references_outer(&sub);
                             if is_correlated {
                                 continue; // keep Subquery node for per-row eval
                             }
@@ -7810,7 +8163,12 @@ impl QueryExecutor {
                                     *expr = crate::sql::ast::Expr::Literal(scalar);
                                 }
                                 Ok(_) => {}
-                                Err(_) => { /* leave node; eval surfaces error */ }
+                                // 🔴 0.18.9: the error is the statement's. The node
+                                // was left in place "for the eval to surface" it, and
+                                // the projection turned it into NULL on every row:
+                                // `SELECT id, (SELECT COUNT(*) FROM t WHERE c =
+                                // nosuch) FROM u` answered with a column of NULLs.
+                                Err(e) => return Err(e),
                             }
                         } else {
                             // 🔑 Not a direct scalar subquery, but the expression
@@ -7824,9 +8182,7 @@ impl QueryExecutor {
                             // 当不相关的执行, 外层列绑不上:
                             // `SELECT (SELECT MAX(y.v) FROM t y WHERE y.g = t.g) + v FROM t`
                             // 每一行算出的都是同一个常数（整张表的最大值）。
-                            if let Ok(materialized) =
-                                self.materialize_subqueries_checked(expr, outer_schema.as_deref())
-                            {
+                            if let Ok(materialized) = self.materialize_subqueries_checked(expr) {
                                 *expr = materialized;
                             }
                         }
@@ -8502,16 +8858,8 @@ impl QueryExecutor {
 
     /// Clone the statement with all subqueries in WHERE resolved to literal values.
     fn resolve_subqueries_stmt(&self, stmt: &SelectStmt) -> Result<SelectStmt> {
-        // Get outer table schema for correlated subquery detection.
-        let outer_schema = stmt.from.as_ref().and_then(|f| {
-            if let TableRef::Table { name, .. } = f {
-                self.db.get_table_schema(name).ok()
-            } else {
-                None
-            }
-        });
         let where_clause = match &stmt.where_clause {
-            Some(w) => Some(self.materialize_subqueries_checked(w, outer_schema.as_deref())?),
+            Some(w) => Some(self.materialize_subqueries_checked(w)?),
             None => None,
         };
         // 🔑 Also pre-resolve non-correlated subqueries in HAVING. A HAVING
@@ -8520,7 +8868,7 @@ impl QueryExecutor {
         // here so the per-group HAVING evaluation can compare against a
         // Literal (the evaluator/HAVING path can't execute subqueries).
         let having = match &stmt.having {
-            Some(h) => Some(self.materialize_subqueries_checked(h, outer_schema.as_deref())?),
+            Some(h) => Some(self.materialize_subqueries_checked(h)?),
             None => None,
         };
         // 🔑 Pre-resolve non-correlated subqueries in ORDER BY expressions
@@ -8530,8 +8878,7 @@ impl QueryExecutor {
             Some(ob) => {
                 let mut new_ob = Vec::with_capacity(ob.len());
                 for o in ob {
-                    let resolved_expr =
-                        self.materialize_subqueries_checked(&o.expr, outer_schema.as_deref())?;
+                    let resolved_expr = self.materialize_subqueries_checked(&o.expr)?;
                     new_ob.push(OrderByExpr {
                         expr: resolved_expr,
                         asc: o.asc,
@@ -11960,16 +12307,26 @@ impl QueryExecutor {
             Self::compile_where(wc, schema)
         };
         // 行谓词: 三种求值方式（子查询 / 编译好的位置比较 / 逐行表达式）。
+        // 🔴 0.18.9: an error raised while evaluating a (correlated) subquery —
+        // a column that does not exist, a scalar subquery with several rows —
+        // is the query's error. It used to make the row "not match": the
+        // statement answered with no row at all.
+        let subquery_error: std::cell::RefCell<Option<StorageError>> =
+            std::cell::RefCell::new(None);
         let matches = |row: &[Value]| -> bool {
             if has_subquery {
                 // WHERE contains a (possibly correlated) subquery — bind outer
                 // refs to this row, then eval with subquery execution support.
                 let bound = Self::bind_outer_columns(wc, row, schema);
                 match self.eval_correlated_expr(&bound, row, schema) {
-                    Ok(Value::Bool(b)) => b,
-                    Ok(Value::Integer(i)) => i != 0,
-                    Ok(Value::Float(f)) => f != 0.0 && !f.is_nan(),
-                    _ => false,
+                    Ok(v) => Self::where_value_is_true(&v),
+                    Err(e) => {
+                        let mut slot = subquery_error.borrow_mut();
+                        if slot.is_none() {
+                            *slot = Some(e);
+                        }
+                        false
+                    }
                 }
             } else if let Some(cw) = compiled.as_ref() {
                 match cw.eval(row) {
@@ -12025,7 +12382,8 @@ impl QueryExecutor {
                         .row(i)
                 };
                 if !matches(&row) {
-                    return false;
+                    // after an error: accept (without keeping) until the walk ends
+                    return subquery_error.borrow().is_some();
                 }
                 if skipped < offset {
                     skipped += 1;
@@ -12038,11 +12396,17 @@ impl QueryExecutor {
                 rows.push(projected);
                 true
             });
+            if let Some(e) = subquery_error.into_inner() {
+                return Err(e);
+            }
             return Ok(rows);
         }
 
         for (_key, _ts, row) in store.scan() {
             if !matches(&row) {
+                if let Some(e) = subquery_error.borrow_mut().take() {
+                    return Err(e);
+                }
                 continue;
             }
             if skipped < offset {
@@ -12059,6 +12423,17 @@ impl QueryExecutor {
             }
         }
         Ok(rows)
+    }
+
+    /// A WHERE value as a condition: the numbers and booleans are truthy,
+    /// everything else — NULL, text — is not.
+    fn where_value_is_true(v: &Value) -> bool {
+        match v {
+            Value::Bool(b) => *b,
+            Value::Integer(i) => *i != 0,
+            Value::Float(f) => *f != 0.0 && !f.is_nan(),
+            _ => false,
+        }
     }
 
     /// Extract schema positions for simple column references in SELECT.
@@ -13842,22 +14217,21 @@ impl QueryExecutor {
     /// `UPDATE … WHERE EXISTS (SELECT …)`、`DELETE … WHERE EXISTS (…)` 报告改了 0 行;
     /// 相关的标量子查询则被当成不相关的先算成了一个常数。
     /// 没有子查询节点时返回 None, 调用方照旧。
+    /// 🔴 0.18.9: the result is a `Result` — an error inside the subquery
+    /// (a column that does not exist, a scalar subquery with several rows)
+    /// fails the statement. It used to select no row.
     fn subquery_where_matches(
         &self,
         where_clause: &Expr,
         row: &[Value],
         schema: &TableSchema,
-    ) -> Option<bool> {
+    ) -> Result<Option<bool>> {
         if !Self::expr_contains_subquery(where_clause) {
-            return None;
+            return Ok(None);
         }
         let bound = Self::bind_outer_columns(where_clause, row, schema);
-        Some(match self.eval_correlated_expr(&bound, row, schema) {
-            Ok(Value::Bool(b)) => b,
-            Ok(Value::Integer(i)) => i != 0,
-            Ok(Value::Float(f)) => f != 0.0 && !f.is_nan(),
-            _ => false,
-        })
+        let v = self.eval_correlated_expr(&bound, row, schema)?;
+        Ok(Some(Self::where_value_is_true(&v)))
     }
 
     /// `UPDATE` 的 SET 求值: 按原来的行算出新行。
@@ -13891,7 +14265,7 @@ impl QueryExecutor {
             return Ok(v.clone());
         }
         if Self::expr_contains_subquery(expr) {
-            let materialized = self.materialize_subqueries_checked(expr, Some(schema))?;
+            let materialized = self.materialize_subqueries_checked(expr)?;
             if let Expr::Literal(v) = materialized {
                 return Ok(v);
             }
@@ -15160,9 +15534,10 @@ impl QueryExecutor {
     fn eval_row_expr(&self, expr: &Expr, row: &Row, schema: &TableSchema) -> Result<Value> {
         if Self::expr_contains_subquery(expr) {
             let bound = Self::bind_outer_columns(expr, row, schema);
-            Ok(self
-                .eval_correlated_expr(&bound, row, schema)
-                .unwrap_or(Value::Null))
+            // 🔴 0.18.9: no NULL for an error — a column of the subquery that
+            // does not exist, or a scalar subquery with several rows, came
+            // out as NULL on this path.
+            self.eval_correlated_expr(&bound, row, schema)
         } else {
             self.eval_projected_expr(expr, row, schema)
         }
@@ -16190,21 +16565,12 @@ impl QueryExecutor {
                 .as_ref()
                 .is_some_and(Self::expr_contains_subquery);
             if needs_where || needs_having {
-                let outer_schema = stmt.from.as_ref().and_then(|f| {
-                    if let TableRef::Table { name, .. } = f {
-                        self.db.get_table_schema(name).ok()
-                    } else {
-                        None
-                    }
-                });
                 let mut cloned = stmt.clone();
                 if let Some(w) = cloned.where_clause.take() {
-                    cloned.where_clause =
-                        Some(self.materialize_subqueries_checked(&w, outer_schema.as_deref())?);
+                    cloned.where_clause = Some(self.materialize_subqueries_checked(&w)?);
                 }
                 if let Some(h) = cloned.having.take() {
-                    cloned.having =
-                        Some(self.materialize_subqueries_checked(&h, outer_schema.as_deref())?);
+                    cloned.having = Some(self.materialize_subqueries_checked(&h)?);
                 }
                 // 🚨 Honesty guard: an aggregate-only query whose WHERE still
                 // holds a subquery node (correlated EXISTS / scalar that
@@ -16400,6 +16766,63 @@ impl QueryExecutor {
                                 &lcol_full,
                                 &rcol_full,
                                 on_residual.as_ref(),
+                                JoinType::Inner,
+                            )? {
+                                return Ok(result);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 🚀 0.18.9: the same path for LEFT / RIGHT JOIN — an equi-join of two
+        // tables, simple projection. They used to take the general path only:
+        // 90–100 ms for 32768 × 32768 rows against 10–15 ms on this one.
+        if let TableRef::Join {
+            left,
+            right,
+            join_type: join_type @ (JoinType::Left | JoinType::Right),
+            on_condition,
+        } = from
+        {
+            if !stmt
+                .where_clause
+                .as_ref()
+                .is_some_and(Self::expr_has_knn_predicate)
+            {
+                if let (
+                    TableRef::Table {
+                        name: ltable,
+                        alias: lalias,
+                    },
+                    TableRef::Table {
+                        name: rtable,
+                        alias: ralias,
+                    },
+                ) = (left.as_ref(), right.as_ref())
+                {
+                    let (on_equi, on_residual) = Self::split_on_conjunction(on_condition);
+                    let on_residual = Self::conjunction_of(&on_residual);
+                    if let Some((lcol_full, rcol_full)) = self.extract_equi_join_columns(&on_equi) {
+                        if stmt.group_by.is_none()
+                            && stmt.having.is_none()
+                            && !self.has_aggregates(&stmt.columns)
+                        {
+                            crate::trace_plan!(
+                                "join_route",
+                                "outer equi join {lcol_full} = {rcol_full}, simple projection"
+                            );
+                            if let Some(result) = self.try_positional_inner_join(
+                                stmt,
+                                ltable,
+                                lalias.as_deref(),
+                                rtable,
+                                ralias.as_deref(),
+                                &lcol_full,
+                                &rcol_full,
+                                on_residual.as_ref(),
+                                *join_type,
                             )? {
                                 return Ok(result);
                             }
@@ -17358,18 +17781,27 @@ impl QueryExecutor {
                         // `WHERE (SELECT SUM(o.amt) ... WHERE o.cust = c.id) > 100`)
                         // must be kept as Subquery nodes and re-executed per row,
                         // NOT materialized once with an empty outer binding.
-                        let materialized_where = self
-                            .materialize_subqueries_checked(where_clause, Some(&combined_schema))?;
+                        let materialized_where =
+                            self.materialize_subqueries_checked(where_clause)?;
                         let has_correlated_subquery =
                             Self::expr_contains_subquery(&materialized_where);
 
-                        // IN hash set optimization: precompute HashSet for large literal IN lists
-                        if let Expr::In {
-                            expr,
-                            list,
-                            negated,
-                        } = &materialized_where
-                        {
+                        // IN hash set optimization: precompute HashSet for large literal IN lists.
+                        // 🔴 0.18.9: an `IN` that still holds a subquery (a correlated
+                        // one — kept for the per-row path) is not a literal list: it
+                        // went to `filter_rows_by_where`, whose evaluator cannot run a
+                        // subquery, and the statement answered with no row.
+                        let is_plain_in = !has_correlated_subquery
+                            && matches!(materialized_where, Expr::In { .. });
+                        if is_plain_in {
+                            let Expr::In {
+                                expr,
+                                list,
+                                negated,
+                            } = &materialized_where
+                            else {
+                                unreachable!("checked by is_plain_in")
+                            };
                             if !negated
                                 && list.len() > 10
                                 && list.iter().all(|e| matches!(e, Expr::Literal(_)))
@@ -17431,7 +17863,7 @@ impl QueryExecutor {
                                     let passes = self
                                         .eval_correlated_expr(&bound, &pos_row, &combined_schema)
                                         .and_then(|val| self.to_bool(&val));
-                                    Self::where_row_passes(passes, &mut data_error)
+                                    Self::where_row_passes_strict(passes, &mut data_error)
                                 })
                                 .collect();
                             match data_error {
@@ -18600,59 +19032,97 @@ impl QueryExecutor {
     /// Like materialize_subqueries but detects correlated subqueries in WHERE.
     /// Correlated subqueries (referencing outer columns) are left in place for
     /// per-row evaluation by col_segment_general_scan.
-    fn materialize_subqueries_checked(
-        &self,
-        expr: &Expr,
-        outer_schema: Option<&TableSchema>,
-    ) -> Result<Expr> {
+    fn materialize_subqueries_checked(&self, expr: &Expr) -> Result<Expr> {
         match expr {
             Expr::Subquery(subquery) => {
-                if let Some(os) = outer_schema {
-                    if Self::is_correlated_subquery(subquery, os) {
-                        return Ok(expr.clone()); // keep for per-row eval
-                    }
+                // A correlated subquery stays a node for the per-row evaluation
+                // — judged by its qualifiers alone (`subquery_references_outer`),
+                // so also where the outer source has no schema here (a JOIN, a
+                // derived table). 🔴 0.18.9: without a schema it was executed
+                // once, unbound: `SELECT o.id, (SELECT MAX(n.v) FROM n WHERE
+                // n.g = o.g) FROM o JOIN t3 ON …` gave one value for every row.
+                if Self::subquery_references_outer(subquery) {
+                    return Ok(expr.clone());
                 }
-                // Non-correlated: delegate to standard materialization.
                 self.materialize_subqueries(expr)
             }
             Expr::BinaryOp { left, op, right } => Ok(Expr::BinaryOp {
-                left: Box::new(self.materialize_subqueries_checked(left, outer_schema)?),
+                left: Box::new(self.materialize_subqueries_checked(left)?),
                 op: op.clone(),
-                right: Box::new(self.materialize_subqueries_checked(right, outer_schema)?),
+                right: Box::new(self.materialize_subqueries_checked(right)?),
             }),
-            Expr::In { .. } => {
-                // 🔴 已知的缺口（0.18.7 没改）: 相关的 `IN (SELECT …)` 在这里按不相关的
-                // 处理 —— 子查询只执行一次, 外层列绑不上（`id IN (SELECT y.id FROM t y
-                // WHERE y.g = t.g AND y.v > 4)` 等同于 `v > 4`）。UPDATE / DELETE 与
-                // SELECT 在这一点上结果一致。
+            Expr::In {
+                expr,
+                list,
+                negated,
+            } => {
+                // 🔴 0.18.9: a correlated `IN (SELECT …)` stays a node and runs
+                // per outer row (`eval_correlated_expr`). Until now it was
+                // taken for an uncorrelated one here — executed once, the outer
+                // column unbound (`id IN (SELECT y.id FROM t y WHERE y.g = t.g
+                // AND y.v > 4)` was the same as `v > 4`); UPDATE / DELETE and
+                // SELECT agreed on that result.
+                if let [Expr::Subquery(sub)] = list.as_slice() {
+                    {
+                        if Self::subquery_references_outer(sub) {
+                            return Ok(Expr::In {
+                                expr: Box::new(self.materialize_subqueries_checked(expr)?),
+                                list: vec![Expr::Subquery(sub.clone())],
+                                negated: *negated,
+                            });
+                        }
+                    }
+                }
                 // 🔑 Delegate IN (including `IN (SELECT ...)`) to the standard
                 // materialize_subqueries, which has dedicated subquery→HashSet
                 // handling. Recursing into list elements here would hit the
                 // Expr::Subquery scalar branch above and error out on multi-row
-                // subqueries ("use IN instead of =").
-                self.materialize_subqueries(expr)
+                // subqueries ("use IN instead of ="). The whole node goes —
+                // `expr` is the left operand in this arm.
+                self.materialize_subqueries(&Expr::In {
+                    expr: expr.clone(),
+                    list: list.clone(),
+                    negated: *negated,
+                })
             }
             Expr::Exists(stmt) => {
                 // Correlated EXISTS must stay a node for per-row evaluation.
-                // Only fold when non-correlation is PROVABLE (outer schema
-                // present + no outer refs): with outer_schema=None, eagerly
-                // materializing a correlated subquery evaluated its unbound
-                // outer columns as NULL → empty result → EXISTS silently
-                // folded to false (differential testing: COUNT ... WHERE
-                // EXISTS returned 0).
+                // Only fold when non-correlation is PROVABLE: with no outer
+                // schema, eagerly materializing a correlated subquery evaluated
+                // its unbound outer columns as NULL → empty result → EXISTS
+                // silently folded to false (differential testing: COUNT ...
+                // WHERE EXISTS returned 0).
                 if let crate::sql::ast::Statement::Select { stmt: sub, .. } = stmt.as_ref() {
-                    match outer_schema {
-                        Some(os) if !Self::is_correlated_subquery(sub, os) => {
-                            return self.materialize_subqueries(expr);
-                        }
-                        _ => return Ok(expr.clone()),
+                    if Self::subquery_references_outer(sub) {
+                        return Ok(expr.clone());
                     }
                 }
                 self.materialize_subqueries(expr)
             }
-            // All other expr types: delegate to standard materialization (which
-            // handles their recursion correctly without touching Subquery nodes).
-            _ => self.materialize_subqueries(expr),
+            // Every other compound node — a function call (`COALESCE((SELECT …),
+            // -1)`), `CASE`, `BETWEEN`, `LIKE`, `IS NULL`, an `IN` list, an
+            // arithmetic operator: each part on its own, by the same rule.
+            // 🔴 0.18.9: the parts went to the materialization without the rule,
+            // so a correlated subquery under any of them was executed once,
+            // unbound — in the SELECT list of a JOIN `COALESCE((SELECT … WHERE
+            // n.g = o.g), -1)` gave one value for every row, where the bare
+            // subquery next to it was already right.
+            other => {
+                let mut out = other.clone();
+                let mut err: Option<MoteDBError> = None;
+                for_each_child_mut(&mut out, &mut |c| {
+                    if err.is_none() {
+                        match self.materialize_subqueries_checked(c) {
+                            Ok(m) => *c = m,
+                            Err(e) => err = Some(e),
+                        }
+                    }
+                });
+                match err {
+                    Some(e) => Err(e),
+                    None => Ok(out),
+                }
+            }
         }
     }
 
@@ -20245,28 +20715,81 @@ impl QueryExecutor {
     /// then checks if any are NOT in the subquery's own FROM table schema
     /// (meaning they must come from the outer query).
     fn is_correlated_subquery(subquery: &SelectStmt, _outer_schema: &TableSchema) -> bool {
-        // Use alias if present, else table name — this is what SQL column prefixes refer to.
-        let table_id = match subquery.from.as_ref() {
-            Some(TableRef::Table { name, alias }) => alias.clone().unwrap_or_else(|| name.clone()),
-            _ => return false,
-        };
-        let where_clause = match &subquery.where_clause {
-            Some(w) => w,
-            None => return false,
-        };
+        Self::subquery_references_outer(subquery)
+    }
+
+    /// Whether a subquery names a column of a table that is not its own FROM
+    /// table/alias — by the qualifier alone, so it needs no outer schema (the
+    /// outer source may be a derived table, a CTE or a join, none of which has
+    /// one here). 🔴 0.18.9: `IN (SELECT …)` with such a reference was judged
+    /// by `is_correlated_subquery` only where an outer schema was at hand, and
+    /// taken for uncorrelated everywhere else.
+    fn subquery_references_outer(subquery: &SelectStmt) -> bool {
+        // The tables the subquery's own FROM names — every table of a join.
+        // 🔴 0.18.9: a FROM that is not a plain table (a JOIN, a derived table)
+        // made the subquery "uncorrelated" whatever it named — it ran once,
+        // unbound.
+        let own = Self::from_table_ids(subquery.from.as_ref());
+        // 🔴 0.18.9: the `SELECT` list and the `ORDER BY` of the subquery are
+        // looked at too, not the `WHERE` alone. `(SELECT t1.k + t2.k FROM t2
+        // WHERE t2.id = 1)` passed for uncorrelated, ran once, and resolved
+        // `t1.k` to the inner `k`.
         let mut col_names: Vec<String> = Vec::new();
-        Self::collect_column_names(where_clause, &mut col_names);
-        let subq_id = table_id.rsplit('.').next().unwrap_or(&table_id);
+        for col in &subquery.columns {
+            if let SelectColumn::Expr(e, _) = col {
+                Self::collect_column_names(e, &mut col_names);
+            }
+        }
+        if let Some(w) = &subquery.where_clause {
+            Self::collect_column_names(w, &mut col_names);
+        }
+        if let Some(h) = &subquery.having {
+            Self::collect_column_names(h, &mut col_names);
+        }
+        for oe in subquery.order_by.iter().flatten() {
+            Self::collect_column_names(&oe.expr, &mut col_names);
+        }
         for cn in &col_names {
             if cn.contains('.') {
                 let prefix = cn.rsplit('.').nth(1).unwrap_or("");
                 let prefix_bare = prefix.rsplit('.').next().unwrap_or(prefix);
-                if prefix_bare != subq_id {
+                if !Self::names_own_table(&own, prefix_bare) {
                     return true;
                 }
             }
         }
         false
+    }
+
+    /// The tables a FROM names, by the id a column qualifier uses: the alias,
+    /// else the table name; the alias of a derived table; the name of a table
+    /// function — every table of a join tree.
+    fn from_table_ids(from: Option<&TableRef>) -> Vec<String> {
+        let mut out = Vec::new();
+        fn walk(tr: &TableRef, out: &mut Vec<String>) {
+            match tr {
+                TableRef::Table { name, alias } => {
+                    out.push(alias.clone().unwrap_or_else(|| name.clone()))
+                }
+                TableRef::Subquery { alias, .. } | TableRef::TableFn { name: alias, .. } => {
+                    out.push(alias.clone())
+                }
+                TableRef::Join { left, right, .. } => {
+                    walk(left, out);
+                    walk(right, out);
+                }
+            }
+        }
+        if let Some(tr) = from {
+            walk(tr, &mut out);
+        }
+        out
+    }
+
+    /// Whether a column qualifier (`t` of `t.c`) is one of these FROM ids.
+    fn names_own_table(own: &[String], prefix_bare: &str) -> bool {
+        own.iter()
+            .any(|id| id.rsplit('.').next().unwrap_or(id) == prefix_bare)
     }
 
     /// Strict variant of [`Self::collect_column_names`]: returns false when the
@@ -20439,7 +20962,7 @@ impl QueryExecutor {
     /// using the outer row's data. Columns without a table prefix are left as-is
     /// (they belong to the inner query).
     fn bind_outer_columns(expr: &Expr, outer_row: &[Value], outer_schema: &TableSchema) -> Expr {
-        Self::bind_outer_columns_scoped(expr, outer_row, outer_schema, None)
+        Self::bind_outer_columns_scoped(expr, outer_row, outer_schema, &[])
     }
 
     /// 🔒 Scoped outer-ref binding: `inner_id` is the subquery's own FROM
@@ -20450,117 +20973,118 @@ impl QueryExecutor {
     /// and outer tables share a bare column name: correlated EXISTS matched
     /// every row and correlated scalar subqueries counted the whole inner
     /// table (2026-10-24 round-6 differential probe).
+    ///
+    /// 🔴 0.18.9: every compound node is walked. The walk used to know a
+    /// comparison, an arithmetic operator, a function call and `NOT` only —
+    /// an outer column inside `BETWEEN`, an `IN` list, `LIKE`, `CASE`,
+    /// `IS NULL` stayed unbound, and the inner query then resolved it to its
+    /// own column of that name (`… WHERE t2.k BETWEEN t1.k - 1 AND t1.k + 1`
+    /// was true for every row of `t2`), or to NULL when it had none. Inside
+    /// a nested subquery the `SELECT` list, `HAVING` and `ORDER BY` are
+    /// bound as well, not the `WHERE` alone.
     fn bind_outer_columns_scoped(
         expr: &Expr,
         outer_row: &[Value],
         outer_schema: &TableSchema,
-        inner_id: Option<&str>,
+        own_ids: &[String],
     ) -> Expr {
         match expr {
             Expr::Column(name) => {
                 // Bind table-prefixed columns to their outer row values —
-                // EXCEPT those prefixed with the (sub)query's own table id.
+                // EXCEPT those prefixed with one of the (sub)query's own table
+                // ids (`from_table_ids`; 🔴 0.18.9 every table of a join, and a
+                // derived table's alias — a subquery over a JOIN had none, and
+                // its columns were bound to the outer row's of the same name).
                 if name.contains('.') {
                     let prefix = name.rsplit('.').nth(1).unwrap_or("");
                     let prefix_bare = prefix.rsplit('.').next().unwrap_or(prefix);
-                    let is_inner = inner_id.is_some_and(|id| prefix_bare == id);
-                    if !is_inner {
+                    if !Self::names_own_table(own_ids, prefix_bare) {
                         let bare = name.rsplit('.').next().unwrap_or(name);
-                        if let Some(pos) = outer_schema.get_column_position(bare) {
-                            if let Some(v) = outer_row.get(pos) {
-                                return Expr::Literal(v.clone());
-                            }
+                        // The qualified name first (the outer source may be a
+                        // join with a column of that bare name on both sides),
+                        // then the bare one (a single table's schema).
+                        let pos = outer_schema
+                            .get_column_position(name)
+                            .or_else(|| outer_schema.get_column_position(bare));
+                        if let Some(v) = pos.and_then(|p| outer_row.get(p)) {
+                            return Expr::Literal(v.clone());
                         }
                     }
                 }
                 expr.clone()
             }
             Expr::Subquery(sub) => {
-                // Recursively bind outer refs inside the subquery's WHERE,
-                // scoped so the subquery's OWN table refs stay inner.
+                // Recursively bind outer refs inside the subquery, scoped so
+                // the subquery's OWN table refs stay inner.
                 let mut bound = sub.clone();
-                let scope = Self::subquery_table_id(sub);
-                if let Some(wc) = &bound.where_clause {
-                    bound.where_clause = Some(Self::bind_outer_columns_scoped(
-                        wc,
-                        outer_row,
-                        outer_schema,
-                        scope.as_deref(),
-                    ));
-                }
+                Self::bind_outer_in_select(&mut bound, outer_row, outer_schema);
                 Expr::Subquery(bound)
             }
             Expr::Exists(stmt) => {
                 // Same outer-ref binding for EXISTS subqueries.
                 let mut bound = stmt.as_ref().clone();
-                if let crate::sql::ast::Statement::Select {
-                    stmt: ref mut s, ..
-                } = bound
-                {
-                    let scope = Self::subquery_table_id(s);
-                    if let Some(wc) = &s.where_clause {
-                        let w = wc.clone();
-                        s.where_clause = Some(Self::bind_outer_columns_scoped(
-                            &w,
-                            outer_row,
-                            outer_schema,
-                            scope.as_deref(),
-                        ));
-                    }
-                }
+                Self::bind_outer_in_statement(&mut bound, outer_row, outer_schema);
                 Expr::Exists(Box::new(bound))
             }
-            // NOT EXISTS (and any unary wrapper) must bind its inner
-            // subquery too — without this the unbound correlated EXISTS
-            // errored per row and NOT EXISTS silently matched nothing.
-            Expr::UnaryOp { op, expr } => Expr::UnaryOp {
-                op: op.clone(),
-                expr: Box::new(Self::bind_outer_columns_scoped(
-                    expr,
-                    outer_row,
-                    outer_schema,
-                    inner_id,
-                )),
-            },
-            Expr::BinaryOp { left, op, right } => Expr::BinaryOp {
-                left: Box::new(Self::bind_outer_columns_scoped(
-                    left,
-                    outer_row,
-                    outer_schema,
-                    inner_id,
-                )),
-                op: op.clone(),
-                right: Box::new(Self::bind_outer_columns_scoped(
-                    right,
-                    outer_row,
-                    outer_schema,
-                    inner_id,
-                )),
-            },
-            Expr::FunctionCall {
-                name,
-                args,
-                distinct,
-            } => Expr::FunctionCall {
-                name: name.clone(),
-                args: args
-                    .iter()
-                    .map(|a| Self::bind_outer_columns_scoped(a, outer_row, outer_schema, inner_id))
-                    .collect(),
-                distinct: *distinct,
-            },
-            _ => expr.clone(),
+            other => {
+                // NOT EXISTS (and any other compound node — BETWEEN, IN,
+                // LIKE, CASE, IS NULL, …) must bind its inner subquery and
+                // outer columns too: without this the unbound correlated
+                // EXISTS errored per row and NOT EXISTS silently matched
+                // nothing.
+                let mut out = other.clone();
+                for_each_child_mut(&mut out, &mut |c| {
+                    *c = Self::bind_outer_columns_scoped(c, outer_row, outer_schema, own_ids)
+                });
+                out
+            }
         }
     }
 
-    /// The FROM table/alias of a (sub)query — columns prefixed with this id
-    /// are INNER references (see bind_outer_columns_scoped).
-    fn subquery_table_id(sub: &crate::sql::ast::SelectStmt) -> Option<String> {
-        match sub.from.as_ref() {
-            Some(TableRef::Table { name, alias }) => {
-                Some(alias.clone().unwrap_or_else(|| name.clone()))
+    /// 🔴 0.18.9: outer references in every clause of a (sub)query — the
+    /// `SELECT` list, `WHERE`, `HAVING`, `ORDER BY`. Columns qualified with
+    /// the subquery's own FROM table/alias are inner references and stay.
+    fn bind_outer_in_select(
+        stmt: &mut crate::sql::ast::SelectStmt,
+        outer_row: &[Value],
+        outer_schema: &TableSchema,
+    ) {
+        let own = Self::from_table_ids(stmt.from.as_ref());
+        let bind = |e: &Expr| Self::bind_outer_columns_scoped(e, outer_row, outer_schema, &own);
+        for col in &mut stmt.columns {
+            if let crate::sql::ast::SelectColumn::Expr(e, _) = col {
+                *e = bind(e);
             }
-            _ => None,
+        }
+        if let Some(wc) = &mut stmt.where_clause {
+            let w = bind(wc);
+            *wc = w;
+        }
+        if let Some(h) = &mut stmt.having {
+            *h = bind(h);
+        }
+        for oe in stmt.order_by.iter_mut().flatten() {
+            oe.expr = bind(&oe.expr);
+        }
+    }
+
+    /// [`Self::bind_outer_in_select`] for a `Statement`: a `SELECT`, or each
+    /// branch of a set operation.
+    fn bind_outer_in_statement(
+        stmt: &mut crate::sql::ast::Statement,
+        outer_row: &[Value],
+        outer_schema: &TableSchema,
+    ) {
+        use crate::sql::ast::Statement;
+        match stmt {
+            Statement::Select { stmt: s, .. } => {
+                Self::bind_outer_in_select(s, outer_row, outer_schema)
+            }
+            Statement::SetOp { left, right, .. } => {
+                Self::bind_outer_in_statement(left, outer_row, outer_schema);
+                Self::bind_outer_in_statement(right, outer_row, outer_schema);
+            }
+            _ => {}
         }
     }
 
@@ -20619,11 +21143,74 @@ impl QueryExecutor {
                     _ => Ok(Value::Null),
                 }
             }
+            // 🔴 0.18.9: a correlated `IN (SELECT …)` — the subquery runs per
+            // row, with the outer columns bound, and its first column is the
+            // set. The rules of an uncorrelated `IN` apply to it (an empty set,
+            // a NULL in the set, a NULL operand) — the same `InHashset` node.
+            Expr::In {
+                expr,
+                list,
+                negated,
+            } if list.len() == 1 && matches!(list[0], Expr::Subquery(_)) => {
+                let Expr::Subquery(sub) = &list[0] else {
+                    unreachable!("guarded above")
+                };
+                let operand = self.eval_correlated_expr(expr, row, schema)?;
+                let result = self.execute_select_internal(sub)?;
+                let QueryResult::Select { rows, .. } = result else {
+                    return Err(MoteDBError::Query(
+                        "Subquery must return SELECT result".into(),
+                    ));
+                };
+                let mut set: std::collections::HashSet<Value> = std::collections::HashSet::new();
+                let mut has_null = false;
+                for r in &rows {
+                    match r.first() {
+                        Some(Value::Null) | None => has_null = true,
+                        Some(v) => {
+                            set.insert(v.clone());
+                        }
+                    }
+                }
+                self.eval_projected_expr(
+                    &Expr::InHashset {
+                        expr: Box::new(Expr::Literal(operand)),
+                        set,
+                        negated: *negated,
+                        has_null,
+                    },
+                    row,
+                    schema,
+                )
+            }
             Expr::BinaryOp { left, op, right } => {
                 let l = self.eval_correlated_expr(left, row, schema)?;
                 let r = self.eval_correlated_expr(right, row, schema)?;
                 let evaluator = crate::sql::evaluator::ExprEvaluator::with_db(self.db.clone());
                 evaluator.eval_binary_op(op, l, r)
+            }
+            // 🔴 0.18.9: a function over a correlated subquery — `COALESCE((SELECT
+            // … WHERE … = outer.k), -1)`, `ABS((SELECT …))`: each argument on
+            // its own, then the function on the values. The positional evaluator
+            // the arm below falls back to runs no subquery.
+            Expr::FunctionCall {
+                name,
+                args,
+                distinct,
+            } => {
+                let mut values = Vec::with_capacity(args.len());
+                for a in args {
+                    values.push(Expr::Literal(self.eval_correlated_expr(a, row, schema)?));
+                }
+                self.eval_projected_expr(
+                    &Expr::FunctionCall {
+                        name: name.clone(),
+                        args: values,
+                        distinct: *distinct,
+                    },
+                    row,
+                    schema,
+                )
             }
             _ => {
                 // Non-subquery expr (Column, Literal, …): eval against row data.
@@ -21822,7 +22409,7 @@ impl QueryExecutor {
             // here collapses the subqueries to Literals so eval_expr_on_row
             // can compare against the resolved value.
             let resolved_where = self
-                .materialize_subqueries_checked(where_clause, Some(schema))
+                .materialize_subqueries_checked(where_clause)
                 .unwrap_or_else(|_| where_clause.clone());
             let where_clause = &resolved_where;
             // 🔥 编译一次（列位置预解析）—— 每行做 get_column_position 字符串
@@ -23229,9 +23816,29 @@ impl QueryExecutor {
                                 }
                             }
                             SelectColumn::Expr(expr, _) => {
+                                // 🔴 0.18.9: a subquery that stayed in the item (a
+                                // correlated one) runs per row, the outer columns
+                                // bound to this row's values — the same as on the
+                                // single-table paths. Here (the JOIN path, a
+                                // derived table) it reached an evaluator that runs
+                                // no subquery: the statement failed.
+                                if Self::expr_contains_subquery(expr) {
+                                    let pos: Vec<Value> = schema
+                                        .columns
+                                        .iter()
+                                        .map(|c| row.get(&c.name).cloned().unwrap_or(Value::Null))
+                                        .collect();
+                                    let bound = Self::bind_outer_columns(expr, &pos, schema);
+                                    return self.eval_correlated_expr(&bound, &pos, schema);
+                                }
                                 match self.eval_with_materialized(expr, row) {
                                     Ok(v) => Ok(v),
                                     Err(e) if Self::is_ambiguous_column_error(&e) => Err(e),
+                                    // 🔴 0.18.9: an error inside a subquery of the
+                                    // expression — a column that does not exist, a
+                                    // scalar subquery with several rows — is not a
+                                    // NULL: it came out as one, on every row.
+                                    Err(e) if Self::expr_contains_subquery(expr) => Err(e),
                                     Err(_) => Ok(Value::Null),
                                 }
                             }
@@ -23291,8 +23898,14 @@ impl QueryExecutor {
         // inner columns (b.k = a.k → b.k = b.k, always true) — `WHERE (SELECT
         // COUNT(*) …) > 0` matched every row (round-6 probe).
         let where_clause = stmt.where_clause.as_ref().unwrap();
-        let where_expr = self.materialize_subqueries_checked(where_clause, Some(&schema))?;
+        let where_expr = self.materialize_subqueries_checked(where_clause)?;
 
+        // 🔴 0.18.9: a subquery that stayed in the WHERE (a correlated one) is
+        // executed per row by the paths below — this one cannot, and evaluated
+        // `k IN (SELECT … WHERE … = t1.k)` to "no row".
+        if Self::expr_contains_subquery(&where_expr) {
+            return Ok(None);
+        }
         // Check positional evaluation ability
         if !Self::can_eval_positional(&where_expr) {
             return Ok(None);
@@ -24049,7 +24662,7 @@ impl QueryExecutor {
                                 let _ = self.db.txn_coordinator.record_write_delta(
                                     tid,
                                     self.storage_update_delta(
-                                        &schema,
+                                        schema,
                                         &stmt.table,
                                         rid,
                                         &existing_row,
@@ -24631,7 +25244,7 @@ impl QueryExecutor {
         // `materialize_subqueries` 会把它们当不相关的执行 —— 外层列绑不上。
         let resolved_where = if let Some(ref wc) = stmt.where_clause {
             if Self::expr_contains_subquery(wc) {
-                Some(self.materialize_subqueries_checked(wc, Some(&schema))?)
+                Some(self.materialize_subqueries_checked(wc)?)
             } else {
                 stmt.where_clause.clone()
             }
@@ -24645,7 +25258,7 @@ impl QueryExecutor {
             Vec::with_capacity(stmt.assignments.len());
         for (col_name, expr) in &stmt.assignments {
             if Self::expr_contains_subquery(expr) {
-                let materialized = self.materialize_subqueries_checked(expr, Some(&schema))?;
+                let materialized = self.materialize_subqueries_checked(expr)?;
                 resolved_assignments.push((col_name.clone(), materialized));
             } else {
                 resolved_assignments.push((col_name.clone(), expr.clone()));
@@ -24696,7 +25309,7 @@ impl QueryExecutor {
                             if ids.contains(rid) {
                                 continue; // re-checked by the loop anyway
                             }
-                            if match self.subquery_where_matches(wc, new_row, &schema) {
+                            if match self.subquery_where_matches(wc, new_row, &schema)? {
                                 Some(b) => b,
                                 None => Self::compiled_or_eval_row(Some(cw), wc, new_row, &schema),
                             } {
@@ -24746,7 +25359,7 @@ impl QueryExecutor {
 
             // WHERE filter using positional evaluation (no HashMap)
             let should_update = if let Some(ref where_clause) = resolved_where {
-                match self.subquery_where_matches(where_clause, &row, &schema) {
+                match self.subquery_where_matches(where_clause, &row, &schema)? {
                     Some(b) => b,
                     None => Self::compiled_or_eval_row(
                         compiled_where.as_ref(),
@@ -24847,7 +25460,7 @@ impl QueryExecutor {
         for (ws_row_id, ws_row) in &txn_rows {
             let row = ws_row.clone();
             let should_update = if let Some(ref where_clause) = resolved_where {
-                match self.subquery_where_matches(where_clause, &row, &schema) {
+                match self.subquery_where_matches(where_clause, &row, &schema)? {
                     Some(b) => b,
                     None => Self::compiled_or_eval_row(
                         compiled_where.as_ref(),
@@ -24933,7 +25546,7 @@ impl QueryExecutor {
             if Self::expr_contains_subquery(wc) {
                 DeleteStmt {
                     table: stmt.table.clone(),
-                    where_clause: Some(self.materialize_subqueries_checked(wc, Some(&schema))?),
+                    where_clause: Some(self.materialize_subqueries_checked(wc)?),
                 }
             } else {
                 stmt
@@ -25086,7 +25699,7 @@ impl QueryExecutor {
                                     continue; // re-checked by the loop anyway
                                 }
                                 let sql_row = row_to_sql_row(new_row, &schema)?;
-                                let m = match self.subquery_where_matches(wc, new_row, &schema) {
+                                let m = match self.subquery_where_matches(wc, new_row, &schema)? {
                                     Some(b) => b,
                                     None => self
                                         .evaluator
@@ -25144,7 +25757,7 @@ impl QueryExecutor {
 
             // Filter rows (WHERE clause)
             let should_delete = if let Some(ref where_clause) = stmt.where_clause {
-                match self.subquery_where_matches(where_clause, &row, &schema) {
+                match self.subquery_where_matches(where_clause, &row, &schema)? {
                     Some(b) => b,
                     None => self
                         .evaluator
@@ -25199,7 +25812,7 @@ impl QueryExecutor {
         for (ws_row_id, ws_row) in &txn_rows {
             let sql_row = row_to_sql_row(ws_row, &schema)?;
             let should_delete = if let Some(ref where_clause) = stmt.where_clause {
-                match self.subquery_where_matches(where_clause, ws_row, &schema) {
+                match self.subquery_where_matches(where_clause, ws_row, &schema)? {
                     Some(b) => b,
                     None => self
                         .evaluator
@@ -25642,7 +26255,7 @@ impl QueryExecutor {
                         if target_rid != ws_row_id
                             && self
                                 .db
-                                .get_table_row(&table, target_rid)
+                                .get_table_row(table, target_rid)
                                 .ok()
                                 .flatten()
                                 .is_some()
@@ -25654,7 +26267,7 @@ impl QueryExecutor {
                             )));
                         }
                         // ... and other buffered rows in this txn.
-                        let ws_now = self.txn_write_set_rows(&table);
+                        let ws_now = self.txn_write_set_rows(table);
                         for (other_rid, other_row) in &ws_now {
                             if other_rid != &ws_row_id
                                 && other_row.get(pos) == Some(&Value::Integer(*new_pk))
@@ -25674,19 +26287,13 @@ impl QueryExecutor {
                         relocated = self
                             .db
                             .txn_coordinator
-                            .relocate_write_set_row(
-                                tid,
-                                &table,
-                                ws_row_id,
-                                new_rid,
-                                new_row.clone(),
-                            )
+                            .relocate_write_set_row(tid, table, ws_row_id, new_rid, new_row.clone())
                             .unwrap_or(false);
                         // 🔴 0.18.8: the table's counter passes the new key
                         // (see `advance_auto_increment_past`).
                         if relocated && schema.is_primary_key_auto_increment() {
                             self.db
-                                .advance_auto_increment_past(&table, schema, new_rid as i64);
+                                .advance_auto_increment_past(table, schema, new_rid as i64);
                         }
                     }
                 }
@@ -25707,7 +26314,7 @@ impl QueryExecutor {
                 let _ = self
                     .db
                     .txn_coordinator
-                    .update_write_set_row(tid, &table, ws_row_id, new_row);
+                    .update_write_set_row(tid, table, ws_row_id, new_row);
             }
         }
         Ok(())
@@ -25848,7 +26455,7 @@ impl QueryExecutor {
                 let tid = self.current_txn_id().expect("in_txn");
                 let _ = self.db.txn_coordinator.record_write_delta(
                     tid,
-                    self.storage_update_delta(&schema, &stmt.table, row_id, &row, &new_row),
+                    self.storage_update_delta(schema, &stmt.table, row_id, &row, &new_row),
                 );
                 self.db.update_row_in_table_with_schema(
                     &stmt.table,
@@ -26051,7 +26658,7 @@ impl QueryExecutor {
                 if !updated {
                     let _ = self.db.txn_coordinator.record_write_delta(
                         tid,
-                        self.storage_update_delta(&schema, &stmt.table, row_id, &row, &new_row),
+                        self.storage_update_delta(schema, &stmt.table, row_id, &row, &new_row),
                     );
                 }
             }
@@ -28820,6 +29427,24 @@ impl QueryExecutor {
                 false
             }
             Err(_) => false,
+        }
+    }
+
+    /// [`Self::where_row_passes`] for the evaluation of a correlated subquery:
+    /// every error is the query's — there is no error of that evaluation that
+    /// means "this row does not match".
+    fn where_row_passes_strict(
+        passes: Result<bool>,
+        data_error: &mut Option<StorageError>,
+    ) -> bool {
+        match passes {
+            Ok(b) => b,
+            Err(e) => {
+                if data_error.is_none() {
+                    *data_error = Some(e);
+                }
+                false
+            }
         }
     }
 

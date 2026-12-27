@@ -702,6 +702,13 @@ pub enum WindowFunc {
     },
     /// FIRST_VALUE(expr) — first row of the partition (in window order)
     FirstValue { expr: Box<Expr> },
+
+    /// `NTILE(n)`: the rows of the partition, in window order, go into `n`
+    /// buckets as equal as possible — the first `rows % n` buckets get one
+    /// more row. A frame does not apply to it.
+    Ntile {
+        buckets: usize, // >= 1
+    },
     /// LAST_VALUE(expr) — last row of the partition (in window order)
     LastValue { expr: Box<Expr> },
     /// Aggregate as a window function: SUM/COUNT/AVG/MIN/MAX over the frame.

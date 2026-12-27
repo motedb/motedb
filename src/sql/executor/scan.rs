@@ -817,7 +817,7 @@ impl QueryExecutor {
         let where_clause = match &stmt.where_clause {
             Some(wc) => {
                 let resolved = self
-                    .materialize_subqueries_checked(wc, Some(schema))
+                    .materialize_subqueries_checked(wc)
                     .unwrap_or_else(|_| wc.clone());
                 resolved.into()
             }
@@ -2253,8 +2253,16 @@ impl QueryExecutor {
                                 // references with current row values, then execute.
                                 if Self::expr_contains_subquery(e) {
                                     let bound = Self::bind_outer_columns(e, &full, schema);
-                                    self.eval_correlated_expr(&bound, &full, schema)
-                                        .unwrap_or(Value::Null)
+                                    // 🔴 0.18.9: an error inside the subquery is the
+                                    // statement's — a scalar subquery with several rows
+                                    // came out as NULL here.
+                                    match self.eval_correlated_expr(&bound, &full, schema) {
+                                        Ok(v) => v,
+                                        Err(err) => {
+                                            eval_err = Some(err);
+                                            break;
+                                        }
+                                    }
                                 } else {
                                     // 🔴 求值出错（除零、类型错误、列不存在）必须上浮;
                                     // 此前只有除零上浮，其余一律掩成 NULL ——
@@ -2428,10 +2436,9 @@ impl QueryExecutor {
             if let Some(ref wc) = where_clause {
                 let v = if where_has_subquery {
                     let bound = Self::bind_outer_columns(wc, &row, schema);
-                    match self.eval_correlated_expr(&bound, &row, schema) {
-                        Ok(v) => v,
-                        Err(_) => continue,
-                    }
+                    // 🔴 0.18.9: an error inside the subquery fails the statement
+                    // — it selected no row.
+                    self.eval_correlated_expr(&bound, &row, schema)?
                 } else {
                     // 求值出错（除零、类型错误、列不存在）照常返回错误，与
                     // 非事务的全扫描路径一致

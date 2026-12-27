@@ -647,6 +647,30 @@ impl Parser {
             "ROW_NUMBER" => crate::sql::ast::WindowFunc::RowNumber,
             "RANK" => crate::sql::ast::WindowFunc::Rank,
             "DENSE_RANK" => crate::sql::ast::WindowFunc::DenseRank,
+            // 🔴 0.18.9: listed in README since the window functions arrived,
+            // refused as unsupported until now.
+            "NTILE" => {
+                if args.len() != 1 {
+                    return Err(self.error("NTILE requires exactly 1 argument"));
+                }
+                // the number of buckets: an integer literal, at least 1 (a
+                // whole number written as a float is the number, as in SQLite)
+                let buckets = match &args[0] {
+                    Expr::Literal(Value::Integer(n)) if *n >= 1 => Some(*n as usize),
+                    Expr::Literal(Value::Float(f)) if *f >= 1.0 && f.is_finite() => {
+                        Some(*f as usize)
+                    }
+                    Expr::Literal(_) => {
+                        return Err(self.error("NTILE requires a positive integer argument"));
+                    }
+                    _ => {
+                        return Err(self.error("NTILE argument must be an integer literal"));
+                    }
+                };
+                crate::sql::ast::WindowFunc::Ntile {
+                    buckets: buckets.unwrap_or(1),
+                }
+            }
             // 🔑 LAG(expr [, offset [, default]]) — offset defaults to 1,
             // default defaults to NULL. LEAD is the mirror (next row).
             "LAG" | "LEAD" => {
@@ -700,7 +724,7 @@ impl Parser {
                 }
             }
             other => return Err(self.error(&format!(
-                "Unsupported window function '{}' (supported: ROW_NUMBER, RANK, DENSE_RANK, LAG, LEAD, FIRST_VALUE, LAST_VALUE, SUM, COUNT, AVG, MIN, MAX)", other
+                "Unsupported window function '{}' (supported: ROW_NUMBER, RANK, DENSE_RANK, NTILE, LAG, LEAD, FIRST_VALUE, LAST_VALUE, SUM, COUNT, AVG, MIN, MAX)", other
             ))),
         };
         self.expect(TokenType::Over)?;
@@ -714,8 +738,23 @@ impl Parser {
             let mut cols = Vec::new();
             loop {
                 if let TokenType::Identifier(col) = self.current().token_type.clone() {
-                    cols.push(col);
                     self.advance();
+                    // 🔴 0.18.9: `t.col` / `alias.col` — a column name with its
+                    // table. `PARTITION BY t.g` did not parse ("Expected
+                    // RParen"); only a bare name did.
+                    let col = if matches!(self.current().token_type, TokenType::Dot) {
+                        self.advance();
+                        match self.current().token_type.clone() {
+                            TokenType::Identifier(c) => {
+                                self.advance();
+                                format!("{col}.{c}")
+                            }
+                            _ => return Err(self.error("Expected column name after '.'")),
+                        }
+                    } else {
+                        col
+                    };
+                    cols.push(col);
                     if matches!(self.current().token_type, TokenType::Comma) {
                         self.advance();
                     } else {

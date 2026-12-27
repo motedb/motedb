@@ -501,10 +501,14 @@ fn outer_joins_with_a_condition_on_both_sides() {
             &db,
             &format!("SELECT a.id, b.id FROM a {join} b ON a.k = b.k AND a.v > b.v"),
         );
-        assert!(
-            text.contains("hash join a.k = b.k, then ON on each matched pair"),
-            "{join}: {text}"
-        );
+        // 🚀 0.18.9: LEFT / RIGHT JOIN take the two-table positional path
+        // (`tests/test_outer_join_fast_path.rs`); FULL JOIN the general one.
+        let wanted = if join == "FULL JOIN" {
+            "hash join a.k = b.k, then ON on each matched pair"
+        } else {
+            "outer equi join a.k = b.k, simple projection"
+        };
+        assert!(text.contains(wanted), "{join}: {text}");
     }
 }
 
