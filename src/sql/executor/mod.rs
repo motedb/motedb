@@ -1465,9 +1465,15 @@ impl StreamingQueryResult {
                         })
                         .is_some_and(|idx| select_item_is_distance(items, idx))
                 });
-            let key = match order_by_projected_index(&clause.expr, columns).or_else(|| {
-                select_items.and_then(|items| order_by_select_item_index(&clause.expr, items))
-            }) {
+            let key = match order_by_projected_index(&clause.expr, columns)
+                .or_else(|| {
+                    select_items.and_then(|items| order_by_select_item_index(&clause.expr, items))
+                })
+                .or_else(|| {
+                    select_items
+                        .and_then(|items| same_expression_item_index(&clause.expr, items))
+                        .filter(|&idx| idx < columns.len())
+                }) {
                 Some(idx) => OrderByKey::Col(idx),
                 None => {
                     // Build a SqlRow per row (columns → values) and evaluate.
@@ -1667,6 +1673,26 @@ fn order_by_projected_index(expr: &Expr, columns: &[String]) -> Option<usize> {
         }
         _ => None,
     }
+}
+
+/// 🔴 0.18.9: the output column of the SELECT item whose expression is `expr`
+/// itself — `SELECT DISTINCT g % 3, id … ORDER BY g % 3`. The item goes by
+/// `expr_0` in the output, so the sort on the output rows could not find the
+/// key by name and found no value to evaluate either: every key was NULL and
+/// the rows came out unsorted (`NULLS FIRST` / `LAST` takes that sort).
+/// `None` when no item is that expression, or when a `*` before it makes the
+/// item's position in the list say nothing about its output column.
+fn same_expression_item_index(expr: &Expr, items: &[SelectColumn]) -> Option<usize> {
+    let key = format!("{expr:?}");
+    let mut col = 0usize;
+    for item in items {
+        match item {
+            SelectColumn::Star | SelectColumn::QualifiedStar(_) => return None,
+            SelectColumn::Expr(e, _) if format!("{e:?}") == key => return Some(col),
+            _ => col += 1,
+        }
+    }
+    None
 }
 
 /// `ORDER BY t.col` 这类限定名按 SELECT 列表的书写形式定位输出列（`SELECT
@@ -7997,6 +8023,19 @@ impl QueryExecutor {
             let mut inner_stmt = stmt.clone();
             let off = inner_stmt.offset.take();
             let lim = inner_stmt.limit.take();
+            // 🔴 0.18.9: with DISTINCT the inner statement runs without it and
+            // the sort keys are carried like any other. They used to be left
+            // out (`carry_unselected_order_keys` returned nothing for a
+            // DISTINCT statement): a key that is not an output column and not
+            // an expression the list carries — `SELECT DISTINCT g % 3, id …
+            // ORDER BY g % 3 + 0 NULLS LAST, id` — was NULL on every row, and
+            // the rows came out unsorted. The duplicates are dropped after the
+            // sort, on the output columns alone, as the sort-then-DISTINCT of
+            // the other paths does — in sorted order, the first row of each.
+            let distinct = inner_stmt.distinct;
+            if distinct {
+                inner_stmt.distinct = false;
+            }
             // 🔴 0.18.8: the sort below sees the output columns only. A key the
             // SELECT list does not carry — `ORDER BY a ASC NULLS LAST, id` with
             // `a` not selected — was NULL on every row, and the rows were
@@ -8026,6 +8065,11 @@ impl QueryExecutor {
             // The columns `carry_unselected_order_keys` appended — a key that
             // points at an item the list had already added none.
             let hidden = inner_stmt.columns.len() - stmt.columns.len();
+            if distinct {
+                let width = cols.len() - hidden;
+                let mut seen = std::collections::HashSet::new();
+                rows.retain(|r| seen.insert(r[..width].to_vec()));
+            }
             strip_hidden_columns(&mut cols, &mut rows, hidden);
             if let Some(off) = off {
                 let off = off.min(rows.len());
@@ -12759,16 +12803,14 @@ impl QueryExecutor {
             _ => Ok(Value::Null),
         }
     }
+    /// `%` on a positional row — the evaluator's one definition of it
+    /// (`ExprEvaluator::modulo`). 🔴 0.18.9: a float operand used to give
+    /// NULL here, while the row evaluator raised a type error for it.
     fn positional_mod(l: &Value, r: &Value) -> Result<Value> {
-        match (l, r) {
-            (Value::Integer(a), Value::Integer(b)) => {
-                if *b == 0 {
-                    return Err(MoteDBError::DivisionByZero);
-                }
-                Ok(Value::Integer(a.checked_rem(*b).unwrap_or(0)))
-            }
-            _ => Ok(Value::Null),
+        if matches!(l, Value::Null) || matches!(r, Value::Null) {
+            return Ok(Value::Null);
         }
+        ExprEvaluator::modulo(l.clone(), r.clone())
     }
 
     /// 🔑 String concatenation `||` for the positional path (eval_expr_on_row).
@@ -13063,6 +13105,10 @@ impl QueryExecutor {
                     Value::Text(s) => s,
                     _ => return Ok(Value::Null),
                 };
+                // an empty `from` leaves the text as it is (see the evaluator)
+                if from.is_empty() {
+                    return Ok(Value::Text(text));
+                }
                 Ok(Value::text(text.replace(from.as_str(), to.as_str())))
             }
             "sign" => {
@@ -17961,7 +18007,9 @@ impl QueryExecutor {
         // 排序产生的行置换 (排序后位置 → 原始索引); 未排序时为 None
         let mut permutation: Option<Vec<usize>> = None;
         if let Some(ref order_by) = stmt.order_by {
-            // Build alias map: alias -> projected column index
+            // Build alias map: alias -> projected column index. Two items
+            // under one alias (`SELECT g AS a, h AS a … ORDER BY a`) name the
+            // first of them, as SQLite does (🔴 0.18.9: it was the last).
             let mut alias_map = std::collections::HashMap::new();
             for (idx, col_spec) in stmt.columns.iter().enumerate() {
                 let alias = match col_spec {
@@ -17970,7 +18018,7 @@ impl QueryExecutor {
                     _ => None,
                 };
                 if let Some(alias) = alias {
-                    alias_map.insert(alias, idx);
+                    alias_map.entry(alias).or_insert(idx);
                 }
             }
             // 🔴 距离键（见 `distance_key_nulls_last`）: 直接写的距离表达式, 或者指着
@@ -18001,15 +18049,27 @@ impl QueryExecutor {
                 })
                 .collect();
 
+            // The rows an implicit aggregation is computed over — for an
+            // ORDER BY key that names an aggregate the SELECT list does not carry.
+            let agg_rows: Vec<&SqlRow> = if stmt.group_by.is_none() {
+                filtered_rows.iter().map(|(_, r)| r).collect()
+            } else {
+                Vec::new()
+            };
             // Create temporary rows with full data for sorting.
             // 🔑 携带原始索引: LATEST BY 在排序之后应用, 但 apply_latest_by
             // 按索引把 filtered_rows (原始顺序) 与投影行配对 — 排序置换后
             // 两者错位, 会把 A 行的分组键/timestamp 配到 B 行的投影值
             // (differential fuzz: LATEST BY sensor ORDER BY sensor 返回
             // 2 行 s2 + 0 行 s1)。置换记录让 filtered_rows 同步重排。
+            // 🔴 0.18.9: the implicit aggregation of an empty input is one row
+            // (`SELECT COUNT(*) FROM a JOIN b … WHERE <nothing matches> ORDER BY
+            // COUNT(*)`) with no source row behind it. Zipping the output with
+            // the source rows dropped it — the answer was no row at all.
+            let no_source = (0u64, SqlRow::new());
             let mut rows_with_keys: Vec<(Vec<Value>, Vec<Value>, usize)> = sorted_rows
                 .into_iter()
-                .zip(filtered_rows.iter())
+                .zip(filtered_rows.iter().chain(std::iter::repeat(&no_source)))
                 .enumerate()
                 .map(|(orig_idx, (proj_row, (_, full_row)))| {
                     // Compute sort keys
@@ -18093,6 +18153,16 @@ impl QueryExecutor {
                                 if idx < proj_row.len() {
                                     return Ok(proj_row[idx].clone());
                                 }
+                            }
+                            // 🔴 0.18.9: implicit aggregation (no GROUP BY) with
+                            // an ORDER BY key that names an aggregate the SELECT
+                            // list does not carry — `SELECT SUM(w) FROM a JOIN b …
+                            // ORDER BY COUNT(*)` — was evaluated against one input
+                            // row and failed with "Aggregate function COUNT not yet
+                            // implemented". The key is the aggregate over all the
+                            // rows; the result has but one row to sort.
+                            if stmt.group_by.is_none() && self.expr_has_aggregates(&order.expr) {
+                                return self.eval_aggregate_compound(&order.expr, agg_rows.as_slice());
                             }
                             // Grouped result + still-unresolved expression key:
                             // full_row is an arbitrary member row — a key
@@ -20265,33 +20335,50 @@ impl QueryExecutor {
                 };
                 result_row.push(col_value);
             }
+            // 🔴 0.18.9: HAVING applies to the implicit group of an empty
+            // input as well. `SELECT COUNT(*) FROM a JOIN b … WHERE <nothing
+            // matches> HAVING COUNT(*) > 0` came back with one row — this
+            // branch returned before the filter ran.
+            if let Some(having_expr) = having {
+                let passes = self.group_passes_having(
+                    having_expr,
+                    &column_names,
+                    &result_row,
+                    None,
+                    &empty_rows,
+                )?;
+                if !passes {
+                    return Ok((column_names, Vec::new()));
+                }
+            }
             result_rows.push(result_row);
             return Ok((column_names, result_rows));
         }
 
-        // First pass: determine column names
-        if !groups.is_empty() {
-            for (idx, col_spec) in columns.iter().enumerate() {
-                let col_name = match col_spec {
-                    SelectColumn::Column(name) => name.clone(),
-                    SelectColumn::ColumnWithAlias(_, alias) => alias.clone(),
-                    SelectColumn::Expr(_, Some(alias)) => alias.clone(),
-                    SelectColumn::Expr(_, None) => {
-                        Self::grouped_select_column_name(col_spec, idx, group_by_cols)
-                    }
-                    SelectColumn::QualifiedStar(_) => {
-                        return Err(MoteDBError::Query(
-                            "SELECT * not allowed with GROUP BY".to_string(),
-                        ));
-                    }
-                    SelectColumn::Star => {
-                        return Err(MoteDBError::Query(
-                            "SELECT * not allowed with GROUP BY".to_string(),
-                        ));
-                    }
-                };
-                column_names.push(col_name);
-            }
+        // The column names, whether or not a group is left: 🔴 0.18.9 — with
+        // no group (a WHERE that matches nothing, a HAVING that drops every
+        // group) the result came back with no column at all; a result of zero
+        // rows keeps its columns, as everywhere else.
+        for (idx, col_spec) in columns.iter().enumerate() {
+            let col_name = match col_spec {
+                SelectColumn::Column(name) => name.clone(),
+                SelectColumn::ColumnWithAlias(_, alias) => alias.clone(),
+                SelectColumn::Expr(_, Some(alias)) => alias.clone(),
+                SelectColumn::Expr(_, None) => {
+                    Self::grouped_select_column_name(col_spec, idx, group_by_cols)
+                }
+                SelectColumn::QualifiedStar(_) => {
+                    return Err(MoteDBError::Query(
+                        "SELECT * not allowed with GROUP BY".to_string(),
+                    ));
+                }
+                SelectColumn::Star => {
+                    return Err(MoteDBError::Query(
+                        "SELECT * not allowed with GROUP BY".to_string(),
+                    ));
+                }
+            };
+            column_names.push(col_name);
         }
 
         for (_group_key, group_rows) in groups {
@@ -20335,38 +20422,13 @@ impl QueryExecutor {
 
             // Apply HAVING filter
             if let Some(having_expr) = having {
-                // Create temporary row for HAVING evaluation
-                let mut temp_row = SqlRow::new();
-                for (i, name) in column_names.iter().enumerate() {
-                    temp_row.insert(name.clone(), result_row[i].clone());
-                }
-                // 🚨 Compute aggregates referenced in HAVING but NOT in the
-                // SELECT list (e.g. JOIN: `SELECT c.name, SUM(o.amt) AS total
-                // ... HAVING SUM(o.amt) > 100`). Without this, the evaluator's
-                // aggregate lookup fails → every group skipped (empty result).
-                for agg_expr in Self::collect_aggregate_calls(having_expr) {
-                    let key = Self::aggregate_expr_key(&agg_expr);
-                    if let std::collections::hash_map::Entry::Vacant(e) = temp_row.entry(key) {
-                        let val = self.eval_aggregate(&agg_expr, &group_rows)?;
-                        e.insert(val);
-                    }
-                }
-
-                // HAVING evaluation: propagate errors instead of silently
-                // treating them as "group doesn't pass" (which hides bugs).
-                let passes = match self
-                    .evaluator
-                    .eval(having_expr, &temp_row)
-                    .and_then(|val| self.to_bool(&val))
-                {
-                    Ok(b) => b,
-                    Err(e) => {
-                        warn_log!("[HAVING] evaluation error, skipping group: {}", e);
-                        continue;
-                    }
-                };
-
-                if !passes {
+                if !self.group_passes_having(
+                    having_expr,
+                    &column_names,
+                    &result_row,
+                    group_rows.first().copied(),
+                    &group_rows,
+                )? {
                     continue;
                 }
             }
@@ -20375,6 +20437,52 @@ impl QueryExecutor {
         }
 
         Ok((column_names, result_rows))
+    }
+
+    /// Whether one computed group passes the HAVING clause.
+    ///
+    /// `output` / `result_row` are the SELECT list's names and values;
+    /// `base` is the group's own row (its first member — the table columns a
+    /// HAVING may name: a GROUP BY key, `… GROUP BY ABS(h) HAVING ABS(h) >=
+    /// 0`, or a key column the SELECT list does not carry); `group_rows` are
+    /// the group's source rows, for the aggregates the HAVING names that the
+    /// SELECT list does not compute (empty for the implicit group of an empty
+    /// input). An evaluation error is returned, not taken for "the group does
+    /// not pass".
+    fn group_passes_having(
+        &self,
+        having_expr: &Expr,
+        output: &[String],
+        result_row: &[Value],
+        base: Option<&SqlRow>,
+        group_rows: &[&SqlRow],
+    ) -> Result<bool> {
+        // The output names go over the base row's keys: a name that is both
+        // an output column and a table column is the output column.
+        let mut temp_row = match base {
+            Some(first) => first.clone(),
+            None => SqlRow::new(),
+        };
+        // The first of two output columns under one name is the one named.
+        let mut named = std::collections::HashSet::with_capacity(output.len());
+        for (i, name) in output.iter().enumerate() {
+            if named.insert(name.clone()) {
+                temp_row.insert(name.clone(), result_row[i].clone());
+            }
+        }
+        // 🚨 Compute aggregates referenced in HAVING but NOT in the SELECT
+        // list (e.g. JOIN: `SELECT c.name, SUM(o.amt) AS total ... HAVING
+        // SUM(o.amt) > 100`). Without this, the evaluator's aggregate lookup
+        // fails → every group skipped (empty result).
+        for agg_expr in Self::collect_aggregate_calls(having_expr) {
+            let key = Self::aggregate_expr_key(&agg_expr);
+            if let std::collections::hash_map::Entry::Vacant(e) = temp_row.entry(key) {
+                let val = self.eval_aggregate(&agg_expr, group_rows)?;
+                e.insert(val);
+            }
+        }
+        let val = self.evaluator.eval(having_expr, &temp_row)?;
+        self.to_bool(&val)
     }
 
     /// Evaluate aggregate function over a group of rows
@@ -22616,17 +22724,28 @@ impl QueryExecutor {
 
             // Apply HAVING filter
             if let Some(having_expr) = &stmt.having {
-                let mut temp_row = SqlRow::new();
+                // 🔴 0.18.9: the group's own row is the base. A key column the
+                // SELECT list does not carry (`SELECT MIN(h) … GROUP BY g
+                // HAVING g <= 10`) was looked up among the output names alone
+                // — not found, the group was taken for "does not pass", and
+                // the answer was no row at all.
+                let mut temp_row = match group_rows.first() {
+                    Some(first) => row_to_sql_row(first, schema)?,
+                    None => SqlRow::new(),
+                };
+                // the first of two output columns under one name is the one named
+                let mut named = std::collections::HashSet::with_capacity(column_names.len());
                 for (i, name) in column_names.iter().enumerate() {
-                    temp_row.insert(name.clone(), result_row[i].clone());
+                    if named.insert(name.clone()) {
+                        temp_row.insert(name.clone(), result_row[i].clone());
+                    }
                 }
-                // Also add aggregate values keyed by their SQL name (e.g., "SUM(amount)")
+                // Also add aggregate values keyed by their SQL name (e.g. "SUM(amount)")
                 // so the evaluator can look them up when evaluating HAVING expressions
                 for (i, (col_name, _, agg_info)) in select_col_info.iter().enumerate() {
                     if agg_info.is_some() && i < result_row.len() {
-                        let sql_name = col_name.clone();
                         temp_row
-                            .entry(sql_name)
+                            .entry(col_name.clone())
                             .or_insert_with(|| result_row[i].clone());
                     }
                 }
@@ -22635,7 +22754,7 @@ impl QueryExecutor {
                 // Without this, the evaluator's aggregate lookup fails → NotImplemented
                 // error → every group filtered out (silent wrong result: empty).
                 for agg_expr in Self::collect_aggregate_calls(having_expr) {
-                    // Build the lookup key the evaluator expects (e.g. "SUM(v)").
+                    // Build the lookup key the evaluator expects (e.g., "SUM(v)").
                     let key = Self::aggregate_expr_key(&agg_expr);
                     if let std::collections::hash_map::Entry::Vacant(e) = temp_row.entry(key) {
                         // Parse to AggregateInfo + compute via the positional path.
@@ -22645,12 +22764,10 @@ impl QueryExecutor {
                         }
                     }
                 }
-                let passes = self
-                    .evaluator
-                    .eval(having_expr, &temp_row)
-                    .and_then(|val| self.to_bool(&val))
-                    .unwrap_or(false);
-                if !passes {
+                // An evaluation error is the statement's, not "the group does
+                // not pass" (`unwrap_or(false)` dropped every group).
+                let val = self.evaluator.eval(having_expr, &temp_row)?;
+                if !self.to_bool(&val)? {
                     continue;
                 }
             }

@@ -1220,6 +1220,13 @@ impl QueryExecutor {
         if steps.is_empty() {
             return Ok(None); // 单表 COUNT 走既有快路径
         }
+        // 🔴 0.18.9: the alias of the item is the column's name. `SELECT
+        // COUNT(*) AS c FROM a, b` (and `… CROSS JOIN b`) came back as
+        // `COUNT(*)`: a derived table or CTE could not reference `c`.
+        let out_name = match stmt.columns.first() {
+            Some(SelectColumn::Expr(_, Some(alias))) => alias.clone(),
+            _ => Self::expr_to_column_name(agg_expr),
+        };
 
         // 表清单: (表名, 前缀, 限定谓词[(schema 位, op, 字面量)])
         type Pred = (usize, BinaryOperator, Value);
@@ -1315,7 +1322,7 @@ impl QueryExecutor {
                         .and_then(|v| self.to_bool(&v).ok())
                         .unwrap_or(false);
                     if !v {
-                        return Ok(zero(Self::expr_to_column_name(agg_expr)));
+                        return Ok(zero(out_name.clone()));
                     }
                     continue;
                 }
@@ -1375,7 +1382,7 @@ impl QueryExecutor {
                     .count() as u64
             };
             if n == 0 {
-                return Ok(zero(Self::expr_to_column_name(agg_expr)));
+                return Ok(zero(out_name.clone()));
             }
             product *= n as u128;
             if product > i64::MAX as u128 {
@@ -1384,7 +1391,7 @@ impl QueryExecutor {
             }
         }
         Ok(Some((
-            vec![Self::expr_to_column_name(agg_expr)],
+            vec![out_name],
             vec![vec![Value::Integer(product as i64)]],
         )))
     }

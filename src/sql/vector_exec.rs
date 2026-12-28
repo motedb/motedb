@@ -19,15 +19,12 @@ use crate::storage::colbatch::{ColData, ColumnBatch, ColumnVector, SelectionVec}
 use crate::types::{ColumnType, CompSum, TableSchema, Value};
 use crate::Result;
 
-/// 🔑 M6 起默认开启 (MOTE_VEC=off 显式关闭回到全旧路径): 事务回滚 undo
-/// 双写的发散窗口已被三重保守门完整掩蔽 — 事务内 decline / 任一段含墓碑
-/// decline / 多段 decline (合并 newest-wins 修正)。ACID 22/22 (vec on) +
-/// 深度差分 fuzz + bigtable 重开 0 发散背书。
-/// 🔑 M6: 默认开启。M1-M5 期间默认关闭是因为事务回滚的 undo 重插走双写
-/// (builder SST + 段缓冲), 段与 builder 可发散 — 但 vec 路径的三重保守门
-/// (事务内 decline / 任一段含墓碑 decline / 多段 decline + 合并 newest-wins
-/// 修正) 已把发散窗口完整掩蔽: ACID 审计 22/22 (vec on)、深度差分 fuzz
-/// (400 查询 × 4 seed)、bigtable 重开 0 发散全绿。
+/// 🔑 M6 起默认开启 (MOTE_VEC=off 显式关闭回到全旧路径)。M1-M5 期间默认关闭是因为
+/// 事务回滚的 undo 重插走双写 (builder SST + 段缓冲), 段与 builder 可能发散 —— 当时的
+/// 门是"事务内 decline / 任一段含墓碑 decline / 多段靠表级标记去重"。
+/// 🔴 0.18.9: 事务内仍然 decline; 墓碑与跨段版本不再 decline —— 每段的可见行按快照
+/// 里的版本算 (`ColSegmentStore::visible_rows_per_segment`), 与逐行路径的
+/// `KeyOrderCursor` 是同一个行集: 回滚后重插的行是更新的一个版本, 自然赢。
 /// 🔥 灭火开关: MOTE_VEC=off 一键回到全旧路径 (行为与 M5 之前完全一致)。
 pub fn vec_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -907,6 +904,14 @@ pub fn try_vec_no_group_aggregate(
     if specs.is_empty() {
         return Ok(None);
     }
+    // 🔴 0.18.9: `SELECT COUNT(*) FROM t` with nothing else is the row
+    // counter's — O(1) on the executor's count fast path, which every table
+    // state reaches. A scan, batch or not, is the wrong tool for it: with a
+    // tombstone in the table this path declined and the statement took 6 µs,
+    // on a clean table the scan here took 100 µs.
+    if stmt.where_clause.is_none() && specs.iter().all(|(_, s)| s.func == VecAggFunc::CountStar) {
+        return Ok(None);
+    }
     let mut pred = match &stmt.where_clause {
         Some(w) => match VecPred::compile(w, schema) {
             Some(p) => Some(p),
@@ -951,36 +956,29 @@ pub fn try_vec_no_group_aggregate(
 
     let _ = store.flush_buffer();
     let segments = store.segments_snapshot();
-    // 🔑 需要跨段 key 去重的条件: 有墓碑 ∨ 多段。UPDATE 的墓碑在段合并后
-    // 会消失 (合并保留最新版本、无 deleted 位), 但旧段仍残留同 key 旧版本
-    // — 只查墓碑会双计 (fuzz seed 18: GROUP BY id%5 多 6 行 = 恰好 6 个
-    // 被 UPDATE 的行)。纯插入多段 (row_id 唯一) 也走去重 — 正确性优先,
-    // 单段无墓碑 (checkpoint 合并后) 才走快路径。
-    // 🔑 去重条件精确化: 墓碑段在下方整体 decline; 多段纯插入 (row_id 唯一
-    // ⇒ key 唯一) 不再强制去重 — overlap_possible (UPDATE/DELETE 置位,
-    // 重开 2+ 段保守置位, 全量合并清除) 才是跨段重复键的判据。省掉
-    // keys 加载 + HashSet (~3ms/100K 行)。
-    let mut needs_dedup = store.may_have_duplicate_keys();
-    let mut seen_keys: std::collections::HashSet<u64> = std::collections::HashSet::new();
-    // 🔒 post-snapshot recheck (round-8): the pre-check above races a
-    // concurrent note_overlap+append+auto-flush — the snapshot taken between
-    // contains overlapping segments while the flag was still false → SUM/
-    // COUNT double-counted every duplicated row (measured 3000→6000). The
-    // flag only turns false→true until a full merge, so re-checking after
-    // the snapshot closes the window.
-    needs_dedup |= store.may_have_duplicate_keys();
-    // 🔑 M1 保守门: 任一段含墓碑 → decline。已提交 DELETE 的段状态一致
-    // (本路径可正确处理), 但 事务回滚 的 undo 重插走 insert_row_to_table
-    // 双写 (builder SST + 段), 段与 builder 可能发散 (ryw_delete 回滚后
-    // COUNT 少 1, ACID 审计抓出) — M2 统一可见性后放开。
-    if segments.iter().any(|s| s.has_any_deleted()) {
+    // 🔴 0.18.9: which rows of each segment are visible (the newest version
+    // of a key, tombstones skipped) is read off the snapshot itself. The old
+    // gates — decline on any tombstone, dedup keyed on a table-wide flag a
+    // concurrent writer could still flip after the snapshot — sent every
+    // aggregate of a table with one deleted or updated row down the row path
+    // until the next full merge (1M rows: SUM 0.3 → 21 ms, GROUP BY 5 → 119
+    // ms), and the HashSet dedup cost ~30 ns/row when it did run.
+    let Some(mut live) = store.visible_rows_per_segment(&segments) else {
         return Ok(None);
-    }
+    };
 
     let mut accs: Vec<VecAcc> = specs.iter().map(|_| VecAcc::default()).collect();
-    for seg in segments.iter().rev() {
+    for (idx, seg) in segments.iter().enumerate().rev() {
         let n = seg.row_count;
         if n == 0 {
+            continue;
+        }
+        // 🔑 快路径: 整段可见 (纯插入、更新的段里没有这一段的 key) 时整段入选。
+        let vis: Vec<u32> = match live[idx].take() {
+            Some(rows) => rows,
+            None => (0..n as u32).collect(),
+        };
+        if vis.is_empty() {
             continue;
         }
         let mut cols: Vec<std::sync::Arc<ColumnVector>> = Vec::with_capacity(needed.len());
@@ -991,31 +989,6 @@ pub fn try_vec_no_group_aggregate(
             cols.push(cv);
         }
         let batch = ColumnBatch::new_shared(cols);
-        // 🔑 快路径: 全段无墓碑 (纯插入 — row_id 唯一 ⇒ key 唯一) 时跳过
-        // key 去重 (100K keys 加载 + HashSet 曾给每查询加 ~3ms)。
-        // 有墓碑: 逆序 newest-wins (同 key 重复时新版本在下标大端)。
-        let vis: Vec<u32> = if !needs_dedup {
-            (0..n as u32).collect()
-        } else {
-            let keys = seg.keys();
-            let mut vis: Vec<u32> = Vec::with_capacity(n);
-            let mut i = n;
-            while i > 0 {
-                i -= 1;
-                if seg.is_row_deleted(i) {
-                    seen_keys.insert(keys[i]);
-                    continue;
-                }
-                if seen_keys.insert(keys[i]) {
-                    vis.push(i as u32);
-                }
-            }
-            vis.reverse();
-            vis
-        };
-        if vis.is_empty() {
-            continue;
-        }
         // 🔑 M1 morsel 并行 (大段): 去重/可见集已顺序算好, 行折叠按 chunk 分
         // rayon 线程, partial VecAcc 主线程 merge (MIN/MAX 比较可交换, 和走
         // CompSum::merge 保 Neumaier)。三种谓词形状 (无/AND 链/混合) 都在
@@ -1663,12 +1636,12 @@ pub fn try_vec_group_by(
 
     let _ = store.flush_buffer();
     let segments = store.segments_snapshot();
-    // 🔑 与 M1 相同的多段/墓碑保守门 (UPDATE 合并后墓碑消失但跨段同 key
-    // 残留 → 双计)。M2 直接 decline (M1 有去重机械, 这里表达式键场景
-    // post-checkpoint 单段是常态)。
-    if segments.iter().any(|s| s.has_any_deleted()) || store.may_have_duplicate_keys() {
+    // 🔴 0.18.9: 同 M1 —— 每段的可见行按快照里的版本算（`visible_rows_per_segment`）。
+    // 此前任一段含墓碑、或表上有过 UPDATE 就整体 decline: 删掉一行之后
+    // `GROUP BY` 从批路径跌到逐行路径, 直到下一次全量合并（100 万行 5 → 119 ms）。
+    let Some(mut live) = store.visible_rows_per_segment(&segments) else {
         return Ok(None);
-    }
+    };
 
     // 🔑 单整型键快路径: HashMap<i64> + 零 Value 构造; 键含 NULL/文本/浮点
     // 或多键 → 通用 Vec<Value> 路径。
@@ -1689,7 +1662,7 @@ pub fn try_vec_group_by(
     // 锁上互相踩踏 → 25× 回退)。
     let mut groups_1: HashMap<Value, Vec<VecAcc>> = HashMap::new();
     let mut groups_v: HashMap<Vec<Value>, Vec<VecAcc>> = HashMap::new();
-    for seg in &segments {
+    for (sidx, seg) in segments.iter().enumerate() {
         let n = seg.row_count;
         if n == 0 {
             continue;
@@ -1702,9 +1675,11 @@ pub fn try_vec_group_by(
             cols.push(cv);
         }
         let batch = ColumnBatch::new_shared(cols);
-        // 纯插入段 (无墓碑): 全行可见
-        let rows: Vec<u32> = match &pred {
-            Some(p) => {
+        // 整段可见的段照旧在全段上求谓词; 有墓碑 / 被更新的段先取可见行。
+        let rows: Vec<u32> = match (live[sidx].take(), &pred) {
+            (None, None) => (0..n as u32).collect(),
+            (Some(rows), None) => rows,
+            (None, Some(p)) => {
                 let mut chain: Vec<&VecPredLeaf> = Vec::new();
                 if p.as_and_chain(&mut chain) {
                     let mut sel = Vec::with_capacity(n);
@@ -1725,7 +1700,21 @@ pub fn try_vec_group_by(
                     p.eval_sel(&batch).into_inner()
                 }
             }
-            None => (0..n as u32).collect(),
+            (Some(rows), Some(p)) => {
+                let mut chain: Vec<&VecPredLeaf> = Vec::new();
+                if p.as_and_chain(&mut chain) {
+                    rows.into_iter()
+                        .filter(|&r| {
+                            chain
+                                .iter()
+                                .all(|l| leaf_tv_leaf(&batch.cols, l, r as usize) == TV::True)
+                        })
+                        .collect()
+                } else {
+                    let set: std::collections::HashSet<u32> = p.eval_sel(&batch).iter().collect();
+                    rows.into_iter().filter(|r| set.contains(r)).collect()
+                }
+            }
         };
         #[cfg(feature = "rayon")]
         if rows.len() >= PARALLEL_MORSEL_MIN_ROWS {
@@ -2102,6 +2091,15 @@ pub struct VecJoinGbOutcome {
 /// 进组累加器**, 不物化 joined 行 (旧路径每 joined 行一次 Vec<Value> clone —
 /// JOIN+GROUP BY @100K 16.7ms 的主成本)。SELECT 引用 build 侧非键列 /
 /// HAVING / 非 INNER → decline。
+/// The output name of a SELECT column item: its alias, else the bare column
+/// name (a JOIN names a column without its table prefix, as the row paths do).
+fn out_name(sc: &SelectColumn, bare: &str) -> String {
+    match sc {
+        SelectColumn::ColumnWithAlias(_, alias) => alias.clone(),
+        _ => bare.to_string(),
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 pub fn try_vec_equi_join_gb(
     build: (&Arc<ColSegmentStore>, &TableSchema, &str), // (store, schema, alias)
@@ -2177,7 +2175,10 @@ pub fn try_vec_equi_join_gb(
                             return Ok(None);
                         }
                         // JOIN 的约定: 列按列名输出、不带表前缀（同逐行路径）
-                        out_names.push(bare.to_string());
+                        // 🔴 0.18.9: under its alias when it has one — `SELECT
+                        // a.f AS c0, SUM(a.h) AS c26 … GROUP BY a.f` came back
+                        // as `f, c26`.
+                        out_names.push(out_name(sc, bare));
                         out_cols.push(Out::Key(key_exprs.len()));
                         key_exprs.push(KeyExpr::Col(pos));
                     }
@@ -2194,7 +2195,7 @@ pub fn try_vec_equi_join_gb(
                             return Ok(None);
                         }
                         bgroup_col = Some(bpos);
-                        out_names.push(bare.to_string());
+                        out_names.push(out_name(sc, bare));
                         out_cols.push(Out::BKey);
                     }
                 }
@@ -2271,11 +2272,22 @@ pub fn try_vec_equi_join_gb(
     if let Some(w) = &stmt.where_clause {
         match split_where_by_alias(w, balias, palias) {
             Some((be, pe)) => {
+                // 🔴 0.18.9: a side's predicate the compiler does not know — an
+                // `IN (…)`, a `LIKE`, a function — is not "no predicate". It
+                // was left out without a word: `… FROM a JOIN b ON … WHERE b.w
+                // IN (5, 3) GROUP BY a.h` answered with every group of the
+                // unfiltered join. The statement goes to the row path.
                 if let Some(e) = be {
                     bpred = VecPred::compile_with_alias(&e, bschema, Some(balias));
+                    if bpred.is_none() {
+                        return Ok(None);
+                    }
                 }
                 if let Some(e) = pe {
                     ppred = VecPred::compile_with_alias(&e, pschema, Some(palias));
+                    if ppred.is_none() {
+                        return Ok(None);
+                    }
                 }
             }
             None => return Ok(None),
@@ -2998,11 +3010,12 @@ pub fn try_vec_projection(
 
     let _ = store.flush_buffer();
     let segments = store.segments_snapshot();
-    // 🔑 与 M1 相同的保守门：任一段含墓碑 → decline（事务回滚 undo 双写
-    // 可能使段发散；DELETE 场景走旧路径）。
-    if segments.iter().any(|s| s.has_any_deleted()) {
+    // 🔴 0.18.9: 有墓碑、或被更新的段里只有可见行入选（见
+    // `ColSegmentStore::visible_rows_per_segment`）。此前任一段含墓碑就 decline,
+    // 删掉一行之后不带 ORDER BY 的 SELECT 都从批路径跌到逐行路径。
+    let Some(mut live) = store.visible_rows_per_segment(&segments) else {
         return Ok(None);
-    }
+    };
 
     // 投影: I64 批的 Timestamp/Date 列包回各自的 Value 变体。
     let build_row = |batch: &ColumnBatch, i: usize| -> Vec<Value> {
@@ -3100,7 +3113,18 @@ pub fn try_vec_projection(
             // 此前先把整段的谓词求完、收成命中表，然后才截断 —— `LIMIT 10`
             // 要付全段求值的代价。每行成本与命中表版相同（见 and_chain），
             // 无 LIMIT 的全扫描不因此变慢。
-            for r in 0..n as u32 {
+            // 整段可见时行号就是 0..n，不另建表。
+            let live_rows = live[seg_idx].take();
+            let at = |k: usize| -> Option<u32> {
+                match &live_rows {
+                    Some(v) => v.get(k).copied(),
+                    None if k < n => Some(k as u32),
+                    None => None,
+                }
+            };
+            let mut k = 0usize;
+            while let Some(r) = at(k) {
+                k += 1;
                 if rows_out.len() >= budget {
                     break 'outer;
                 }
@@ -3334,12 +3358,12 @@ pub fn try_vec_filter_topk(
 
     let _ = store.flush_buffer();
     let segments = store.segments_snapshot();
-    if segments.iter().any(|s| s.has_any_deleted()) {
+    // 🔴 0.18.9: 每段的可见行按快照里的版本算（`visible_rows_per_segment`）。
+    // 此前任一段含墓碑就 decline; 去重是"老的段先入集合"—— UPDATE 之后进前 k
+    // 行的是被更新行的旧版本 (`… ORDER BY v DESC LIMIT 3` 给出更新前的 v)。
+    let Some(mut live) = store.visible_rows_per_segment(&segments) else {
         return Ok(None);
-    }
-    // 🔑 同 M1: 纯插入多段 (无 overlap) 不去重 — key 唯一。
-    let need_dedup = store.may_have_duplicate_keys();
-    let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    };
 
     // (ord_key, seg_idx, row) — 全命中行入表，select_nth 取前 k。
     let mut entries: Vec<(u64, u32, u32)> = Vec::new();
@@ -3356,25 +3380,13 @@ pub fn try_vec_filter_topk(
             cols.push(cv);
         }
         let batch = ColumnBatch::new_shared(cols);
-        let vis: Vec<u32> = if !need_dedup {
-            (0..n)
-                .filter(|&i| !seg.is_row_deleted(i))
-                .map(|i| i as u32)
-                .collect()
-        } else {
-            let keys = seg.keys();
-            let mut v: Vec<u32> = Vec::with_capacity(n);
-            for i in (0..n).rev() {
-                if !seen.insert(keys[i]) {
-                    continue;
-                }
-                if seg.is_row_deleted(i) {
-                    continue;
-                }
-                v.push(i as u32);
-            }
-            v
+        let vis: Vec<u32> = match live[sidx].take() {
+            Some(rows) => rows,
+            None => (0..n as u32).collect(),
         };
+        if vis.is_empty() {
+            continue;
+        }
         // 🔑 M4 morsel 并行 (大段): 谓词过滤 + 有序键提取按 chunk 分 rayon
         // 线程, partial entries 主线程拼接; select_nth/物化仍顺序 (k 有界)。
         // 去重/可见集已顺序算好; 谓词是纯字面量 (雷#1/#2/#3 不触碰)。

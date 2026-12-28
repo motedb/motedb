@@ -636,6 +636,20 @@ impl RowMap {
         }
     }
 
+    /// The row indexes marked deleted, ascending. Walks the bitmap's bytes,
+    /// not the rows — cheap when few are.
+    pub(crate) fn deleted_indexes(&self) -> impl Iterator<Item = usize> + '_ {
+        let n = self.num_rows;
+        let bytes: &[u8] = self.deleted_bitmap.as_deref().unwrap_or(&[]);
+        bytes.iter().enumerate().flat_map(move |(b, &byte)| {
+            let base = b * 8;
+            (0..8).filter_map(move |bit| {
+                let i = base + bit;
+                (byte >> bit & 1 == 1 && i < n).then_some(i)
+            })
+        })
+    }
+
     /// Check if ANY row is marked deleted. O(1) when deleted_bitmap is None
     /// (the common case — no deletions). Previously this was O(N/8) scanning
     /// the bitmap bytes on every scan.

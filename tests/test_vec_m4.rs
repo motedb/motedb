@@ -141,32 +141,103 @@ fn vec_projection_timestamp_type() {
     assert!(matches!(got[0][0], Value::Timestamp(_)), "{:?}", got);
 }
 
-/// 多段 + UPDATE/DELETE 后的 newest-wins：批投影与 SQL 一致
-/// （该场景批路径 decline 墓碑 → 返回 None；SQL 旧路径权威）。
+/// 多段 + UPDATE / DELETE 之后的 newest-wins: 批投影、批 top-k 每个 key 只给最新版本、
+/// 不给删掉的行。0.18.9 之前两条批路径一见墓碑就 decline（top-k 的跨段去重还留着被
+/// 更新行的旧版本）; 现在它们按每段的可见行取（见
+/// `ColSegmentStore::visible_rows_per_segment`）。期望值按数据的定义写在这里。
 #[test]
-fn vec_projection_declines_on_tombstones() {
+fn vec_paths_keep_the_newest_version_after_update_and_delete() {
     enable_vec();
     let tmp = tempfile::tempdir().unwrap();
     let db = Arc::new(MoteDB::create(tmp.path().join("m4tomb.mote")).unwrap());
     seed(&db);
-    // 🔑 不 checkpoint：UPDATE/DELETE 的墓碑进 write buffer，
-    // try_vec_projection 内部 flush_buffer 刷出后段里带墓碑 → decline
-    // （checkpoint 会合并清掉墓碑，decline 前提就不成立了）。
+    // 🔑 不 checkpoint：UPDATE / DELETE 留在写缓冲里，批路径自己 flush 出带墓碑的
+    // 尾巴段（checkpoint 会合并清掉墓碑）。
     ex(&db, "UPDATE t SET val = 999.0 WHERE id <= 50");
     ex(&db, "DELETE FROM t WHERE id > 450");
-    let stmt = parse("SELECT id, val FROM t");
-    let store = db.get_col_segment_store("t").expect("store");
-    let schema = db.get_table_schema("t").unwrap();
-    let out = motedb::sql::vector_exec::try_vec_projection(
-        &store,
-        &schema,
-        &stmt.columns,
-        stmt.where_clause.as_ref(),
-        stmt.limit,
-        stmt.offset.unwrap_or(0),
-    )
-    .unwrap();
-    assert!(out.is_none(), "墓碑存在时必须 decline 走旧路径");
+    let val_of = |i: i64| -> Value {
+        if i <= 50 {
+            return Value::Float(999.0);
+        }
+        if i % 9 == 0 {
+            return Value::Null;
+        }
+        Value::Float(
+            format!("{:.3}", i as f64 * 1.37 - 350.0)
+                .parse::<f64>()
+                .unwrap(),
+        )
+    };
+    let id_of = |row: &[Value]| match &row[0] {
+        Value::Integer(i) => *i,
+        other => panic!("not an id: {other:?}"),
+    };
+
+    // 投影：450 行，每行一个版本，改过的行是新值
+    let got = vec_projection(&db, "SELECT id, val FROM t");
+    assert_eq!(got.len(), 450);
+    for (i, row) in (1i64..=450).zip(got.iter()) {
+        assert_eq!(row[0], Value::Integer(i));
+        assert_eq!(row[1], val_of(i), "id {i}");
+    }
+    // 分页从可见行里取
+    let got = vec_projection(&db, "SELECT id FROM t LIMIT 7 OFFSET 440");
+    assert_eq!(
+        got.iter().map(|r| id_of(r)).collect::<Vec<_>>(),
+        (441..=447).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        vec_projection(&db, "SELECT id FROM t WHERE id > 450").len(),
+        0
+    );
+
+    // top-k：改过的 45 行（qty 非 NULL 的）并列在最前面，取哪 10 行没有规定
+    let got = vec_filter_topk(
+        &db,
+        "SELECT id, val FROM t WHERE qty IS NOT NULL ORDER BY val DESC LIMIT 10",
+    );
+    assert_eq!(got.len(), 10);
+    for row in &got {
+        assert_eq!(row[1], Value::Float(999.0), "{row:?}");
+        assert!(id_of(row) <= 50);
+    }
+    // 最小的几个值在第 50 行之后；删掉的行（最大的 id）不在 DESC 的前面
+    let got = vec_filter_topk(
+        &db,
+        "SELECT id, val FROM t WHERE qty IS NOT NULL ORDER BY val ASC LIMIT 5",
+    );
+    let want: Vec<(i64, Value)> = [51, 52, 53, 55, 56]
+        .into_iter()
+        .map(|i| (i, val_of(i)))
+        .collect();
+    for (row, (i, v)) in got.iter().zip(want) {
+        assert_eq!(row[0], Value::Integer(i));
+        assert_eq!(row[1], v);
+    }
+    let got = vec_filter_topk(
+        &db,
+        "SELECT id, val FROM t WHERE id > 100 ORDER BY val DESC LIMIT 3",
+    );
+    let ids: Vec<i64> = got.iter().map(|r| id_of(r)).collect();
+    assert_eq!(ids, [449, 448, 447]);
+
+    // 一张新区间不重叠的尾巴里再删一行：各段 key 区间不重叠时投影走直通路径，
+    // 那一行同样不出现
+    let db = Arc::new(MoteDB::create(tmp.path().join("m4tomb2.mote")).unwrap());
+    seed(&db);
+    for i in 501..=510 {
+        ex(
+            &db,
+            &format!("INSERT INTO t VALUES ({i}, 1700000000000777, 'dev-01', 1.5, 1)"),
+        );
+    }
+    ex(&db, "DELETE FROM t WHERE id = 505");
+    let got = vec_projection(&db, "SELECT id FROM t WHERE id > 495");
+    let ids: Vec<i64> = got.iter().map(|r| id_of(r)).collect();
+    let mut want: Vec<i64> = (496..=504).collect();
+    want.extend(506..=510);
+    assert_eq!(ids, want);
+    assert_eq!(vec_projection(&db, "SELECT id FROM t").len(), 509);
 }
 
 /// 批过滤 top-k == SQL（ORDER BY 数值/Timestamp 键 + LIMIT/OFFSET + WHERE）。
