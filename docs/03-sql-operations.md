@@ -500,6 +500,12 @@ Aliases can be referenced in `ORDER BY` / `GROUP BY` / `HAVING` (as with
 `WHERE` raises `ColumnNotFound` — standard SQL semantics (WHERE is
 evaluated before the projection).
 
+A name that two output columns share is the first of them, in `ORDER BY` and
+in `HAVING`: `SELECT COUNT(*) AS c, SUM(h) AS c FROM t GROUP BY g ORDER BY c`
+sorts by the count. Before 0.18.9 `HAVING` read both columns from the second
+one and `ORDER BY` took the last. Regression:
+`tests/test_having_group_by_edges.rs`.
+
 ### Selecting with `*`
 
 `*` on its own selects every column of the FROM clause, in FROM order. It
@@ -539,7 +545,12 @@ The name does not depend on which execution path ran — before 0.18.9 the
 path of three tables, and that of two with a `GROUP BY`, named a selected
 column as written (`a.id`, `d.k`; regression:
 `tests/test_join_where_pushdown_shapes.rs`) — and `COUNT(g)` and
-`COUNT(DISTINCT g)` never share a name. Reference a value by an alias when
+`COUNT(DISTINCT g)` never share a name. An alias is kept on the paths that
+count a join's rows or group a join: `SELECT COUNT(*) AS c FROM a, b` (and
+`CROSS JOIN`) names the column `c`, and a grouped JOIN's aliased key column
+keeps its alias (`SELECT a.f AS c0, SUM(a.h) … FROM a JOIN b … GROUP BY a.f`
+→ `c0`); before 0.18.9 the first was named `COUNT(*)` and the second by the
+column (`f`). Reference a value by an alias when
 you need a stable name — one SELECT item cannot refer to another item's
 alias (`SELECT g AS w, w * 2 AS d` raises `ColumnNotFound`). The last row
 holds next to an aggregate and in a grouped query as well
@@ -890,8 +901,10 @@ SELECT SUBSTRING('abcdef', 2, 3);         -- 'bcd'   (comma form)
 SELECT SUBSTR('abcdef', 2, 3);            -- 'bcd'   (alias)
 ```
 
-Semantics: positions are 1-based (0 is treated as 1); negative positions
-count from the end (SQLite-compatible).
+Semantics: positions are 1-based; a position of 0 is treated as 1 (SQLite's
+three-argument form drops one character there — `SUBSTR('apple', 0, 3)` is
+`'ap'` in SQLite, `'app'` here); negative positions count from the end, as in
+SQLite.
 Regressions: `tests/test_bug_hunt_v102.rs::probe_string_functions`.
 
 NULL handling: `CONCAT(...)` skips NULL arguments (PostgreSQL `concat`
@@ -1038,11 +1051,60 @@ aggregate inside the `HAVING` itself. Before 0.18.8 the clause was ignored
 and every row came back; `SELECT DISTINCT x FROM t HAVING COUNT(*) > 0` came
 back with the integers turned into tiny floats.
 
+`HAVING` may name a `GROUP BY` key — the column or the same expression —
+whether or not the SELECT list carries it: `SELECT MIN(h) FROM t GROUP BY g
+HAVING g <= 10`, `SELECT COUNT(*) FROM t GROUP BY g % 2 HAVING g % 2 = 0`,
+with a JOIN as the source too. Before 0.18.9 the name was looked up among
+the output columns alone and every group was dropped: the answer was no row.
+
+The one implicit group of an empty input is filtered like any other group:
+`SELECT COUNT(*) FROM a JOIN b ON … WHERE <nothing matches> HAVING
+COUNT(*) > 0` returns no row, and `… HAVING COUNT(*) = 0` returns `0`, with
+an `ORDER BY` as well. Before 0.18.9 the condition was skipped — the row came
+back whatever it said — and with an `ORDER BY` the row was lost. A grouped
+statement that leaves no group keeps its columns (`COUNT(*)`, …).
+
+`ORDER BY` may name an aggregate the SELECT list does not carry, over a JOIN
+too: `SELECT SUM(b.v) FROM a JOIN b ON … ORDER BY COUNT(*)`. Before 0.18.9
+that failed with `Aggregate function COUNT not yet implemented`.
+
+An error inside `HAVING` is the statement's error (`… GROUP BY g HAVING
+nosuch > 1` raises `Column not found: nosuch`); before 0.18.9 the statement
+answered with no row. Regression: `tests/test_having_group_by_edges.rs`.
+
 `STDDEV` / `VARIANCE` are the sample statistics (NULL for fewer than two
 values), on every path. Before 0.18.8 a shape that left the positional
 paths — `STDDEV(x)` next to a constant or a column that is not a group key,
 `STDDEV(x) * 2` — aborted the process with a stack overflow. Regression:
 `tests/test_aggregate_general_path_stddev.rs`.
+
+#### Deleted and updated rows on a table of several segments
+
+A table lives in segments: a checkpoint leaves a large base, what is written
+later goes to a tail. An `UPDATE` puts the new version into the tail and
+leaves the old one in the base; a `DELETE` leaves the row in the base and a
+tombstone in the tail. Every read sees the newest version of each row and no
+deleted row, and the batch path of the default executor is no exception:
+`SELECT SUM(v) FROM t`, `… GROUP BY g`, `… WHERE … ORDER BY v LIMIT n` take
+the same time after a `DELETE` or an `UPDATE` as before it (1M rows: `SUM`
+0.4 ms, `GROUP BY` 4–6 ms). Before 0.18.9 those statements left the batch
+path as soon as the table had one tombstone and went row by row until the
+next full merge — 25 ms and 130–160 ms on the same table — and
+`SELECT COUNT(*) FROM t` with nothing else reads the row counter (6 µs on
+any table).
+
+Before 0.18.9 `… WHERE … ORDER BY v LIMIT n` on such a table kept the OLD
+version of an updated row: after `UPDATE t SET v = 99 WHERE id = 1`,
+`SELECT id, v FROM t WHERE g > 0 ORDER BY v DESC LIMIT 3` answered with the
+value from before the update, and after a bulk update the top rows were
+wholly the wrong ones. Regression:
+`tests/test_multisegment_version_visibility.rs`.
+
+`SELECT DISTINCT … ORDER BY <expression> NULLS FIRST` (or `LAST`) sorts by
+the expression and then drops the duplicates — an expression that is one of
+the SELECT list's own, or one over a column the list does not carry. Before
+0.18.9 the rows kept the order of the scan, and `LIMIT` / `OFFSET` cut the
+wrong ones. Regression: `tests/test_distinct_order_by_nulls.rs`.
 
 #### A column that does not exist is an error
 
@@ -1146,6 +1208,17 @@ limit: a `WHERE id = 1 OR id = 2 OR …` of thousands of terms is collected and
 balanced while it is parsed, and answers like any other (before, a chain of a
 few hundred terms exhausted the stack and the process was aborted — not an
 error, a crash). A long list of values is still best written as `IN (…)`.
+
+`%` takes float operands too: the remainder with the sign of the dividend,
+as in PostgreSQL and MySQL (`7.5 % 2` is `1.5`, `-7 % 3` is `-1`, `7 % -3`
+is `1`; SQLite truncates both operands to integers instead). A divisor of
+zero is `Division by zero`, for a float divisor as for `/`, and a NULL
+operand gives NULL. Before 0.18.9 a float operand was a type error that
+some paths swallowed: `SELECT f % 2` answered NULL and `GROUP BY f % 2` put
+every row into one group. `REPLACE(x, '', y)` returns `x` (before, `y` was
+inserted between every two characters), and `ROUND` never returns a negative
+zero (`ROUND(-0.4)` is `0`, not `-0`). Regression:
+`tests/test_modulo_replace_round_edges.rs`.
 
 ## Python Hybrid Retrieval / Arrow
 

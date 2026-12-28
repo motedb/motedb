@@ -213,12 +213,127 @@ LEFT / RIGHT、两条路线、`ON` 的写法、两侧都有别名、跨两侧的
 回归: `tests/test_join_where_pushdown_shapes.rs`（`every_join_path_names_a_column_the_same`）、
 `tests/test_join_subquery_reads_the_right_table.rs`（`a_qualifier_that_names_a_side_names_that_sides_column`）。
 
+### 🔴 多段的表上 `… WHERE … ORDER BY v LIMIT n` 取的是被更新行的旧版本（默认的向量化执行器）
+
+表的段不止一段时（checkpoint 之后又写过）, top-k 路径按 key 跨段去重, 却是**最老的段先入集合** —— 同一个
+key 留下的是最老的那个版本。`UPDATE t SET v = 99 WHERE id = 1` 之后:
+
+```sql
+SELECT id, v FROM t WHERE g > 0 ORDER BY v DESC LIMIT 3;
+-- 0.18.8:  5, 50 | 4, 40 | 3, 30      （id = 1 那一行是更新前的 10）
+-- 现在:    1, 99 | 5, 50 | 4, 40
+SELECT id, v FROM t WHERE g > 0 ORDER BY v LIMIT 1;    -- 0.18.8: 1, 10（旧值）; 现在: 2, 20
+```
+
+成批 UPDATE 之后更明显: 2,100 行上 `UPDATE … SET v = v * 10 WHERE g = 3`, `… ORDER BY v DESC LIMIT 4`
+给出的四行全是没更新过的（`2100, 2099, 2098, 2097`）, 该在前面的是 `20960, 20890, …`。`MOTE_VEC=off` 下
+结果是对的。
+
+修复: 四条批路径（无分组聚合、GROUP BY、投影、top-k）改成用同一个可见性例程
+（`ColSegmentStore::visible_rows_per_segment`）取每一段的可见行 —— 每个 key 只取最新版本（更新的段赢,
+墓碑也是一个版本）, 与逐行路径的 `KeyOrderCursor` 走出来的是同一个行集（storage 单测: 三种形状逐一核对,
+另加 300 个随机布局逐个对 `KeyOrderCursor`）。事务内这四条路径照旧 decline; 此前"任一段含墓碑就 decline"
+的那道门去掉了。
+
+回归: `tests/test_multisegment_version_visibility.rs`（6 条; 0.18.8 上 3 条失败）。
+
+### 🚀 性能: 删除 / 更新之后的聚合、`GROUP BY`、top-k 回到批路径; 裸 `COUNT(*)` 读行计数器
+
+四条批路径一见墓碑就整体 decline, 于是一张表只要删过、改过一行, 在下一次全量合并之前每一条聚合都走逐行
+路径。现在它们自己算可见行: 各段 key 区间不重叠（纯追加的表）时什么都不做; 遮住老段的 key 少时（删了几行、
+改了几行）逐个用点查索引定位, 老段的 key 不装载; 多时（成批 UPDATE）按键序走一遍。
+
+实测（同一台机器, release, 0.18.8 与之后交替各 3 轮取最小值; 表 1,000,000 行单段, `CHECKPOINT` 之后
+`DELETE FROM t WHERE id = 5`）:
+
+| 语句 | 0.18.8 删之前 | 0.18.8 删之后 | 现在删之后 |
+|---|---|---|---|
+| `SELECT SUM(v) FROM t` | 0.29 ms | 24.5 ms | 0.39 ms |
+| `SELECT MIN(id), MAX(id) FROM t` | 0.64 ms | 21.7 ms | 0.69 ms |
+| `SELECT COUNT(*) FROM t WHERE g = 3` | 0.74 ms | 18.6 ms | 0.81 ms |
+| `SELECT SUM(v) FROM t WHERE g < 500` | 0.99 ms | 26.1 ms | 1.10 ms |
+| `SELECT g, COUNT(*) FROM t GROUP BY g` | 4.2 ms | 130 ms | 4.0 ms |
+| `SELECT g, SUM(v) FROM t GROUP BY g` | 6.0 ms | 162 ms | 5.6 ms |
+| `SELECT id FROM t WHERE g = 3 ORDER BY id LIMIT 5` | 1.35 ms | 16.0 ms | 0.75 ms |
+| `SELECT COUNT(*) FROM t` | 53 µs | 6 µs | 6 µs |
+
+`UPDATE` 一行之后同一张表: 22.8 → 0.36、19.8 → 0.73、19.0 → 0.81、26.5 → 1.13、132 → 4.2、159 → 5.8、
+18.3 → 0.77 ms。1,280 段（每段 1,000 行）的表上同样: 删一行之后 `SUM(v)` 25.2 → 0.48 ms, `GROUP BY g`
+167 → 5.0 ms, top-k 22.8 → 0.96 ms; 没删没改的表各语句与 0.18.8 相同（"多段表的 `COUNT(*)` 每段约
+0.5 ms"那一条随之消失: 裸 `COUNT(*)` 在任何状态的表上都是 6 µs）。
+
+- 裸 `SELECT COUNT(*) FROM t`（没有 WHERE、没有别的聚合）不再走批扫描, 交给执行器里早就有的 O(1) 行
+  计数器路径 —— 此前它在干净的表上走批扫描（100 µs）、在带墓碑的表上反而落到计数器（6 µs）
+- 干净的表上 top-k 快了一倍（1.35 → 0.68 ms）: 旧代码对每一行查一次删除位图, 现在整段可见的段直接全选
+- 没有变的: `COUNT(DISTINCT g)` 不是批形状, 1,000,000 行上 115 ms, 删前删后一样（见"留给维护者"）
+
+### 🔴 HAVING 引用分组键时丢掉所有组; 空输入上的 HAVING 被跳过; `ORDER BY` 里列表外的聚合报错; 两个输出列同名
+
+- `HAVING` 写的是 `GROUP BY` 的键而 SELECT 列表没带它 —— 列（`SELECT MIN(h) … GROUP BY g HAVING g <= 10`）
+  或同一个表达式（`… GROUP BY ABS(h) HAVING ABS(h) >= 0`、`… GROUP BY g % 2 HAVING g % 2 = 0`）, 来源是
+  JOIN 也一样: 名字只在输出列里找, 找不到就当每一组都不满足, 答案是没有行。现在 HAVING 能看到每组的键
+- 没选出来的分组键也不带走时: `SELECT COUNT(h) FROM t WHERE s = 'nope' GROUP BY ABS(f), f`（空输入）
+  **一个列都没有**; 现在空结果照常带列名
+- 隐式聚合（没有 GROUP BY）在空输入上的那一组跳过了 HAVING: `SELECT COUNT(*) FROM a JOIN b ON …
+  WHERE <没有行满足> HAVING COUNT(*) > 0` 回来一行 `0`; 带 `ORDER BY` 时这一行被拿去和（空的）来源行配对,
+  一行都不剩。现在条件照常判定（`HAVING COUNT(*) = 0` 回来 `0`, `> 0` 没有行）, `ORDER BY` 不影响
+- `ORDER BY` 写的是 SELECT 列表没带的聚合、来源是 JOIN: `SELECT SUM(b.v) FROM a JOIN b ON … ORDER BY
+  COUNT(*)` 报 `Aggregate function COUNT not yet implemented`; 现在按整份结果算
+- 两个输出列同名: `SELECT COUNT(*) AS c, SUM(h) AS c … HAVING …` 的 HAVING 两个都读第二列; `ORDER BY c`
+  取最后一个。现在同名时是第一个（与 `HAVING`、`ORDER BY` 两处一致）
+- HAVING 求值出错现在是语句报错（`… GROUP BY g HAVING nosuch > 1` → `Column not found: nosuch`）;
+  此前静默回答没有行
+
+回归: `tests/test_having_group_by_edges.rs`（10 条）。
+
+### 🔴 向量化的等值连接 + GROUP BY 丢掉 `IN` / `LIKE` / 函数谓词（默认的向量化执行器）
+
+`SELECT t1.h, COUNT(*) FROM t1 JOIN t2 ON t1.g = t2.g WHERE t2.w IN (5, 3) GROUP BY t1.h`（没有任何行满足）
+回答的是不带 WHERE 的整个连接的分组。批谓词编译器不认识的谓词（`IN`、`LIKE`、函数）被当成"没有谓词"。
+现在编译不过就让给逐行路径。
+
+回归: `tests/test_join_group_by_in_filter.rs`（3 条）。
+
+### 🔴 `SELECT DISTINCT … ORDER BY <表达式> NULLS FIRST / LAST` 不排序
+
+带 `DISTINCT` 时, 显式的 `NULLS FIRST` / `LAST` 走在输出列上排序的那条路: ORDER BY 的表达式是 SELECT
+列表自己的表达式时按 `expr_0` 在输出里找（找不到, 也没有可求值的东西）, 是列表没带的列上的表达式时根本没有
+作为隐藏列带下来 —— 每一行的键都是 NULL, 行保持扫描顺序, `LIMIT` / `OFFSET` 切错行。现在键带下来、先排序
+再去重。
+
+回归: `tests/test_distinct_order_by_nulls.rs`（4 条）。
+
+### 🔴 输出列名: 折叠的 `COUNT(*)` 丢了别名; 分组 JOIN 里带别名的键列按列名输出
+
+- `SELECT COUNT(*) AS c FROM t1, t2`（逗号连接与 `CROSS JOIN`）的列名是 `COUNT(*)`; 现在是 `c`
+- 向量化的等值连接 + GROUP BY 路径上 `SELECT t1.f AS c0, SUM(t1.h) AS c26 FROM t1 JOIN t2 ON … GROUP BY
+  t1.f` 的第一列叫 `f`; 现在是 `c0`
+
+回归: `tests/test_having_group_by_edges.rs`。
+
+### 🔴 浮点 `%`、空模式的 `REPLACE`、`ROUND` 的负零
+
+- `%` 的操作数是浮点数时逐行求值器报类型错（"Modulo only works on integers"）, 而位置化的投影路径把它
+  吞掉了: `SELECT f % 2` 回答 NULL, `SELECT ROUND(f % 2, 1)` 报错, `GROUP BY f % 2` 把所有行放进一组。
+  现在是被除数符号的余数（PostgreSQL 的 `mod`、MySQL 的 `%`: `7.5 % 2` = 1.5, `-7 % 3` = -1）, 除数为 0
+  是 `DivisionByZero`（与 `/` 一致; SQLite 给 NULL）
+- `REPLACE('ppl', '', 'x')` 给 `xpxpxlx`（每两个字符之间插一个 `x`）; 现在原样返回（PostgreSQL / MySQL /
+  SQLite 一致）
+- `ROUND(-0.4)` 给 `-0.0`, 打印成 `-0`; 现在是 `0`
+
+回归: `tests/test_modulo_replace_round_edges.rs`（4 条）。
+
 ### 其它
 
 - **行为变化, 现在是报错**: 相关子查询里不存在的列、多于一行的标量子查询; 窗口来源是 JOIN 时两侧
   同名的裸列; 被删的列（`DROP COLUMN`）在任何子句、任何路径里; JOIN 里限定名是某一侧、而那一侧没有
   这一列
 - **行为变化**: 多路 JOIN 路径（三表、两表带 GROUP BY）选出来的列按列名输出（原来照书写的名字）
+- **行为变化（第三批）**: `%` 带浮点操作数不再是类型错, 是带被除数符号的余数; `%` 的除数为 0（浮点
+  也一样）报 `Division by zero`; HAVING 求值出错是语句报错（此前回答没有行）; 两个输出列同名时
+  `ORDER BY` / `HAVING` 指第一个（此前分别取最后一个、读第二个）; `SELECT DISTINCT … ORDER BY …
+  NULLS FIRST / LAST` 现在真的排序; 裸 `SELECT COUNT(*) FROM t` 在任何表上都读行计数器; 向量化的
+  等值连接 + GROUP BY 遇到批谓词编译器不认识的 WHERE（`IN` / `LIKE` / 函数）时让给逐行路径
 - clippy: 清掉 lib 里原有的 9 条警告（UPDATE 按主键取行处的 8 处多余的借用、`crud.rs` 里一个可以
   合并的 `if`）; `materialize_subqueries_checked` 不再要外层表的 schema（相关性只看子查询自己写的
   表名）
@@ -227,22 +342,32 @@ LEFT / RIGHT、两条路线、`ON` 的写法、两侧都有别名、跨两侧的
   写法; "窗口函数"一节: 来源是 JOIN 与列名的规矩、GROUP BY 之上的参数、`PARTITION BY` 带表名、
   `NTILE`、`DISTINCT`, 以及 0.18.9 之前的各种表现; `DROP COLUMN`: 被删的列在任何子句里都是
   `Column not found`、列名仍占着; 结果列的名称不随路径变; JOIN 里带限定名的列核对所属的表; 连接
-  里带子查询时每一列是它自己表的那一列; 两表连接的谓词下推与只读点名的列）、`docs/16-faq.md`
-  （+6 条）
+  里带子查询时每一列是它自己表的那一列; 两表连接的谓词下推与只读点名的列; HAVING 引用分组键、空输入上
+  的隐式分组、`ORDER BY` 里列表外的聚合、HAVING 的错误; "删过、改过的行与多段的表"一节: 可见性与性能、
+  top-k 的旧版本、`DISTINCT` 之后的 NULLS 排序; 同名的两个输出列; 折叠的 `COUNT(*)` 与分组 JOIN 里
+  键列的别名; `%` 的浮点操作数、`REPLACE` 的空模式、`ROUND` 的负零; `SUBSTRING` 的位置 0 与 SQLite
+  的差别）、`docs/16-faq.md`（+10 条）
 - CI: 关闭向量化执行器的回归矩阵 +5 个套件（上面五个）、再 +3 个（被删的列、连接的谓词
-  下推与输出列名、带子查询的连接）
-- 全量矩阵跑出一处要跟着改的断言: `tests/test_join_equi_with_extra_conditions.rs` 里"LEFT / RIGHT
-  JOIN 走通用路径"的那一条（计划文本）—— 它们现在走快路径; 结果那一半不用动
+  下推与输出列名、带子查询的连接）、再 +5 个（HAVING / 输出名 / 空聚合、向量化的连接 + GROUP BY
+  的 IN 谓词、DISTINCT 之后的 NULLS 排序、`%` / `REPLACE` / `ROUND`、多段表上的可见行与 top-k）
+- 全量矩阵跑出要跟着改的断言: `tests/test_join_equi_with_extra_conditions.rs` 里"LEFT / RIGHT
+  JOIN 走通用路径"的那一条（计划文本）—— 它们现在走快路径; 结果那一半不用动; `tests/test_vec_m4.rs`
+  里"批投影一见墓碑就 decline"的那一条 —— 它钉的正是这一批去掉的门, 改成 UPDATE / DELETE 之后批投影
+  与批 top-k 每行只给最新版本、不给删掉的行
 
 ### 验证
 
-在本版最终的源码上（版本号仍是 0.18.8）: 425 个测试二进制（395 个 `test_*` 套件、30 个基准 /
-压力 / 探针二进制, 带 `--all-features` 构建）+ lib 单元测试 + 文档测试, 向量化执行器关 / 开各一遍
-—— 各 4,996 条通过、0 失败（413 条是既有的 ignored; 其中本版新增的 8 个套件 48 条两种模式都是
-全过; lib 571 条、文档测试各 1 条通过）。其中 17 个看 `CI` 环境变量的二进制不带 `CI=1` 又各跑一遍
-（两种模式各 17 / 17 通过）。`cargo fmt --check` / clippy（0 错误, lib 0 警告; 剩下 8 条在三个既有
+在本版最终的源码上（版本号仍是 0.18.8）: 431 个测试二进制（400 个 `test_*` 套件、21 个基准、9 个
+压力 / 探针 / 其它二进制, 加 lib 单元测试二进制; 带 `--all-features`、release-test 构建）+ 文档测试, 向量化
+执行器关 / 开各一遍 —— 各 5,025 条通过、0 失败（320 条是既有的 ignored; 其中本版新增的 13 个套件 77 条
+两种模式都是全过; lib 574 条、文档测试各 1 条通过）。其中 17 个看 `CI` 环境变量的二进制不带 `CI=1` 又各跑
+一遍（两种模式各 17 / 17 通过）。`cargo fmt --check` / clippy（0 错误, lib 0 警告; 剩下 8 条在三个既有
 测试文件里）/ check_sql_cmp 40/40 / check_doc_versions / check_docs_language / 公开 API 基线（只有
 既有的 6 项）/ 两个绑定 crate 的 check / `cargo deny check advisories licenses sources` 通过。
+
+可见性例程另有 storage 单元测试: 四种形状（删了 3 行 / 追加 / 成批 UPDATE / 整表合并后再追加）与 `KeyOrderCursor`
+逐行核对, 300 个随机布局（每段是 key 的随机子集, 活行与墓碑混在一起, 任意交叠）逐个核对, `rows_without`
+对随机输入与逐行筛选核对。
 
 差分探针（SQLite 3.50.4; 同一条语句两边各跑一遍, 比较行与列名）:
 
@@ -250,11 +375,13 @@ LEFT / RIGHT、两条路线、`ON` 的写法、两侧都有别名、跨两侧的
   分歧 3,999 → 2,120, 剩下的 2,120 条是同一批带 UNION 的派生表（不支持）和 TEXT 排序键上的 RANGE
   偏移（按设计报错）, 行一级的分歧一条不剩; 其余五种形状的分歧数与之前逐种相同 —— 没有新的
   分歧
-- 最终的源码上, 8 种形状各 6,000 轮、外加 32 条带被删列的语句, 共 48,032 条: 0.18.8 上 7,074 条
-  分歧, 本版 0 —— 两表连接的 WHERE 形状与子查询 2,793 条（1,200 条引擎报错、1,593 条行不同）、
-  三表连接 3,715 条（2,140 条行不同、1,575 条列名不同）、窗口 544 条（`NTILE`）、被删的列 22 条
-  （13 条 SQLite 报错而 0.18.8 给了行、9 条行不同）; CTE、UNION、单表的子查询、单表的 WHERE 形状、
-  草稿表上的 DML（两边各 6,000 条全部一致）在两个版本上都是 0
+- 第二批（被删的列、带子查询的 JOIN、谓词下推）之后的源码上, 8 种形状各 6,000 轮、外加 32 条带被删列
+  的语句, 共 48,032 条: 0.18.8 上 7,074 条分歧, 本版 0
+- 第三批（HAVING / 输出名 / 多段的表 / `%` / REPLACE / ROUND）: 聚合 / GROUP BY / HAVING 形状与
+  ORDER BY / DISTINCT / LIMIT 形状, 每个种子 6,000 轮 —— 0.18.8 上 3 个种子: 聚合形状每个种子 82–89 条
+  引擎报错、205–227 条行不同、205–234 条列名不同, 排序形状 19–33 条行不同; 本版最终源码上 8 个种子
+  （21–26、31–32）两种形状都是 0。标量表达式形状每个种子剩 11–18 条, 全是浮点数转文本的格式（`-9`
+  对 `-9.0`、`0` 对 `-0`）和 `LENGTH(CAST(f AS TEXT))`, 按设计
 
 ### 留给维护者
 
@@ -274,8 +401,22 @@ LEFT / RIGHT、两条路线、`ON` 的写法、两侧都有别名、跨两侧的
   vacuum 变体）—— 删列不等于抹掉敏感数据。列名也还占着: 之后 `ALTER TABLE t ADD COLUMN f …`
   报 `Column 'f' already exists in table 't'`, 而 `DESCRIBE t` 里看不到这一列（本版没有改动）
 - 还没做的性能项: 按主键取行的连接路线右侧的行是整行从列存里取出来的（按需读列只省了左侧）;
-  多路路径（三表、两表带 GROUP BY）的下推仍只认 `列 op 字面量`; 多段表的 `COUNT(*)` 每段约
-  0.5 ms（1280 段 0.63 s）; `ORDER BY` 主键不利用扫描顺序
+  多路路径（三表、两表带 GROUP BY）的下推仍只认 `列 op 字面量`; `ORDER BY` 主键不利用扫描顺序;
+  `COUNT(DISTINCT …)` 不是批形状, 1,000,000 行上 115 ms, 删前删后一样; 向量化的等值连接 + GROUP BY
+  （M3）仍要求两侧各只有一段且没有墓碑, 删过 / 改过的表上的 JOIN + GROUP BY 走逐行路径 ——
+  `visible_rows_per_segment` 已经是现成的, 接进去是下一步（"多段表的 `COUNT(*)` 每段约 0.5 ms"那一条
+  随这一批消失）
+- 四条批路径（无分组聚合、GROUP BY、投影、top-k）不再一见墓碑就 decline, 改为按快照算可见行; 事务内
+  照旧 decline。此前那道门是为了掩蔽"事务回滚的 undo 重插走双写、段与 builder 可能发散"（ACID 审计
+  当年抓到回滚后 COUNT 少 1）; 现在可见行与逐行路径的 `KeyOrderCursor` 是同一个行集, 回滚后重插的行
+  是更新的一个版本。事务 / ACID / 崩溃恢复 / 并发 / 多段的 249 个套件两种模式都跑过（见"验证"）。
+  `execute_delete_by_row_ids`、事务里的 `INSERT OR REPLACE` 仍是"直接写存储 + undo 重插"的老路
+  （其余 DELETE 是提交前只进 pending 的）, 值得统一
+- 差分探针（SQLite）里剩下的、按设计不改的差别, 记在这里免得再查一遍: 数值与文本比较（`<` / `>` 给
+  NULL, `=` 给 false）; `LIKE` 区分大小写; `SUBSTR` 的位置 0 当作 1（SQLite 的三参数形式少取一个字符）;
+  `ROUND(整数)` 还是整数（SQLite 给 REAL）; 浮点数转文本没有 `.0`、会出现 `-0`; `INSTR(int, …)` /
+  `LOWER(int)` 是类型错 / NULL（严格类型）; `%` 带浮点是被除数符号的余数、除数 0 报错（SQLite 取整、
+  给 NULL）
 - 差分探针（SQLite 3.50.4）剩下的分歧都是不支持的语法或既定设计: 派生表 / `IN (SELECT …)` 里的
   UNION、FROM 里带括号的连接、行值 IN、`RECURSIVE` 关键字、`SELECT 1 UNION SELECT 1.0` 的类型、
   TEXT 排序键上的 RANGE 偏移报错、INSERT … SELECT / UPDATE 的严格类型、`INSERT … VALUES` 少写

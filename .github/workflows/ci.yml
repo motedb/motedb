@@ -281,7 +281,10 @@ jobs:
       # PARTITION BY 带表名 / NTILE、来源是 JOIN、GROUP BY 之上的参数）、LEFT / RIGHT
       # JOIN 的快路径; 再三个（第二批）: `DROP COLUMN` 之后被删的列、两表连接的谓词
       # 下推（IN / BETWEEN / OR / 函数 / 不带表名）与每条路径的输出列名、带子查询的
-      # JOIN 读右表的列。
+      # JOIN 读右表的列; 再五个（第三批）: HAVING 引用分组键 / 空输入上的 HAVING /
+      # ORDER BY 里的列表外聚合 / 重复的输出名, 向量化连接 + GROUP BY 丢掉的 IN
+      # 谓词, DISTINCT 之后的 NULLS FIRST / LAST 排序, 浮点 `%` / 空 REPLACE /
+      # ROUND 的负零, 多段表上删除 / 更新之后各条批路径的可见行（含 top-k 的旧版本）。
       - name: regression matrix with the vectorized executor off (MOTE_VEC=off)
         if: matrix.os == 'ubuntu-latest'
         env:
@@ -409,6 +412,11 @@ jobs:
             --test test_dropped_column_unreadable \
             --test test_join_where_pushdown_shapes \
             --test test_join_subquery_reads_the_right_table \
+            --test test_having_group_by_edges \
+            --test test_join_group_by_in_filter \
+            --test test_distinct_order_by_nulls \
+            --test test_modulo_replace_round_edges \
+            --test test_multisegment_version_visibility \
             -- --test-threads=1
       - name: diagnostics (per-binary pass → step summary + annotations)
         if: failure()
