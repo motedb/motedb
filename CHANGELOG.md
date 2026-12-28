@@ -104,34 +104,157 @@ NULL、左值的 NULL）; JOIN 路径的 SELECT 列表按行求值带子查询�
 62 条语句, 期望值取自 SQLite: 没有相配的行、`ON` 里带条件、WHERE 在哪一侧、别名、`ON` 的两种写法、
 `*`、分页、按主键取行、事务里的行、不存在的列）。
 
+### 🔴 `ALTER TABLE … DROP COLUMN`: 被删的列还在被读 —— `WHERE`、`ORDER BY`、聚合、`DELETE`, 以及每一条 JOIN 路径
+
+`DROP COLUMN` 是逻辑删除（0.18.8 起）: 物理宽度不变, 那一列不再出现在任何读里。0.18.8 里"不再
+出现"只做对了一处 —— 单表语句的 SELECT 列表（`SELECT f FROM t` 报 `Column not found`）。其余的地方
+照样读它删掉之前的值:
+
+- `SELECT * FROM t WHERE f > 1`、`SELECT id FROM t WHERE a.f > 1`: 按旧值筛行（`SELECT f FROM t WHERE
+  …` 却报错）; `f IN (…)`、`f + 1 > 2`、`COALESCE(f, 0) > 0`、`NOT (f > 2)`、`f IS NOT NULL`、`OR` 里
+  的 `f` 同样
+- **`DELETE FROM t WHERE f > 1` 按旧值删行**; `SELECT COUNT(f)`、`MAX(f)`、`SUM(f)`、`HAVING MAX(f) > 1`
+  不报错（给行数、NULL、0、没有行）; `ORDER BY f` 不报错
+- 每一条 JOIN 路径 —— 两表快路径（INNER / LEFT / RIGHT）、逗号写法、CROSS JOIN、三表的多路路径、
+  自连接、通用路径 —— 的 `SELECT *` 都把这一列连值一起输出（`id, g, s, f, b, aid, k, t`; 单表的
+  `SELECT * FROM t` 是 `id, g, s, b`）; `SELECT a.f`、`WHERE a.f > 1`、`ORDER BY a.f`、`GROUP BY a.f`、
+  `ON … AND a.f > 1`、`HAVING MAX(a.f) > 1` 都读得到
+- 两张表里都有 `f`、其中一张的已删: 裸名 `f` 被当成两侧都有的列
+
+修复（`src/sql/executor/mod.rs`、`src/sql/executor/join.rs`）: 被删的列按"不存在的列"处理 —— 与
+`SELECT nope FROM t` 同一条规则。语句入口的列核对（SELECT、WHERE、ON、GROUP BY、HAVING、ORDER BY）
+只看表的可见列, 带限定名的引用也一样; 位置求值器按名字找列时跳过它; 通用路径物化一行时不带它;
+两表快路径只解码可见列; 表连接上单独的 `SELECT *` 在入口处展开成可见的列（`t.*` 一直是这么做的）。
+同名在另一张表上的列是它自己的列: `SELECT f FROM a JOIN d2 …`（`d2.f` 存在）照常读。
+
+回归: `tests/test_dropped_column_unreadable.rs`（6 条: 单表的 WHERE / 聚合 / ORDER BY、DELETE 与
+UPDATE、每一条 JOIN 路径的 `SELECT *` 与对它的引用、另一张表上的同名列、重开之后; 0.18.8 上 0/6）。
+
+### 🔴 JOIN 的 WHERE / SELECT 里带子查询: 右表的列读成左表同位置的列; 三表以上带子查询的 WHERE 一行不返回
+
+WHERE 里有子查询（`EXISTS (…)`、相关的 `IN (SELECT …)`、标量子查询）时, 两表连接走通用路径, 它把
+每一行的列按位置绑进表达式 —— 位置取自合并后的 schema, 而合并时右表的列还带着自己表里的位置
+（0..n）, 与左表的列是同一组数字。于是右表的列被读成左表同位置的列:
+
+- `… FROM c JOIN p ON c.cid = p.id WHERE p.g = 1 AND EXISTS (SELECT 1 FROM p)`: 判的是 `c.g` —— 1 行
+  （该 2 行）
+- `… LEFT JOIN p … WHERE p.id IS NOT NULL AND EXISTS (SELECT 1)`: 判的是 `c.cid` —— 补 NULL 的行全出来
+  了
+- `SELECT c.cid, (SELECT COUNT(*) FROM c AS x WHERE x.g = p.g) AS n FROM c JOIN p …`: 子查询拿到的是
+  `c.g` —— 每一行都是 5（该 3、3、2、0）
+- `WHERE p.g = (SELECT g FROM p AS q WHERE q.id = p.id)`: 报 `Subquery returns more than one row`
+  （子查询里的 `p.id` 没有绑对）
+- 三表连接、或两表带 `GROUP BY`, WHERE 里有子查询: 走多路路径, 它的 WHERE 按位置求值、不跑子查询,
+  把求值失败当成"这一行不满足" —— **一行不返回, 也不报错**
+
+修复（`src/sql/executor/mod.rs`、`src/sql/executor/join.rs`）: 合并 schema 时右表的列位置接在左表
+之后（与行的次序一致）; 多路路径与两表快路径一样, WHERE 里有子查询或按行号判的谓词（KNN_SEARCH
+等）就把语句让给通用路径。
+
+回归: `tests/test_join_subquery_reads_the_right_table.rs`（7 条, 期望值与 SQLite 一致: 不相关的
+EXISTS、相关的 EXISTS 与标量子查询、SELECT 列表里的子查询、LEFT JOIN 补出来的行、三表、GROUP BY、
+ORDER BY / LIMIT、限定名; 0.18.8 上 0/7）。
+
+### 🚀 性能: 两表连接的谓词下推（`IN` / `BETWEEN` / `OR` / 函数 / 不带表名）, 只解码语句用到的列
+
+两表等值连接的快路径（`src/sql/executor/join.rs`）原来只把 `别名.列 op 字面量` 这一种形状的 WHERE
+条件推到连接之前, 别的形状留到连接之后判 —— 按主键取行的路线上, 左表每一行都先查了一次主键再被
+丢掉（32768 次查找, 留下 2000 行）; 不带表名的条件更让语句掉出这条路径。两张表也都是整行读出来再
+投影, 带 `VECTOR` / 长 `TEXT` 列的表, `SELECT a.id FROM a JOIN b …` 也把那一列解码一遍。
+
+现在 WHERE 的每一个只引用一侧列的 AND 合取项（`IN`、`BETWEEN`、`OR`、`NOT`、函数、`CASE`、不带表名
+的列）都在连接之前对那一侧的行求值 —— 与连接之后对合并行求的是同一个表达式、同一组值, 所以行
+不变; 外连接里补 NULL 的那一侧只接"对 NULL 不为 TRUE"的合取项（`IS NULL`、`COALESCE(…)` 这类留在
+连接之后, 补出来的行照常出来）。两表只解码语句点名的列（SELECT、WHERE、ORDER BY、ON 用到的;
+`*` 或认不出的节点仍然整行读）。release 构建、32768 行 × 32768 行、同一台机器上 v0.18.8 与本版
+交替跑两轮、每个取 5 次的最小值:
+
+| 语句 | 0.18.8 | 本版 |
+| --- | ---: | ---: |
+| 按主键取行: `… JOIN p ON c.cid = p.id WHERE c.cid BETWEEN 1 AND 2000` | 7.58 / 7.69 ms | 2.67 / 2.67 ms |
+| 同上, `WHERE c.cid IN (5, 50, 500, 5000, 50000)` | 7.74 / 7.97 ms | 2.73 / 2.79 ms |
+| 同上, `WHERE cid < 2000`（不带表名） | 17.66 / 17.71 ms | 1.99 / 1.96 ms |
+| 同上, `WHERE NOT (c.cid >= 2000)` | 7.58 / 7.63 ms | 3.14 / 2.90 ms |
+| 同上, `WHERE c.cid < 500 OR c.cid > 32000` | 9.47 / 9.61 ms | 5.46 / 4.53 ms |
+| 同上, `WHERE ABS(c.cid - 32768) < 2000` | 9.17 / 9.29 ms | 4.62 / 4.41 ms |
+| 同上, `WHERE p.v < 100`（右表的条件） | 8.00 / 8.06 ms | 5.19 / 4.88 ms |
+| 同上, `WHERE c.cid < 2000`（对照: 0.18.8 已下推） | 1.94 / 1.97 ms | 1.62 / 1.61 ms |
+| 同上, 没有 WHERE（对照） | 9.40 / 9.30 ms | 8.80 / 8.76 ms |
+| 哈希路线: `… JOIN q ON c.cid = q.k WHERE c.g BETWEEN 3 AND 5` | 13.33 / 14.24 ms | 10.42 / 9.19 ms |
+| 同上, `WHERE c.g IN (1, 2, 3)` | 12.78 / 14.32 ms | 10.28 / 8.70 ms |
+| 同上, `WHERE q.v BETWEEN 100 AND 500`（右表） | 13.71 / 13.90 ms | 7.17 / 7.29 ms |
+| 同上, `WHERE q.v IN (100, 300, 500)`（右表） | 12.15 / 13.40 ms | 4.35 / 4.25 ms |
+| 同上, 没有 WHERE（对照） | 14.71 / 15.56 ms | 13.95 / 12.57 ms |
+| LEFT JOIN + `WHERE c.cid BETWEEN 1 AND 2000` | 80.16 / 81.83 ms | 2.71 / 2.71 ms |
+| LEFT JOIN + `WHERE p.v BETWEEN 100 AND 500` | 83.09 / 83.83 ms | 9.00 / 8.95 ms |
+| 宽表: `SELECT e.id, v2.x FROM e JOIN v2 ON e.id = v2.eid`（`e` 带 128 维 VECTOR, 7 列读 2 列） | 31.45 / 29.95 ms | 8.98 / 10.10 ms |
+| 同上 + `WHERE v2.k BETWEEN 3 AND 5` | 32.37 / 33.17 ms | 6.68 / 6.68 ms |
+| 宽表: `SELECT w.id, v.x FROM w JOIN v ON w.id = v.wid`（`w` 带 216 字节的 TEXT） | 11.93 / 11.46 ms | 9.17 / 9.43 ms |
+| 宽表, 按主键取行: `SELECT v2.eid, e.g FROM v2 JOIN e ON v2.eid = e.id` | 42.13 / 40.83 ms | 39.23 / 40.43 ms |
+| 同上 + `WHERE v2.k IN (1, 2, 3)` | 42.61 / 42.15 ms | 15.64 / 15.43 ms |
+
+LEFT JOIN 两行是与上一节合起来的结果（0.18.8 还走通用路径）。按主键取行的路线右侧的行是整行从
+列存里取出来的, 那一行的 42 → 39 ms 只来自左侧少读的列; 它的 `WHERE v2.k IN (…)` 是左侧下推省下
+的查找。每条语句的行数两版逐条相同。回归: `tests/test_join_where_pushdown_shapes.rs`（8 条: INNER /
+LEFT / RIGHT、两条路线、`ON` 的写法、两侧都有别名、跨两侧的条件、聚合, 以及同一条语句经通用路径
+再读一遍的对照; 期望值与 SQLite 一致; 0.18.8 上 6/8 —— 挂的两条是上面带子查询的那一组和列名那
+一条）。
+
+### 🔴 多路 JOIN 路径的输出列名; 带限定名的列核对所属的表
+
+- `SELECT a.id, d.k FROM a JOIN d ON … JOIN e ON …` 的列名是 `a.id, d.k` —— 两表快路径与通用路径是
+  `id, k`, 文档写的也是"每条 JOIN 路径都按列名输出"。三表连接、两表带 `GROUP BY` 的多路路径照书写
+  的名字输出; 现在都是列名, `ORDER BY d.k` 仍按书写的名字找到那一列
+- `t1.c`（`c` 只在 `t2` 上）: 入口只核对裸名, 求值时读成 `t2.c` —— `… ON t1.id = t2.id AND t1.c > 3`
+  按 `t2.c` 连接。现在限定名是 FROM 里某一侧（别名, 没有别名时是表名）时, 列必须是这一侧的, 否则
+  `Column not found: t1.c`（与 SQLite 一致）; 限定名不是任何一侧时照旧只看列名（`SELECT emp.id FROM
+  emp e` 仍可用）
+
+回归: `tests/test_join_where_pushdown_shapes.rs`（`every_join_path_names_a_column_the_same`）、
+`tests/test_join_subquery_reads_the_right_table.rs`（`a_qualifier_that_names_a_side_names_that_sides_column`）。
+
 ### 其它
 
 - **行为变化, 现在是报错**: 相关子查询里不存在的列、多于一行的标量子查询; 窗口来源是 JOIN 时两侧
-  同名的裸列
+  同名的裸列; 被删的列（`DROP COLUMN`）在任何子句、任何路径里; JOIN 里限定名是某一侧、而那一侧没有
+  这一列
+- **行为变化**: 多路 JOIN 路径（三表、两表带 GROUP BY）选出来的列按列名输出（原来照书写的名字）
 - clippy: 清掉 lib 里原有的 9 条警告（UPDATE 按主键取行处的 8 处多余的借用、`crud.rs` 里一个可以
   合并的 `if`）; `materialize_subqueries_checked` 不再要外层表的 schema（相关性只看子查询自己写的
   表名）
 - 文档: `docs/03-sql-operations.md`（UPDATE / DELETE 里的相关 `IN`: 去掉"已知缺口", 改成现在按行
   求值; "相关子查询"一节重写: JOIN 的 SELECT 列表、函数下面、子查询 FROM 是 JOIN 的, 还不支持的
   写法; "窗口函数"一节: 来源是 JOIN 与列名的规矩、GROUP BY 之上的参数、`PARTITION BY` 带表名、
-  `NTILE`、`DISTINCT`, 以及 0.18.9 之前的各种表现）、`docs/16-faq.md`（+3 条）
-- CI: 关闭向量化执行器的回归矩阵 +5 个套件（上面五个）
+  `NTILE`、`DISTINCT`, 以及 0.18.9 之前的各种表现; `DROP COLUMN`: 被删的列在任何子句里都是
+  `Column not found`、列名仍占着; 结果列的名称不随路径变; JOIN 里带限定名的列核对所属的表; 连接
+  里带子查询时每一列是它自己表的那一列; 两表连接的谓词下推与只读点名的列）、`docs/16-faq.md`
+  （+6 条）
+- CI: 关闭向量化执行器的回归矩阵 +5 个套件（上面五个）、再 +3 个（被删的列、连接的谓词
+  下推与输出列名、带子查询的连接）
 - 全量矩阵跑出一处要跟着改的断言: `tests/test_join_equi_with_extra_conditions.rs` 里"LEFT / RIGHT
   JOIN 走通用路径"的那一条（计划文本）—— 它们现在走快路径; 结果那一半不用动
 
 ### 验证
 
-在第四轮最终的源码上（版本号仍是 0.18.8）: 422 个测试二进制（392 个 `test_*` 套件、30 个基准 /
+在本版最终的源码上（版本号仍是 0.18.8）: 425 个测试二进制（395 个 `test_*` 套件、30 个基准 /
 压力 / 探针二进制, 带 `--all-features` 构建）+ lib 单元测试 + 文档测试, 向量化执行器关 / 开各一遍
-—— 各 4,975 条通过、0 失败（413 条是既有的 ignored; lib 571 条、文档测试各 1 条通过）。其中 17 个看
-`CI` 环境变量的二进制不带 `CI=1` 又各跑一遍（两种模式各 17 / 17 通过）。`cargo fmt --check` /
-clippy（0 错误, lib 0 警告; 剩下 8 条在三个既有测试文件里）/ check_sql_cmp 40/40 /
-check_doc_versions / check_docs_language / 公开 API 基线（只有既有的 6 项）/ 两个绑定 crate 的 check /
-`cargo deny check advisories licenses sources` 通过。
+—— 各 4,996 条通过、0 失败（413 条是既有的 ignored; 其中本版新增的 8 个套件 48 条两种模式都是
+全过; lib 571 条、文档测试各 1 条通过）。其中 17 个看 `CI` 环境变量的二进制不带 `CI=1` 又各跑一遍
+（两种模式各 17 / 17 通过）。`cargo fmt --check` / clippy（0 错误, lib 0 警告; 剩下 8 条在三个既有
+测试文件里）/ check_sql_cmp 40/40 / check_doc_versions / check_docs_language / 公开 API 基线（只有
+既有的 6 项）/ 两个绑定 crate 的 check / `cargo deny check advisories licenses sources` 通过。
 
-差分探针（SQLite 3.50.4, 6 种形状各 400 轮、共 289,600 次核对）: 窗口形状的分歧 3,999 → 2,120,
-剩下的 2,120 条是同一批带 UNION 的派生表（不支持）和 TEXT 排序键上的 RANGE 偏移（按设计报错）,
-行一级的分歧一条不剩; 其余五种形状的分歧数与上一轮逐种相同 —— 没有新的分歧。
+差分探针（SQLite 3.50.4; 同一条语句两边各跑一遍, 比较行与列名）:
+
+- 相关子查询 / 窗口函数那批修复之后的源码上, 6 种形状各 400 轮、共 289,600 次核对: 窗口形状的
+  分歧 3,999 → 2,120, 剩下的 2,120 条是同一批带 UNION 的派生表（不支持）和 TEXT 排序键上的 RANGE
+  偏移（按设计报错）, 行一级的分歧一条不剩; 其余五种形状的分歧数与之前逐种相同 —— 没有新的
+  分歧
+- 最终的源码上, 8 种形状各 6,000 轮、外加 32 条带被删列的语句, 共 48,032 条: 0.18.8 上 7,074 条
+  分歧, 本版 0 —— 两表连接的 WHERE 形状与子查询 2,793 条（1,200 条引擎报错、1,593 条行不同）、
+  三表连接 3,715 条（2,140 条行不同、1,575 条列名不同）、窗口 544 条（`NTILE`）、被删的列 22 条
+  （13 条 SQLite 报错而 0.18.8 给了行、9 条行不同）; CTE、UNION、单表的子查询、单表的 WHERE 形状、
+  草稿表上的 DML（两边各 6,000 条全部一致）在两个版本上都是 0
 
 ### 留给维护者
 
@@ -144,13 +267,15 @@ check_doc_versions / check_docs_language / 公开 API 基线（只有既有的 6
   publish 幂等, 没发过的包照常发）。之后建议把两个 macOS 目标并进一个作业（同一台 arm64 runner 上先
   `napi build --target aarch64-apple-darwin` 再 `--target x86_64-apple-darwin`, 各自上传产物）,
   macOS runner 的需求减半, 少一个会被排队取消的作业; 或给这两个作业加 `timeout-minutes` 与失败重试
-- 表的限定名不核对（引擎范围）: `SELECT zz.g FROM w` 只要 `w` 有 `g` 就通过, GROUP BY 是例外
-  （报 `Column not found: zz.g`）; 这一次把它写进了窗口来源是 JOIN 的路径（`d.name` 精确命中, 认不出
-  的限定名按裸名找）
-- 还没做的性能项: 两表快路径把两张表的全部列都读出来再投影（`scan_table_rows_fast`; 按需读列的
-  变体 `scan_table_rows_fast_projected` 已经有了）; 按主键取行的连接路线只推 `列 op 字面量`, `IN` /
-  `BETWEEN` / `OR` / 不带表名的谓词留在连接之后判; 多段表的 `COUNT(*)` 每段约 0.5 ms（1280 段
-  0.63 s）; `ORDER BY` 主键不利用扫描顺序
+- 表的限定名只核对一半（引擎范围）: 限定名是 FROM 里某一侧的（别名 / 表名）时列必须是这一侧的
+  （0.18.9 起）; 限定名不是任何一侧时仍然只看列名 —— `SELECT zz.g FROM w` 只要 `w` 有 `g` 就通过,
+  GROUP BY 是例外（报 `Column not found: zz.g`）。KNN 的几条路径和既有的测试依赖后一种放行
+- `DROP COLUMN` 是逻辑删除: 被删的那一列的旧值还在段文件里（读不到了, 物理回收留给以后的
+  vacuum 变体）—— 删列不等于抹掉敏感数据。列名也还占着: 之后 `ALTER TABLE t ADD COLUMN f …`
+  报 `Column 'f' already exists in table 't'`, 而 `DESCRIBE t` 里看不到这一列（本版没有改动）
+- 还没做的性能项: 按主键取行的连接路线右侧的行是整行从列存里取出来的（按需读列只省了左侧）;
+  多路路径（三表、两表带 GROUP BY）的下推仍只认 `列 op 字面量`; 多段表的 `COUNT(*)` 每段约
+  0.5 ms（1280 段 0.63 s）; `ORDER BY` 主键不利用扫描顺序
 - 差分探针（SQLite 3.50.4）剩下的分歧都是不支持的语法或既定设计: 派生表 / `IN (SELECT …)` 里的
   UNION、FROM 里带括号的连接、行值 IN、`RECURSIVE` 关键字、`SELECT 1 UNION SELECT 1.0` 的类型、
   TEXT 排序键上的 RANGE 偏移报错、INSERT … SELECT / UPDATE 的严格类型、`INSERT … VALUES` 少写

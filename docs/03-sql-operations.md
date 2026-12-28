@@ -202,7 +202,19 @@ ALTER TABLE t FORGET MISSING SEGMENTS;
   without DEFAULT, and indexed columns are rejected. Physical reclamation
   is deferred to a future vacuum variant. `DESCRIBE t` and the CLI's
   `.schema t` list the columns that remain (v0.18.8: they listed the dropped
-  ones too, while `SELECT` on one of them said `Column not found`).
+  ones too, while `SELECT` on one of them said `Column not found`). Since
+  0.18.9 naming the column is `Column not found` wherever a statement can
+  name one — the SELECT list, `WHERE`, `ORDER BY`, an aggregate,
+  `GROUP BY` / `HAVING`, `DELETE`, `UPDATE … SET`, an `ON` condition, a
+  subquery — and `SELECT *` leaves it out, over a single table and over a
+  JOIN. Until then only the SELECT list of a single-table statement refused
+  it: `WHERE f > 1`, `COUNT(f)` and `ORDER BY f` read the values the column
+  held before the drop — `DELETE FROM t WHERE f > 1` deleted rows by them —
+  and every join path listed the column in `SELECT *` and let `t.f` be read.
+  The name stays taken: `ALTER TABLE t ADD COLUMN f …` after the drop is
+  refused (`Column 'f' already exists in table 't'`). A column of that name
+  on another table of the join is a column of its own — `SELECT d.f FROM t
+  JOIN d ON …` reads `d.f`.
 - `AUTO_INCREMENT = N` (v0.18.8): where the counter of an `AUTO_INCREMENT`
   table stands — the next row gets `N`. It works on a table that has seen no
   insert, and it is kept across a reopen. A value at or below the highest key
@@ -523,7 +535,10 @@ replaces the column name. An unaliased expression is named by convention:
 | `v * 2`, `UPPER(name)`, `1 + 1` | `expr_<SELECT position>` (`expr_0` is the first item) |
 | `id % 3` that is also a `GROUP BY` key (`… GROUP BY id % 3`) | the SQL text, `id % 3` — the name `HAVING` / `ORDER BY` refer to it by |
 
-The name does not depend on which execution path ran, and `COUNT(g)` and
+The name does not depend on which execution path ran — before 0.18.9 the
+path of three tables, and that of two with a `GROUP BY`, named a selected
+column as written (`a.id`, `d.k`; regression:
+`tests/test_join_where_pushdown_shapes.rs`) — and `COUNT(g)` and
 `COUNT(DISTINCT g)` never share a name. Reference a value by an alias when
 you need a stable name — one SELECT item cannot refer to another item's
 alias (`SELECT g AS w, w * 2 AS d` raises `ColumnNotFound`). The last row
@@ -582,11 +597,15 @@ A column that no table of the join has is an error, wherever the statement
 names it — the SELECT list, `WHERE`, an `ON` condition, `GROUP BY`,
 `HAVING`, `ORDER BY`: `… FROM emp JOIN dept ON emp.id = dept.id WHERE
 nosuch = 1` raises `Column not found: nosuch` (before 0.18.8 the statement
-was accepted and answered with no row). The table part of a qualified name
-is not what is checked: `SELECT emp.id FROM emp e` is still accepted, as
-before. A bare name in `GROUP BY` / `HAVING` / `ORDER BY` may be an output
-column of the SELECT list (`HAVING c > 1` for `COUNT(*) AS c`); what it then
-refers to is decided where the clause runs.
+was accepted and answered with no row). A qualifier that names a side of the
+FROM — its alias, or its name when it has no alias — has to have the column:
+`SELECT emp.budget FROM emp JOIN dept ON …` raises `Column not found:
+emp.budget` when only `dept` has `budget` (before 0.18.9 the bare name alone
+was checked, and the column read was `dept.budget`). A qualifier that names
+no side of the FROM is still judged by the column alone: `SELECT emp.id FROM
+emp e` is accepted, as before. A bare name in `GROUP BY` / `HAVING` /
+`ORDER BY` may be an output column of the SELECT list (`HAVING c > 1` for
+`COUNT(*) AS c`); what it then refers to is decided where the clause runs.
 
 A table joined with itself keeps its own name on the un-aliased side:
 `SELECT t.id, c.id FROM t JOIN t c ON c.id = t.id` compares the two sides,
@@ -661,6 +680,43 @@ one table with every row of the other and evaluated the condition on each pair
 — 12 seconds for two 4096-row tables — unless every other conjunct was a
 `column op literal` of one side. Regression:
 `tests/test_join_equi_with_extra_conditions.rs`.
+
+A subquery in the WHERE of a join — `EXISTS (…)`, a correlated `IN (SELECT
+…)`, a scalar subquery — or a subquery in the SELECT list does not change
+what the other columns of the statement read: each is the column of the
+table it names.
+
+```sql
+SELECT c.cid, p.id FROM c JOIN p ON c.cid = p.id
+ WHERE p.g = 1 AND EXISTS (SELECT 1 FROM p);                 -- p.g, as without the subquery
+SELECT c.cid, (SELECT COUNT(*) FROM c AS x WHERE x.g = p.g) AS n
+  FROM c JOIN p ON c.cid = p.id;                             -- counts by p.g
+```
+
+Before 0.18.9 a subquery in the WHERE took the statement to the general
+path, which binds the columns of each row by position from a schema of the
+joined row — and the right table's columns carried the positions of their
+own table there, the same numbers as the left table's columns: `p.g` was
+read as `c.g` (the first statement gave one row where two were right),
+`p.id IS NOT NULL` as `c.cid` (the padded rows of a `LEFT JOIN` came
+through), and a correlated subquery of the SELECT list was given `c.g` for
+`p.g`. A join of three tables, or two with a `GROUP BY`, with a subquery in
+its WHERE returned no row at all — that path reads the WHERE without running
+subqueries and took the failure for "no row". Regression:
+`tests/test_join_subquery_reads_the_right_table.rs`.
+
+A two-table equi-join (with a `WHERE`, `ORDER BY`, `LIMIT`, expressions)
+reads, from each table, only the columns the statement names, and applies
+every condition of the WHERE that names one table's columns alone to that
+table's rows before joining — an `IN`, a `BETWEEN`, an `OR`, a negation, a
+function or a bare column name as much as `column op literal`. On the side
+a `LEFT` / `RIGHT JOIN` pads with NULLs a condition is taken before the join
+only when it is not TRUE on NULLs (`IS NULL`, `COALESCE(col, 0) = 0` and
+the like stay after it, so the padded rows come out as they should). Before
+0.18.9 only `alias.column op literal` was applied before the join and both
+tables were read whole — a join of two tables with a `VECTOR` or a long
+`TEXT` column decoded them for `SELECT a.id FROM a JOIN b …` as well.
+Regression: `tests/test_join_where_pushdown_shapes.rs`.
 
 ### WHERE Conditions
 

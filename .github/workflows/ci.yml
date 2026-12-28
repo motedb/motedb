@@ -276,7 +276,12 @@ jobs:
       # 只写一侧的连接条件; 再一个: 连接的键（TEXT 主键、TIMESTAMP / DATE / BLOB 列）、
       # 连接条件的书写顺序与无 ORDER BY 的连接; 再两个: 按整数主键取行的连接（表比主键
       # 缓存大、32 位之外的键）、等值再加条件的 `ON`; 再一个: 连接的键跟着 `=` 走
-      # （BOOLEAN↔INT、-0.0、恰好是浮点数的大整数、带聚合的 DATE↔TIMESTAMP、ASOF）。
+      # （BOOLEAN↔INT、-0.0、恰好是浮点数的大整数、带聚合的 DATE↔TIMESTAMP、ASOF）;
+      # 再五个（0.18.9 的第一批）: 相关子查询的绑定、窗口函数的三组（DISTINCT 被丢掉 /
+      # PARTITION BY 带表名 / NTILE、来源是 JOIN、GROUP BY 之上的参数）、LEFT / RIGHT
+      # JOIN 的快路径; 再三个（第二批）: `DROP COLUMN` 之后被删的列、两表连接的谓词
+      # 下推（IN / BETWEEN / OR / 函数 / 不带表名）与每条路径的输出列名、带子查询的
+      # JOIN 读右表的列。
       - name: regression matrix with the vectorized executor off (MOTE_VEC=off)
         if: matrix.os == 'ubuntu-latest'
         env:
@@ -401,6 +406,9 @@ jobs:
             --test test_window_over_join \
             --test test_window_over_group_by_arguments \
             --test test_outer_join_fast_path \
+            --test test_dropped_column_unreadable \
+            --test test_join_where_pushdown_shapes \
+            --test test_join_subquery_reads_the_right_table \
             -- --test-threads=1
       - name: diagnostics (per-binary pass → step summary + annotations)
         if: failure()
