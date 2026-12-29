@@ -1058,23 +1058,10 @@ impl Parser {
                 let expr = self.parse_expr(0)?;
                 crate::sql::executor::QueryExecutor::expr_to_column_name(&expr)
             } else {
-                // 尝试 plain 列名; 若后面还有表达式 token (运算符/字面量),
-                // 回退重解析为完整表达式。
+                // 尝试 plain 列名; 若后面还有表达式 token, 回退重解析为完整表达式。
                 let save = self.position;
                 if let Ok(name) = self.parse_qualified_column_name() {
-                    let expr_next = matches!(
-                        self.current().token_type,
-                        TokenType::Percent
-                            | TokenType::Plus
-                            | TokenType::Minus
-                            | TokenType::Star
-                            | TokenType::Slash
-                            | TokenType::Integer
-                            | TokenType::Float
-                            | TokenType::String(_)
-                            | TokenType::LParen
-                    );
-                    if !expr_next {
+                    if self.group_by_item_ends() {
                         items.push(name);
                         if !self.match_token(TokenType::Comma) {
                             break;
@@ -1092,6 +1079,32 @@ impl Parser {
             }
         }
         Ok(items)
+    }
+
+    /// 🔴 0.18.9: whether the GROUP BY item just read as a column name is
+    /// complete — the next token separates the items, ends the clause or
+    /// closes the enclosing query. Anything else continues the expression
+    /// (`g IS NULL`, `g IN (…)`, `g BETWEEN … AND …`, `g = 1`, `NOT g` …).
+    /// The old test listed the arithmetic operators and literals only, so
+    /// `GROUP BY g IS NULL` stopped after `g` and the statement died with
+    /// "Multiple statements are not supported" (`IS` / `IN` / `BETWEEN` work
+    /// in the SELECT list, in HAVING and in ORDER BY).
+    fn group_by_item_ends(&self) -> bool {
+        matches!(
+            self.current().token_type,
+            TokenType::Comma
+                | TokenType::Having
+                | TokenType::Order
+                | TokenType::Limit
+                | TokenType::Offset
+                | TokenType::Latest
+                | TokenType::Union
+                | TokenType::Intersect
+                | TokenType::Except
+                | TokenType::RParen
+                | TokenType::Semicolon
+                | TokenType::Eof
+        )
     }
 
     /// Parse a column reference that may be table-qualified: `name` or `tbl.name`.

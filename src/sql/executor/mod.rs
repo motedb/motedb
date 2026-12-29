@@ -8432,6 +8432,33 @@ impl QueryExecutor {
                             store.release_pages_only();
                             return Ok(result);
                         }
+                        // 🔴 0.18.9: DISTINCT of plain columns, with or without a
+                        // WHERE — the batch kernel (typed set over the column
+                        // batches, no row materialized; 1M rows: `SELECT
+                        // DISTINCT g` 70 → 3 ms, `… WHERE v > 100` 94 → 6 ms).
+                        // It declines what it does not cover; the paths below
+                        // then run as before.
+                        if stmt.distinct
+                            && !self.has_aggregates(&stmt.columns)
+                            && stmt.group_by.is_none()
+                            && stmt.having.is_none()
+                            && stmt.order_by.is_none()
+                            && stmt.limit.is_none()
+                            && stmt.offset.is_none()
+                        {
+                            let schema = self.db.get_table_schema(table_name)?;
+                            if let Some(out) =
+                                crate::sql::vector_exec::try_vec_distinct(&store, &schema, stmt)?
+                            {
+                                let columns = self
+                                    .build_select_columns(&stmt.columns, &schema)
+                                    .unwrap_or_default();
+                                return Ok(StreamingQueryResult::SelectReady {
+                                    columns,
+                                    rows: out.rows,
+                                });
+                            }
+                        }
                         // DISTINCT (no aggregate, no GROUP BY/HAVING): multi-segment scan + dedup.
                         if stmt.distinct
                             && !self.has_aggregates(&stmt.columns)
@@ -15470,6 +15497,58 @@ impl QueryExecutor {
                 name.push_str(" END");
                 name
             }
+            // 🔴 0.18.9: the other shapes `GROUP BY` takes as keys — `g IS NULL`,
+            // `g BETWEEN 1 AND 2`, `g IN (…)`, `g LIKE 'a%'` — are named by their
+            // SQL text like the rest. Before, the Debug form was the name:
+            // `SELECT g IS NULL, MIN(g) … GROUP BY g IS NULL` named its first
+            // column `IsNull { expr: Column("g"), negated: false }`.
+            Expr::IsNull { expr, negated } => format!(
+                "{} IS {}NULL",
+                Self::expr_to_column_name(expr),
+                if *negated { "NOT " } else { "" }
+            ),
+            Expr::Between {
+                expr,
+                low,
+                high,
+                negated,
+            } => format!(
+                "{} {}BETWEEN {} AND {}",
+                Self::expr_to_column_name(expr),
+                if *negated { "NOT " } else { "" },
+                Self::expr_to_column_name(low),
+                Self::expr_to_column_name(high)
+            ),
+            Expr::In {
+                expr,
+                list,
+                negated,
+            } => format!(
+                "{} {}IN ({})",
+                Self::expr_to_column_name(expr),
+                if *negated { "NOT " } else { "" },
+                list.iter()
+                    .map(Self::expr_to_column_name)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Expr::Like {
+                expr,
+                pattern,
+                negated,
+                escape,
+            } => {
+                let mut name = format!(
+                    "{} {}LIKE {}",
+                    Self::expr_to_column_name(expr),
+                    if *negated { "NOT " } else { "" },
+                    Self::expr_to_column_name(pattern)
+                );
+                if let Some(c) = escape {
+                    name.push_str(&format!(" ESCAPE '{c}'"));
+                }
+                name
+            }
             _ => format!("{:?}", expr),
         }
     }
@@ -20680,12 +20759,18 @@ impl QueryExecutor {
             // 与 FunctionCall 的组键表达式同待遇 — 在组的代表行上求值
             // (组内每行共享组键, `SELECT b % 3 … GROUP BY b % 3` 合法,
             // SQLite 语义; 此前直接报 "must be in GROUP BY")。
-            Expr::BinaryOp { .. } | Expr::UnaryOp { .. } | Expr::Case { .. } => {
-                match rows.first() {
-                    Some(row) => self.evaluator.eval(expr, row),
-                    None => Ok(Value::Null),
-                }
-            }
+            // 🔴 0.18.9: `h IS NULL`、`h BETWEEN 1 AND 9`、`h IN (1, 2)`、`s LIKE
+            // 'a%'` 也是组键的写法（`GROUP BY` 从这一版起接受它们）, 同样对待。
+            Expr::BinaryOp { .. }
+            | Expr::UnaryOp { .. }
+            | Expr::Case { .. }
+            | Expr::IsNull { .. }
+            | Expr::Between { .. }
+            | Expr::In { .. }
+            | Expr::Like { .. } => match rows.first() {
+                Some(row) => self.evaluator.eval(expr, row),
+                None => Ok(Value::Null),
+            },
             // 🔓 v2 窗口路径: base 把窗口列改写为 NULL 字面量 — 常量在
             // GROUP BY 上下文合法(每个输出行都是这个常量)。
             Expr::Literal(v) => Ok(v.clone()),
@@ -23784,7 +23869,14 @@ impl QueryExecutor {
         {
             return Ok(());
         }
-        let sides = match stmt.from.as_ref().and_then(|f| self.join_table_sides(f)) {
+        let from = stmt.from.as_ref().expect("checked above");
+        // 🔴 0.18.9: before the early return below — a derived table in the
+        // FROM has no schema to check against, but its ON clauses scope
+        // like any other.
+        let mut all_sides = Vec::new();
+        Self::from_side_names(from, &mut all_sides);
+        Self::check_on_scope(from, &all_sides)?;
+        let sides = match self.join_table_sides(from) {
             Some(sides) => sides,
             None => return Ok(()),
         };
@@ -23901,6 +23993,71 @@ impl QueryExecutor {
             }
         }
         Ok(())
+    }
+
+    /// 🔴 0.18.9: every `ON` names tables of its own join only. A qualifier
+    /// that is a table of the statement but not of that join — `a JOIN b ON
+    /// b.k = c.k JOIN c ON a.g = c.k`, `c` before it is joined — is an error,
+    /// as in PostgreSQL and MySQL. The condition was dropped without a word
+    /// and the join ran as a cross product: 6 rows where the condition leaves
+    /// 2. A qualifier that is no table of the statement is left to the
+    /// bare-name fallback the KNN paths rely on (see `check_unknown_columns`).
+    ///
+    /// Names only, no schemas: a derived table or a table function in the
+    /// FROM takes its alias, exactly as a qualifier writes it.
+    fn check_on_scope(from: &TableRef, all: &[String]) -> Result<()> {
+        let TableRef::Join {
+            left,
+            right,
+            on_condition,
+            ..
+        } = from
+        else {
+            return Ok(());
+        };
+        let mut scope = Vec::new();
+        Self::from_side_names(left, &mut scope);
+        Self::from_side_names(right, &mut scope);
+        let mut names = Vec::new();
+        Self::collect_column_names(on_condition, &mut names);
+        for name in names {
+            let Some((qual, _)) = name.split_once('.') else {
+                continue;
+            };
+            if scope.iter().any(|s| s.eq_ignore_ascii_case(qual)) {
+                continue;
+            }
+            if all.iter().any(|s| s.eq_ignore_ascii_case(qual)) {
+                return Err(MoteDBError::Query(format!(
+                    "ON clause references table '{qual}' before it is joined"
+                )));
+            }
+        }
+        Self::check_on_scope(left, all)?;
+        Self::check_on_scope(right, all)
+    }
+
+    /// The names a qualifier may use for every table of a FROM subtree, in
+    /// order: the alias when there is one (and the table's own name — the
+    /// executor accepts both), the alias of a derived table, the name of a
+    /// table function.
+    fn from_side_names(from: &TableRef, out: &mut Vec<String>) {
+        match from {
+            TableRef::Table { name, alias } => {
+                if let Some(alias) = alias {
+                    if !alias.eq_ignore_ascii_case(name) {
+                        out.push(alias.clone());
+                    }
+                }
+                out.push(name.clone());
+            }
+            TableRef::Join { left, right, .. } => {
+                Self::from_side_names(left, out);
+                Self::from_side_names(right, out);
+            }
+            TableRef::Subquery { alias, .. } => out.push(alias.clone()),
+            TableRef::TableFn { name, .. } => out.push(name.clone()),
+        }
     }
 
     /// JOIN 每一侧的（输出前缀: 别名或表名, 列名集合）。任何一侧是子查询、或者是取
@@ -24715,6 +24872,10 @@ impl QueryExecutor {
             // inserted by it and still only in the write_set. Such a row is
             // updated there; it has no storage version to write or to undo.
             let mut existing_in_write_set = false;
+            // 🔴 0.18.9: a storage row carrying a buffered UPDATE of this
+            // transaction. Its visible version is the buffered one, and the
+            // replacement joins that buffer instead of writing storage.
+            let mut existing_pending = false;
             let existing: Option<(RowId, Row)> = match (&proposed_pk, txn_id) {
                 (Some(pk_value), None) => {
                     let pk_value = pk_value.clone();
@@ -24728,25 +24889,38 @@ impl QueryExecutor {
                     found
                 }
                 (Some(pk_value), Some(_tid)) => {
-                    // In-transaction: merge storage scan with the write_set so
-                    // rows INSERTed earlier in this transaction are found.
+                    // In-transaction: this transaction's own INSERTs (the
+                    // write_set) are found first; storage comes next, as this
+                    // transaction sees it. 🔴 0.18.9: a row buffered-DELETEd
+                    // earlier is gone (no conflict — the insert below
+                    // re-creates the key); a row with a buffered UPDATE is
+                    // found at its pending value. Seen raw, a deleted row
+                    // made `INSERT OR IGNORE` skip the insert, and a pending
+                    // value made DO UPDATE build on the pre-UPDATE row.
                     let pk_pos = pk_position.expect(
                         "checked above for DoUpdate; other actions skip conflict on None pk",
                     );
                     let pk_value = pk_value.clone();
                     let mut found = None;
-                    for result in self.db.scan_table_rows_streaming(&stmt.table)? {
-                        let (rid, row) = result?;
+                    for (rid, row) in self.txn_write_set_rows(&stmt.table) {
                         if row.get(pk_pos) == Some(&pk_value) {
                             found = Some((rid, row));
+                            existing_in_write_set = true;
                             break;
                         }
                     }
                     if found.is_none() {
-                        for (rid, row) in self.txn_write_set_rows(&stmt.table) {
+                        for result in self.db.scan_table_rows_streaming(&stmt.table)? {
+                            let (rid, row) = result?;
                             if row.get(pk_pos) == Some(&pk_value) {
-                                found = Some((rid, row));
-                                existing_in_write_set = true;
+                                match self.txn_lookup_row(&stmt.table, rid) {
+                                    Some(None) => {}
+                                    Some(Some(visible)) => {
+                                        found = Some((rid, visible));
+                                        existing_pending = true;
+                                    }
+                                    None => found = Some((rid, row)),
+                                }
                                 break;
                             }
                         }
@@ -24781,6 +24955,12 @@ impl QueryExecutor {
                                     rid,
                                     new_row,
                                 )?;
+                                affected_rows += 1;
+                                continue;
+                            }
+                            if existing_pending {
+                                // 🔴 0.18.9: replace the buffered version.
+                                self.txn_chain_pending_row(tid, &stmt.table, rid, new_row)?;
                                 affected_rows += 1;
                                 continue;
                             }
@@ -24864,6 +25044,14 @@ impl QueryExecutor {
                                     &existing_row,
                                     updated_row,
                                 )?;
+                                affected_rows += 1;
+                                continue;
+                            }
+                            if existing_pending {
+                                // 🔴 0.18.9: built on the buffered version
+                                // (existing_row is the pending value) — the
+                                // result goes back into the buffer.
+                                self.txn_chain_pending_row(tid, &stmt.table, rid, updated_row)?;
                                 affected_rows += 1;
                                 continue;
                             }
@@ -25990,21 +26178,30 @@ impl QueryExecutor {
 
             // 🔒 M2: inside a transaction, buffer the DELETE (drop any
             // pending UPDATE for the row — DELETE subsumes it) — storage is
-            // tombstoned once at COMMIT.
+            // tombstoned once at COMMIT. 🔴 0.18.9: the dropped UPDATE keeps
+            // its undo snapshot (ROLLBACK TO restores it), and the delete
+            // record carries the STORAGE version — the one COMMIT tombstones
+            // and removes from the indexes.
             if let Some(tid) = self.current_txn_id() {
                 if row_subqueries {
                     deferred_storage.push((row_id, row));
                     affected_rows += 1;
                     continue;
                 }
-                let _ = self
-                    .db
-                    .txn_coordinator
-                    .remove_pending_update(tid, &stmt.table, row_id);
-                let _ =
+                let prior =
                     self.db
                         .txn_coordinator
-                        .record_pending_delete(tid, &stmt.table, row_id, row)?;
+                        .subsume_pending_update(tid, &stmt.table, row_id)?;
+                let stored_row = match &prior {
+                    Some((old, _)) => old.clone(),
+                    None => row,
+                };
+                let _ = self.db.txn_coordinator.record_pending_delete(
+                    tid,
+                    &stmt.table,
+                    row_id,
+                    stored_row,
+                )?;
                 affected_rows += 1;
                 continue;
             }
@@ -26061,15 +26258,19 @@ impl QueryExecutor {
         if row_subqueries {
             if let Some(tid) = self.current_txn_id() {
                 for (row_id, row) in deferred_storage {
-                    let _ = self
-                        .db
-                        .txn_coordinator
-                        .remove_pending_update(tid, &stmt.table, row_id);
+                    let prior =
+                        self.db
+                            .txn_coordinator
+                            .subsume_pending_update(tid, &stmt.table, row_id)?;
+                    let stored_row = match &prior {
+                        Some((old, _)) => old.clone(),
+                        None => row,
+                    };
                     let _ = self.db.txn_coordinator.record_pending_delete(
                         tid,
                         &stmt.table,
                         row_id,
-                        row,
+                        stored_row,
                     )?;
                 }
                 for ws_row_id in deferred_write_set {
@@ -26289,6 +26490,42 @@ impl QueryExecutor {
     /// pending buffered update of a storage row). Evaluates SET against the
     /// buffered version, then updates the owning buffer in place — storage
     /// is never touched.
+    /// 🔴 0.18.9: `INSERT OR REPLACE` / `ON CONFLICT DO UPDATE` on a row that
+    /// carries a buffered UPDATE of this transaction — the new version
+    /// replaces the buffered one. The row stays storage-resident and COMMIT
+    /// applies it once; the snapshot lets ROLLBACK TO a savepoint restore
+    /// the earlier buffered value. (Written to storage as it was, the stale
+    /// buffered version came back on top at COMMIT — the replacement was
+    /// lost — and the scans kept showing the old row.)
+    fn txn_chain_pending_row(
+        &self,
+        tid: u64,
+        table: &str,
+        row_id: RowId,
+        new_row: Row,
+    ) -> Result<()> {
+        // The first pre-transaction snapshot stays the old value (the
+        // commit-time index delta spans it); only the new value changes.
+        let old = self
+            .db
+            .txn_coordinator
+            .get_pending_old(tid, table, row_id)?
+            .or_else(|| self.db.get_table_row(table, row_id).ok().flatten())
+            .unwrap_or_else(|| new_row.clone());
+        let prior = self.db.txn_coordinator.record_pending_update(
+            tid,
+            table,
+            row_id,
+            old,
+            new_row,
+            self.db.row_commit_stamp_of(table, row_id),
+        )?;
+        self.db
+            .txn_coordinator
+            .record_pending_snapshot(tid, row_id, table, prior)?;
+        Ok(())
+    }
+
     fn apply_txn_update_to_buffered(
         &self,
         stmt: &UpdateStmt,
@@ -26737,13 +26974,14 @@ impl QueryExecutor {
             // 🔒 M1/M2 boundary: a DELETE of a row carrying a pending
             // buffered UPDATE must DROP that pending entry — otherwise
             // COMMIT appends the updated version after the tombstone and
-            // newest-wins resurrects the deleted row.
+            // newest-wins resurrects the deleted row. 🔴 0.18.9: dropped
+            // with its undo snapshot, so ROLLBACK TO a savepoint taken
+            // before the DELETE brings the UPDATE back.
             if in_txn {
                 if let Some(tid) = self.current_txn_id() {
-                    let _ = self
-                        .db
+                    self.db
                         .txn_coordinator
-                        .remove_pending_update(tid, &stmt.table, row_id);
+                        .subsume_pending_update(tid, &stmt.table, row_id)?;
                 }
             }
             // 🔑 Transaction visibility: a row deleted earlier in this txn

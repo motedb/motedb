@@ -2250,11 +2250,12 @@ impl Database {
                 }
                 Plan::Delete => {
                     // Mirror execute_delete_pk: drop a pending UPDATE first so
-                    // COMMIT can't resurrect the row via newest-wins.
+                    // COMMIT can't resurrect the row via newest-wins (0.18.9:
+                    // with its undo snapshot, for ROLLBACK TO).
                     let _ = self
                         .inner
                         .txn_coordinator
-                        .remove_pending_update(tid, table, row_id);
+                        .subsume_pending_update(tid, table, row_id)?;
                     match self.query_executor.txn_lookup_row_pub(table, row_id) {
                         Some(None) => {}
                         Some(Some(_)) => {

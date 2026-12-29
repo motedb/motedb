@@ -2361,6 +2361,14 @@ impl QueryExecutor {
         let is_star = stmt.columns.iter().any(|c| matches!(c, SelectColumn::Star));
         let where_clause = stmt.where_clause.clone();
 
+        // 🔴 0.18.9: the segment scan must include what this transaction wrote
+        // straight to storage — the upsert's DO UPDATE, the direct DELETE of
+        // INSERT OR REPLACE, undo replays. Those versions sit in the write
+        // buffer until a flush; the caller that takes the pending-rows
+        // shortcut skipped it, and the scan handed back the pre-write row
+        // (`UPDATE … ON CONFLICT DO UPDATE`, then `WHERE v > …` saw the old
+        // value) while every path that flushed first saw the new one.
+        let _ = store.prepare_for_query();
         let all_rows = Self::txn_overlaid_rows(store, &ws_rows, &deleted, &pending);
 
         // WHERE filter + projection.
