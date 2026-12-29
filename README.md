@@ -31,7 +31,7 @@ directly on Colab; `pip install motedb-python` is the only prerequisite.
 
 A minimal, runnable example (`examples/hello_world.rs`):
 
-```rust
+```rust,no_run
 use motedb::{Database, QueryResult};
 
 fn main() -> motedb::Result<()> {
@@ -127,7 +127,7 @@ run a zero-copy byte-distance kernel (page-cache bandwidth floor).
 
 ## Architecture
 
-```
+```text
 ┌─────────────────────────────────────────────────────┐
 │                     MoteDB                           │
 ├──────────┬──────────┬──────────┬───────────────────┤
@@ -156,14 +156,14 @@ thread errors) through the standard [`log`](https://docs.rs/log) facade. The
 library installs **no logger itself** — your application chooses one (e.g.
 `env_logger`, `tracing`, `slog`) and controls verbosity:
 
-```rust
+```rust,no_run
 fn main() {
     // Install a logger (env_logger reads RUST_LOG).
     let _ = env_logger::Builder::from_env(
         env_logger::Env::default().default_filter_or("off")
     ).try_init();
 
-    let db = motedb::Database::create("my_data").unwrap();
+    let _db = motedb::Database::create("my_data").unwrap();
     // ...
 }
 ```
@@ -332,19 +332,22 @@ motedb = { version = "0.18", default-features = false, features = ["jemalloc"] }
 
 Pick a preset that matches your device, or start from one and override fields:
 
-```rust
+```rust,no_run
 use motedb::{Database, DBConfig};
 
-// Edge device (low memory, periodic fsync, single write partition)
-let config = DBConfig::for_edge();
+fn main() -> motedb::Result<()> {
+    // Edge device (low memory, periodic fsync, single write partition)
+    let _edge = DBConfig::for_edge();
 
-// Robotics (fast sensor ingestion, vector support)
-let config = DBConfig::for_robotics();
+    // Robotics (fast sensor ingestion, vector support)
+    let _robotics = DBConfig::for_robotics();
 
-// Embodied AI (vision-language models, real-time control loops)
-let config = DBConfig::for_embodied();
+    // Embodied AI (vision-language models, real-time control loops)
+    let config = DBConfig::for_embodied();
 
-let db = Database::create_with_config("my_data", config)?;
+    let _db = Database::create_with_config("my_data", config)?;
+    Ok(())
+}
 ```
 
 See [`docs/`](docs/) for the full configuration reference and per-field docs.

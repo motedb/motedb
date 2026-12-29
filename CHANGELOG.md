@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased]
+
+- `cargo test --doc` now compiles the Rust examples in the README.
+
 ## [0.18.8] — 2026-12-26
 
 ### 🔴 连接按整数主键取行: 表比主键缓存大时丢行, 32 位之外的键配错行
