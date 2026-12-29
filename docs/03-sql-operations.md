@@ -338,6 +338,24 @@ Semantics:
 - Works inside explicit transactions, including against rows inserted
   earlier in the same transaction (v0.18.8: such an upsert used to write
   through to storage and survive a `ROLLBACK`).
+- Inside a transaction the conflict check goes by what the transaction
+  sees. A row it has deleted does not exist: `DELETE FROM sensors WHERE id
+  = 8; INSERT OR IGNORE INTO sensors VALUES (8, …)` inserts the key again
+  (`OR REPLACE`, `DO UPDATE` and a plain `INSERT` likewise). A row it has
+  updated is taken at its buffered value: `DO UPDATE` builds on the value
+  the transaction wrote, `OR REPLACE` replaces it, and a `ROLLBACK TO` a
+  savepoint taken before that brings the buffered value back. Before
+  0.18.9 the check read raw storage — a deleted row still counted as
+  existing, so `INSERT OR IGNORE` skipped the insert; `OR REPLACE` of an
+  updated row was lost and the pre-UPDATE row was what `COMMIT` persisted;
+  `DO UPDATE` built on the storage version and dropped the transaction's
+  own earlier changes; and `UPDATE …; SAVEPOINT s; DELETE …; ROLLBACK TO s`
+  brought the row back at its pre-UPDATE value, which `COMMIT` then kept.
+  Reads after a write that went straight to storage (the `DO UPDATE` of a
+  storage row, the direct `DELETE` of `OR REPLACE`) saw the new version
+  from the second statement on only — the first `WHERE v > …` after it
+  answered with the old value. Regression:
+  `tests/test_txn_upsert_delete_visibility.rs`.
 - `affected_rows` counts inserted + updated rows; skipped rows count 0.
 - Not yet supported on `TIMESERIES` tables.
 
@@ -729,6 +747,18 @@ tables were read whole — a join of two tables with a `VECTOR` or a long
 `TEXT` column decoded them for `SELECT a.id FROM a JOIN b …` as well.
 Regression: `tests/test_join_where_pushdown_shapes.rs`.
 
+Every `ON` names tables joined so far only — the two sides of its own join
+and everything to the left of it. `SELECT … FROM a JOIN b ON b.k = c.k
+JOIN c ON a.g = c.k` raises `ON clause references table 'c' before it is
+joined` (SQLite refuses the `LEFT JOIN` form the same way, PostgreSQL and
+MySQL both), with an alias, a derived table or a table function in that
+place too; `… a JOIN b ON a.g = b.k JOIN c ON b.k = c.k` reads `b` in the
+second `ON` as before. Before 0.18.9 the statement was accepted and the
+condition dropped without a word: the first join ran as a cross product
+(six rows where the proper nesting gives two). A qualifier that is no table
+of the statement is left to the bare-name lookup, as before. Regression:
+`tests/test_join_on_scope.rs`.
+
 ### WHERE Conditions
 
 Supported operators:
@@ -1078,6 +1108,31 @@ paths — `STDDEV(x)` next to a constant or a column that is not a group key,
 `STDDEV(x) * 2` — aborted the process with a stack overflow. Regression:
 `tests/test_aggregate_general_path_stddev.rs`.
 
+A `GROUP BY` key may be a predicate — `g IS NULL`, `g IS NOT NULL`,
+`g BETWEEN 1 AND 2` (or `NOT BETWEEN`), `g IN (1, 3)` (or `NOT IN`),
+`s LIKE 'a%'` (or `NOT LIKE`) — alone or next to other keys, under an
+alias or an ordinal, with `WHERE`, `HAVING` naming the key, and `ORDER BY`
+the key or an aggregate:
+
+```sql
+SELECT g IS NULL, COUNT(*) FROM t GROUP BY g IS NULL ORDER BY 1;
+SELECT s, g BETWEEN 1 AND 2, SUM(v) FROM t GROUP BY s, g BETWEEN 1 AND 2
+ ORDER BY 1, 2;
+```
+
+The result column of such a key is named by its SQL text (`g IS NULL`,
+`g NOT IN (1, 3)`), as in SQLite, and holds a boolean (`false` / `true`;
+SQLite, which has no boolean type, gives `0` / `1`). Such a key goes
+through the row path's grouping — the batch `GROUP BY` takes columns and
+arithmetic keys. Before 0.18.9 the parser ended the key after the column
+name and the statement failed with `Multiple statements are not
+supported`; through an ordinal it grouped, but the SELECT item was refused
+(`Non-aggregate expressions in SELECT with GROUP BY must be in GROUP BY
+clause`). A key
+that holds a subquery (`GROUP BY v IN (SELECT …)`) is not supported
+(`Subquery evaluation must be done by executor`). Regression:
+`tests/test_group_by_predicate_keys.rs`.
+
 #### Deleted and updated rows on a table of several segments
 
 A table lives in segments: a checkpoint leaves a large base, what is written
@@ -1092,6 +1147,21 @@ path as soon as the table had one tombstone and went row by row until the
 next full merge — 25 ms and 130–160 ms on the same table — and
 `SELECT COUNT(*) FROM t` with nothing else reads the row counter (6 µs on
 any table).
+
+The same holds for a two-table join with a `GROUP BY` (`SELECT d.zone,
+COUNT(*), SUM(f.v) FROM facts f JOIN dim d ON f.d = d.id GROUP BY d.zone`:
+9 ms before and after a `DELETE` or an `UPDATE`; before 0.18.9 it went row
+by row as soon as either table had a tombstone, 208 ms), and three more
+shapes are batch shapes now: `COUNT(DISTINCT col)` (1M rows: 0.7 ms with
+one column, 4 ms as `SELECT g, COUNT(DISTINCT v) … GROUP BY g`; before,
+76 ms and 141 ms), `SELECT DISTINCT col FROM t [WHERE …]` over plain
+columns with no `ORDER BY` / `LIMIT` (3 ms, 6 ms with a `WHERE`; before,
+70 ms and 94 ms — NULL is one value of the set, and the rows come in the
+order of the scan, by the row id each one first appears at), and a `GROUP
+BY` with no aggregate (`SELECT g FROM t GROUP BY g`, 2 ms; before, 101
+ms). Inside a transaction these keep to the row path, which overlays the
+transaction's own writes. `SUM(DISTINCT …)` / `AVG(DISTINCT …)` are row
+shapes. Regression: `tests/test_vec_distinct_shapes.rs`.
 
 Before 0.18.9 `… WHERE … ORDER BY v LIMIT n` on such a table kept the OLD
 version of an updated row: after `UPDATE t SET v = 99 WHERE id = 1`,

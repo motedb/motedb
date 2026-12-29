@@ -284,7 +284,10 @@ jobs:
       # JOIN 读右表的列; 再五个（第三批）: HAVING 引用分组键 / 空输入上的 HAVING /
       # ORDER BY 里的列表外聚合 / 重复的输出名, 向量化连接 + GROUP BY 丢掉的 IN
       # 谓词, DISTINCT 之后的 NULLS FIRST / LAST 排序, 浮点 `%` / 空 REPLACE /
-      # ROUND 的负零, 多段表上删除 / 更新之后各条批路径的可见行（含 top-k 的旧版本）。
+      # ROUND 的负零, 多段表上删除 / 更新之后各条批路径的可见行（含 top-k 的旧版本）;
+      # 再四个（第四批）: GROUP BY 的谓词键（IS [NOT] NULL / BETWEEN / IN / LIKE）, ON 子句
+      # 引用后面才连接的表, 事务里对同一行的第二种写（upsert / DELETE / ROLLBACK TO）,
+      # COUNT(DISTINCT) / SELECT DISTINCT / 没有聚合的 GROUP BY / 删改过的表上的 JOIN + GROUP BY。
       - name: regression matrix with the vectorized executor off (MOTE_VEC=off)
         if: matrix.os == 'ubuntu-latest'
         env:
@@ -417,6 +420,10 @@ jobs:
             --test test_distinct_order_by_nulls \
             --test test_modulo_replace_round_edges \
             --test test_multisegment_version_visibility \
+            --test test_group_by_predicate_keys \
+            --test test_join_on_scope \
+            --test test_txn_upsert_delete_visibility \
+            --test test_vec_distinct_shapes \
             -- --test-threads=1
       - name: diagnostics (per-binary pass → step summary + annotations)
         if: failure()
