@@ -772,7 +772,18 @@ impl Database {
                 "[close] Active transaction {} not committed — rolling back",
                 txn_id
             );
+            // 🔴 0.18.9: the whole of a rollback, as `rollback_transaction`
+            // does it — the undo log replay, then the engine's rollback
+            // (the rollback record in the WAL, the coordinator's state),
+            // then the context. Only the first and the last ran here: a row
+            // an upsert's `DO UPDATE` had written to storage inside the
+            // transaction (`INSERT … ON CONFLICT DO UPDATE`, a stored row)
+            // was found with the uncommitted value after the reopen — the
+            // value was in the WAL as a write without an end.
             self.query_executor.replay_undo_log(txn_id);
+            if let Err(e) = self.inner.rollback_transaction(txn_id) {
+                warn_log!("[close] rollback of transaction {txn_id} failed: {e}");
+            }
             self.query_executor.clear_txn_context();
         }
 

@@ -97,7 +97,7 @@ fn vec_filter_topk(db: &Arc<MoteDB>, sql: &str) -> Vec<Vec<Value>> {
     let stmt = parse(sql);
     let store = db.get_col_segment_store("t").expect("store");
     let schema = db.get_table_schema("t").unwrap();
-    motedb::sql::vector_exec::try_vec_filter_topk(&store, &schema, &stmt)
+    motedb::sql::vector_exec::try_vec_filter_topk(&store, &schema, &stmt, None)
         .unwrap()
         .expect("vec filter topk should handle this shape")
 }
@@ -267,4 +267,44 @@ fn vec_filter_topk_matches_sql() {
             assert_eq!(a, b, "{q} row {i}");
         }
     }
+}
+
+/// 🔴 0.18.9: 一个 BOOLEAN 排序键上 NULL 与数值键同一规矩 —— 升序排最前、降序
+/// 排最后。此前批 top-k 把它折成与 false 相同的键: `… ORDER BY b LIMIT 4` 里 4 个
+/// NULL 行只有两个进得来, 另两个让给了 false 行; 降序时 NULL 行挤进最前面。打平
+/// 的行按（段, 行）定序。
+#[test]
+fn topk_boolean_key_nulls_first_and_last() {
+    enable_vec();
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Arc::new(MoteDB::create(tmp.path().join("m4bool.mote")).unwrap());
+    ex(&db, "CREATE TABLE t (id INT PRIMARY KEY, b BOOLEAN, v INT)");
+    ex(
+        &db,
+        "INSERT INTO t VALUES (1, NULL, 1), (2, FALSE, 2), (3, TRUE, 3), (4, NULL, 4), \
+         (5, FALSE, 5), (6, NULL, 6), (7, TRUE, 7), (8, NULL, 8), (9, NULL, 9), (10, FALSE, 10)",
+    );
+    let ids = |sql: &str| -> Vec<Value> {
+        vec_filter_topk(&db, sql)
+            .into_iter()
+            .map(|r| r[0].clone())
+            .collect()
+    };
+    let n = |xs: &[i64]| xs.iter().map(|&x| Value::Integer(x)).collect::<Vec<_>>();
+    assert_eq!(
+        ids("SELECT id FROM t WHERE v > 0 ORDER BY b LIMIT 4"),
+        n(&[1, 4, 6, 8])
+    );
+    assert_eq!(
+        ids("SELECT id FROM t WHERE v > 0 ORDER BY b ASC LIMIT 6"),
+        n(&[1, 4, 6, 8, 9, 2])
+    );
+    assert_eq!(
+        ids("SELECT id FROM t WHERE v > 0 ORDER BY b DESC LIMIT 3"),
+        n(&[3, 7, 2])
+    );
+    assert_eq!(
+        ids("SELECT id FROM t WHERE v > 0 ORDER BY b DESC LIMIT 4 OFFSET 3"),
+        n(&[5, 10, 1, 4])
+    );
 }

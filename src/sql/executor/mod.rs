@@ -2341,6 +2341,12 @@ thread_local! {
     /// 表、嵌套的子查询各自注册一份）。
     static TXN_OVERLAY_SEQ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
+/// 🔴 0.18.9: how many of a transaction's writes on one table the batch
+/// kernels apply one by one before the statement is given to the row path
+/// (each is a point read of the stored version plus a few accumulator steps;
+/// at 50,000 the row path over a 1M-row table is as fast).
+const TXN_VEC_OVERLAY_MAX: usize = 50_000;
+
 thread_local! {
     /// `eval_expr_simple` 的数学函数回退用的完整求值器。每线程一个，省掉逐行
     /// `ExprEvaluator::new()` 的分配; rayon 工作线程各有一份。
@@ -3629,6 +3635,56 @@ impl QueryExecutor {
         Ok(Some(StreamingQueryResult::SelectReady {
             columns,
             rows: vec![out_row],
+        }))
+    }
+
+    /// 🔴 0.18.9: the transaction's writes on `table` for the batch kernels
+    /// ([`crate::sql::vector_exec::VecTxnOverlay`]) — `None` outside a
+    /// transaction, and when there are too many of them to apply one by one
+    /// (the row path is the cheaper one then).
+    pub(crate) fn txn_vec_overlay(
+        &self,
+        table: &str,
+    ) -> Result<Option<crate::sql::vector_exec::VecTxnOverlay>> {
+        if !self.is_in_transaction() {
+            return Ok(None);
+        }
+        let pending = self.txn_pending_rows(table);
+        let dels = self.txn_pending_delete_ids(table);
+        let ws = self.txn_write_set_rows(table);
+        if pending.len() + dels.len() + ws.len() > TXN_VEC_OVERLAY_MAX {
+            return Ok(None);
+        }
+        // The row path's rules (`txn_overlaid_rows`): a row of the write set
+        // replaces the stored row of its id, a buffered UPDATE replaces both.
+        let pending_ids: std::collections::HashSet<RowId> =
+            pending.iter().map(|(rid, _)| *rid).collect();
+        let mut excluded: Vec<u64> = Vec::with_capacity(pending.len() + dels.len() + ws.len());
+        for rid in pending
+            .iter()
+            .map(|(rid, _)| *rid)
+            .chain(dels.iter().copied())
+        {
+            excluded.push(self.db.make_composite_key(table, rid));
+        }
+        let mut added_rids: Vec<u64> = Vec::with_capacity(pending.len() + ws.len());
+        let mut added: Vec<Row> = Vec::with_capacity(pending.len() + ws.len());
+        for (rid, row) in ws {
+            if pending_ids.contains(&rid) {
+                continue;
+            }
+            excluded.push(self.db.make_composite_key(table, rid));
+            added_rids.push(rid);
+            added.push(row);
+        }
+        for (rid, row) in pending {
+            added_rids.push(rid);
+            added.push(row);
+        }
+        Ok(Some(crate::sql::vector_exec::VecTxnOverlay {
+            excluded,
+            added,
+            added_rids,
         }))
     }
 
@@ -6016,38 +6072,54 @@ impl QueryExecutor {
             Pos(Option<usize>),         // plain column by position
             GroupedName(Option<usize>), // grouped output column
             Expr(Expr),                 // general expression
+            // 🔴 0.18.9: an expression with a subquery — uncorrelated ones
+            // resolved once above, a correlated one runs per row
+            SubqueryExpr(Expr),
             Star,
         }
         let proj_plan: Vec<ProjCell> = proj_columns
             .iter()
-            .map(|c| match c {
-                SelectColumn::Column(name) | SelectColumn::ColumnWithAlias(name, _) => {
-                    ProjCell::Pos(Self::window_source_position(&schema, name))
-                }
-                SelectColumn::QualifiedStar(_) => ProjCell::Star,
-                SelectColumn::Star => ProjCell::Star,
-                SelectColumn::Expr(expr, alias) => {
-                    // An expression that holds a window marker is evaluated on
-                    // the row (0.18.8: it used to be looked up in the base's
-                    // output by alias — a name the base only has as a NULL —
-                    // so `RANK() OVER () + 1` came out NULL over a GROUP BY).
-                    let holds_marker = marker_names[marker_base..]
-                        .iter()
-                        .any(|m| Self::expr_any(expr, &|e| matches!(e, Expr::Column(c) if c == m)));
-                    if grouped && !holds_marker && !matches!(expr, Expr::Column(_)) {
-                        let name = alias
-                            .clone()
-                            .unwrap_or_else(|| Self::display_expr_name(expr));
-                        let pos = schema.get_column_position(&name).or_else(|| {
-                            schema.get_column_position(name.rsplit('.').next().unwrap_or(&name))
-                        });
-                        ProjCell::GroupedName(pos)
-                    } else {
-                        ProjCell::Expr(expr.clone())
+            .map(|c| -> Result<ProjCell> {
+                Ok(match c {
+                    SelectColumn::Column(name) | SelectColumn::ColumnWithAlias(name, _) => {
+                        ProjCell::Pos(Self::window_source_position(&schema, name))
                     }
-                }
+                    SelectColumn::QualifiedStar(_) => ProjCell::Star,
+                    SelectColumn::Star => ProjCell::Star,
+                    SelectColumn::Expr(expr, _alias) if Self::expr_contains_subquery(expr) => {
+                        // 🔴 0.18.9: a subquery in a SELECT item next to a window
+                        // function reached the evaluator as a node ("Subquery
+                        // evaluation must be done by executor").
+                        let resolved = self.materialize_subqueries_checked(expr)?;
+                        if Self::expr_contains_subquery(&resolved) {
+                            ProjCell::SubqueryExpr(resolved)
+                        } else {
+                            ProjCell::Expr(resolved)
+                        }
+                    }
+                    SelectColumn::Expr(expr, alias) => {
+                        // An expression that holds a window marker is evaluated on
+                        // the row (0.18.8: it used to be looked up in the base's
+                        // output by alias — a name the base only has as a NULL —
+                        // so `RANK() OVER () + 1` came out NULL over a GROUP BY).
+                        let holds_marker = marker_names[marker_base..].iter().any(|m| {
+                            Self::expr_any(expr, &|e| matches!(e, Expr::Column(c) if c == m))
+                        });
+                        if grouped && !holds_marker && !matches!(expr, Expr::Column(_)) {
+                            let name = alias
+                                .clone()
+                                .unwrap_or_else(|| Self::display_expr_name(expr));
+                            let pos = schema.get_column_position(&name).or_else(|| {
+                                schema.get_column_position(name.rsplit('.').next().unwrap_or(&name))
+                            });
+                            ProjCell::GroupedName(pos)
+                        } else {
+                            ProjCell::Expr(expr.clone())
+                        }
+                    }
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
         let out_rows: Vec<Vec<Value>> = full_rows
             .iter()
             .map(|row| {
@@ -6064,6 +6136,9 @@ impl QueryExecutor {
                             Ok(p.and_then(|p| row.get(p).cloned()).unwrap_or(Value::Null))
                         }
                         ProjCell::Expr(expr) => self.eval_projected_expr(expr, row, &schema),
+                        ProjCell::SubqueryExpr(expr) => {
+                            self.eval_subquery_expr_positional(expr, row, &schema)
+                        }
                     })
                     .collect::<Result<Vec<_>>>()
             })
@@ -7850,6 +7925,61 @@ impl QueryExecutor {
         self.check_unknown_columns(stmt)?;
         Self::check_having_without_group_by(stmt)?;
         Self::check_statement_aggregates(stmt)?;
+        // 🔴 0.18.9: 事务里的 GROUP BY / DISTINCT 先走批路径 —— 在存储的行上
+        // 分组 / 去重, 本事务的写入最后加在各组 / 集合上（`VecTxnOverlay`）。
+        // 此前带分组的语句一律换到叠加行集上执行: 100 万行改过一行之后
+        // `GROUP BY g` 1000 ms, 批路径 8 ms; `SELECT DISTINCT g` 740 ms, 批路径 3 ms。
+        // 批路径不收的形状（HAVING、带排序 / LIMIT 的 DISTINCT、复杂键 …）照旧走
+        // 下面的叠加行集。
+        let txn_vec_shape = self.is_in_transaction()
+            && stmt.having.is_none()
+            && stmt.latest_by.is_none()
+            && ((stmt.group_by.is_some() && !stmt.distinct)
+                || (stmt.distinct
+                    && stmt.group_by.is_none()
+                    && stmt.order_by.is_none()
+                    && stmt.limit.is_none()
+                    && stmt.offset.is_none()));
+        if txn_vec_shape {
+            if let Some(TableRef::Table {
+                name: table_name, ..
+            }) = stmt.from.as_ref()
+            {
+                if self.db.has_col_segment_store(table_name) {
+                    if let Ok(store) = self.db.get_or_create_col_segment_store(table_name, &[]) {
+                        let _ = store.prepare_for_query();
+                        let schema = self.db.get_table_schema(table_name)?;
+                        let overlay = self.txn_vec_overlay(table_name)?;
+                        if stmt.group_by.is_some() {
+                            if let Some(outcome) = crate::sql::vector_exec::try_vec_group_by(
+                                &store,
+                                &schema,
+                                stmt,
+                                overlay.as_ref(),
+                            )? {
+                                return Ok(StreamingQueryResult::SelectReady {
+                                    columns: outcome.columns,
+                                    rows: outcome.rows,
+                                });
+                            }
+                        } else if let Some(out) = crate::sql::vector_exec::try_vec_distinct(
+                            &store,
+                            &schema,
+                            stmt,
+                            overlay.as_ref(),
+                        )? {
+                            let columns = self
+                                .build_select_columns(&stmt.columns, &schema)
+                                .unwrap_or_default();
+                            return Ok(StreamingQueryResult::SelectReady {
+                                columns,
+                                rows: out.rows,
+                            });
+                        }
+                    }
+                }
+            }
+        }
         // 🔴 事务里对 FROM 的表有未提交写入：带分组 / HAVING / 窗口 / LATEST BY
         // 的语句改在叠加了本事务写入的行集上执行（各条分组快路径直接读存储）。
         // 不分组的聚合由入口里的 txn_aggregate_overlaid 处理。
@@ -8447,9 +8577,9 @@ impl QueryExecutor {
                             && stmt.offset.is_none()
                         {
                             let schema = self.db.get_table_schema(table_name)?;
-                            if let Some(out) =
-                                crate::sql::vector_exec::try_vec_distinct(&store, &schema, stmt)?
-                            {
+                            if let Some(out) = crate::sql::vector_exec::try_vec_distinct(
+                                &store, &schema, stmt, None,
+                            )? {
                                 let columns = self
                                     .build_select_columns(&stmt.columns, &schema)
                                     .unwrap_or_default();
@@ -8560,26 +8690,45 @@ impl QueryExecutor {
                 if self.db.has_col_segment_store(table_name) {
                     if let Ok(store) = self.db.get_or_create_col_segment_store(table_name, &[]) {
                         let _ = store.prepare_for_query();
-                        // 🚀 G1: columnar GROUP BY pushdown FIRST — its
-                        // two-phase &str kernel now runs morsel-parallel on
-                        // large clean tables (100K rows: 0.80ms M2 Arc-churn
-                        // vs parallel raw-byte fold). It declines shapes it
-                        // can't handle (ORDER/LIMIT/expression keys/
-                        // big-dirty), which fall through to VEC M2 below.
                         let schema = self.db.get_table_schema(table_name)?;
-                        if let Some(result) =
-                            self.col_segment_group_by(stmt, table_name, &store, &schema)?
-                        {
-                            store.release_pages_only();
-                            return Ok(result);
-                        }
-                        if let Some(outcome) =
-                            crate::sql::vector_exec::try_vec_group_by(&store, &schema, stmt)?
-                        {
-                            return Ok(StreamingQueryResult::SelectReady {
-                                columns: outcome.columns,
-                                rows: outcome.rows,
-                            });
+                        // 🔴 0.18.9: inside a transaction the batch GROUP BY
+                        // runs over the stored rows with the transaction's
+                        // writes applied on top of the groups (1M rows and
+                        // one updated row: `GROUP BY g` 1000 → 8 ms).
+                        let overlay = self.txn_vec_overlay(table_name)?;
+                        if overlay.is_some() {
+                            if let Some(outcome) = crate::sql::vector_exec::try_vec_group_by(
+                                &store,
+                                &schema,
+                                stmt,
+                                overlay.as_ref(),
+                            )? {
+                                return Ok(StreamingQueryResult::SelectReady {
+                                    columns: outcome.columns,
+                                    rows: outcome.rows,
+                                });
+                            }
+                        } else {
+                            // 🚀 G1: columnar GROUP BY pushdown FIRST — its
+                            // two-phase &str kernel now runs morsel-parallel on
+                            // large clean tables (100K rows: 0.80ms M2 Arc-churn
+                            // vs parallel raw-byte fold). It declines shapes it
+                            // can't handle (ORDER/LIMIT/expression keys/
+                            // big-dirty), which fall through to VEC M2 below.
+                            if let Some(result) =
+                                self.col_segment_group_by(stmt, table_name, &store, &schema)?
+                            {
+                                store.release_pages_only();
+                                return Ok(result);
+                            }
+                            if let Some(outcome) = crate::sql::vector_exec::try_vec_group_by(
+                                &store, &schema, stmt, None,
+                            )? {
+                                return Ok(StreamingQueryResult::SelectReady {
+                                    columns: outcome.columns,
+                                    rows: outcome.rows,
+                                });
+                            }
                         }
                     }
                 }
@@ -8640,9 +8789,18 @@ impl QueryExecutor {
                         // 返回 None → 下方旧融合路径原样回退。
                         if stmt.group_by.is_none() {
                             if let Ok(schema) = self.db.get_table_schema(table_name) {
+                                // 🔴 0.18.9: inside a transaction the batch
+                                // aggregate runs over the stored rows with the
+                                // transaction's writes applied on top of the
+                                // accumulators (1M rows and one updated row:
+                                // `COUNT(*)` 85 → 0.02 ms, `SUM(v)` 89 → 0.4).
+                                let overlay = self.txn_vec_overlay(table_name)?;
                                 if let Some(outcome) =
                                     crate::sql::vector_exec::try_vec_no_group_aggregate(
-                                        &store, &schema, stmt,
+                                        &store,
+                                        &schema,
+                                        stmt,
+                                        overlay.as_ref(),
                                     )?
                                 {
                                     let row = outc_rows(&outcome);
@@ -20560,12 +20718,33 @@ impl QueryExecutor {
                 e.insert(val);
             }
         }
-        let val = self.evaluator.eval(having_expr, &temp_row)?;
+        // 🔴 0.18.9: a subquery in the HAVING of a group runs per group, its
+        // outer references bound to the group's row. It reached the evaluator
+        // as a node: "Subquery evaluation must be done by executor".
+        let val = if Self::expr_contains_subquery(having_expr) {
+            self.eval_subquery_expr_on_row(having_expr, &temp_row, base.is_none())?
+        } else {
+            self.evaluator.eval(having_expr, &temp_row)?
+        };
         self.to_bool(&val)
     }
 
     /// Evaluate aggregate function over a group of rows
     fn eval_aggregate(&self, expr: &Expr, rows: &[&SqlRow]) -> Result<Value> {
+        // 🔴 0.18.9: a subquery in a grouped SELECT item runs per group, its
+        // outer references bound to the group's row (`(SELECT MAX(v) FROM b
+        // WHERE b.k = a.g)`, also next to an aggregate or under a function).
+        // It came to the evaluator as a node and failed the statement.
+        if Self::expr_contains_subquery(expr) {
+            if Self::is_aggregate_expr(expr) {
+                return self.eval_aggregate_compound(expr, rows);
+            }
+            let empty = SqlRow::new();
+            return match rows.first() {
+                Some(row) => self.eval_subquery_expr_on_row(expr, row, false),
+                None => self.eval_subquery_expr_on_row(expr, &empty, true),
+            };
+        }
         match expr {
             Expr::FunctionCall {
                 name,
@@ -20808,6 +20987,12 @@ impl QueryExecutor {
         // found". No rows (an empty group) → an empty row.
         let empty_row = SqlRow::new();
         let rep_row: &SqlRow = rows.first().copied().unwrap_or(&empty_row);
+        if Self::expr_contains_subquery(&resolved) {
+            // 🔴 0.18.9: an aggregate and a subquery in one expression
+            // (`COUNT(*) + (SELECT … WHERE … = a.g)`): the subquery runs per
+            // group, like a bare one.
+            return self.eval_subquery_expr_on_row(&resolved, rep_row, rows.is_empty());
+        }
         self.evaluator.eval(&resolved, rep_row)
     }
 
@@ -21263,6 +21448,25 @@ impl QueryExecutor {
         outer_schema: &TableSchema,
         own_ids: &[String],
     ) -> Expr {
+        Self::bind_outer_columns_with(expr, own_ids, &|name, bare| {
+            // The qualified name first (the outer source may be a join with
+            // a column of that bare name on both sides), then the bare one (a
+            // single table's schema).
+            let pos = outer_schema
+                .get_column_position(name)
+                .or_else(|| outer_schema.get_column_position(bare));
+            pos.and_then(|p| outer_row.get(p)).cloned()
+        })
+    }
+
+    /// 🔴 0.18.9: [`Self::bind_outer_columns_scoped`] with the outer value
+    /// looked up by name through `resolve(qualified, bare)` — so that an outer
+    /// row that is a `SqlRow` can be bound too ([`Self::bind_outer_to_sqlrow`]).
+    fn bind_outer_columns_with(
+        expr: &Expr,
+        own_ids: &[String],
+        resolve: &dyn Fn(&str, &str) -> Option<Value>,
+    ) -> Expr {
         match expr {
             Expr::Column(name) => {
                 // Bind table-prefixed columns to their outer row values —
@@ -21275,14 +21479,8 @@ impl QueryExecutor {
                     let prefix_bare = prefix.rsplit('.').next().unwrap_or(prefix);
                     if !Self::names_own_table(own_ids, prefix_bare) {
                         let bare = name.rsplit('.').next().unwrap_or(name);
-                        // The qualified name first (the outer source may be a
-                        // join with a column of that bare name on both sides),
-                        // then the bare one (a single table's schema).
-                        let pos = outer_schema
-                            .get_column_position(name)
-                            .or_else(|| outer_schema.get_column_position(bare));
-                        if let Some(v) = pos.and_then(|p| outer_row.get(p)) {
-                            return Expr::Literal(v.clone());
+                        if let Some(v) = resolve(name, bare) {
+                            return Expr::Literal(v);
                         }
                     }
                 }
@@ -21292,13 +21490,13 @@ impl QueryExecutor {
                 // Recursively bind outer refs inside the subquery, scoped so
                 // the subquery's OWN table refs stay inner.
                 let mut bound = sub.clone();
-                Self::bind_outer_in_select(&mut bound, outer_row, outer_schema);
+                Self::bind_outer_in_select_with(&mut bound, resolve);
                 Expr::Subquery(bound)
             }
             Expr::Exists(stmt) => {
                 // Same outer-ref binding for EXISTS subqueries.
                 let mut bound = stmt.as_ref().clone();
-                Self::bind_outer_in_statement(&mut bound, outer_row, outer_schema);
+                Self::bind_outer_in_statement_with(&mut bound, resolve);
                 Expr::Exists(Box::new(bound))
             }
             other => {
@@ -21309,23 +21507,46 @@ impl QueryExecutor {
                 // nothing.
                 let mut out = other.clone();
                 for_each_child_mut(&mut out, &mut |c| {
-                    *c = Self::bind_outer_columns_scoped(c, outer_row, outer_schema, own_ids)
+                    *c = Self::bind_outer_columns_with(c, own_ids, resolve)
                 });
                 out
             }
         }
     }
 
+    /// 🔴 0.18.9: outer references bound to a `SqlRow` — the representative
+    /// row of a `GROUP BY` group, the row a `HAVING` sees, the row an
+    /// upsert's `DO UPDATE` sees. By name: the qualified name as written, its
+    /// bare name, then a unique `.col` suffix (the resolution of a point
+    /// query). `outer_is_empty`: the implicit group of an empty input, where
+    /// an outer reference is NULL.
+    fn bind_outer_to_sqlrow(expr: &Expr, outer: &SqlRow, outer_is_empty: bool) -> Expr {
+        Self::bind_outer_columns_with(expr, &[], &|name, bare| {
+            if outer_is_empty {
+                return Some(Value::Null);
+            }
+            if let Some(v) = outer.get(name).or_else(|| outer.get(bare)) {
+                return Some(v.clone());
+            }
+            let suffix = format!(".{bare}");
+            let mut hits = outer.keys().filter(|k| k.ends_with(&suffix));
+            let first = hits.next()?;
+            if hits.next().is_some() {
+                return None;
+            }
+            outer.get(first).cloned()
+        })
+    }
+
     /// 🔴 0.18.9: outer references in every clause of a (sub)query — the
     /// `SELECT` list, `WHERE`, `HAVING`, `ORDER BY`. Columns qualified with
     /// the subquery's own FROM table/alias are inner references and stay.
-    fn bind_outer_in_select(
+    fn bind_outer_in_select_with(
         stmt: &mut crate::sql::ast::SelectStmt,
-        outer_row: &[Value],
-        outer_schema: &TableSchema,
+        resolve: &dyn Fn(&str, &str) -> Option<Value>,
     ) {
         let own = Self::from_table_ids(stmt.from.as_ref());
-        let bind = |e: &Expr| Self::bind_outer_columns_scoped(e, outer_row, outer_schema, &own);
+        let bind = |e: &Expr| Self::bind_outer_columns_with(e, &own, resolve);
         for col in &mut stmt.columns {
             if let crate::sql::ast::SelectColumn::Expr(e, _) = col {
                 *e = bind(e);
@@ -21343,24 +21564,147 @@ impl QueryExecutor {
         }
     }
 
-    /// [`Self::bind_outer_in_select`] for a `Statement`: a `SELECT`, or each
-    /// branch of a set operation.
-    fn bind_outer_in_statement(
+    /// [`Self::bind_outer_in_select_with`] for a `Statement`: a `SELECT`, or
+    /// each branch of a set operation.
+    fn bind_outer_in_statement_with(
         stmt: &mut crate::sql::ast::Statement,
-        outer_row: &[Value],
-        outer_schema: &TableSchema,
+        resolve: &dyn Fn(&str, &str) -> Option<Value>,
     ) {
         use crate::sql::ast::Statement;
         match stmt {
-            Statement::Select { stmt: s, .. } => {
-                Self::bind_outer_in_select(s, outer_row, outer_schema)
-            }
+            Statement::Select { stmt: s, .. } => Self::bind_outer_in_select_with(s, resolve),
             Statement::SetOp { left, right, .. } => {
-                Self::bind_outer_in_statement(left, outer_row, outer_schema);
-                Self::bind_outer_in_statement(right, outer_row, outer_schema);
+                Self::bind_outer_in_statement_with(left, resolve);
+                Self::bind_outer_in_statement_with(right, resolve);
             }
             _ => {}
         }
+    }
+
+    /// 🔴 0.18.9: an expression with subqueries on one `SqlRow` — the outer
+    /// references bound to the row ([`Self::bind_outer_to_sqlrow`]), every
+    /// subquery run ([`Self::run_subqueries`]), the rest by the evaluator.
+    /// A subquery in the `SELECT` list of a `GROUP BY`, in a `HAVING`, or in
+    /// the `DO UPDATE SET` of an upsert reached the evaluator as a node and
+    /// failed the statement ("Non-aggregate expressions in SELECT with GROUP
+    /// BY …", "Subquery evaluation must be done by executor", "Column not
+    /// found").
+    fn eval_subquery_expr_on_row(
+        &self,
+        expr: &Expr,
+        row: &SqlRow,
+        outer_is_empty: bool,
+    ) -> Result<Value> {
+        let bound = Self::bind_outer_to_sqlrow(expr, row, outer_is_empty);
+        let resolved = self.run_subqueries(&bound)?;
+        self.evaluator.eval(&resolved, row)
+    }
+
+    /// [`Self::eval_subquery_expr_on_row`] for a positional row (the window
+    /// path): the outer references bound through the schema.
+    fn eval_subquery_expr_positional(
+        &self,
+        expr: &Expr,
+        row: &[Value],
+        schema: &TableSchema,
+    ) -> Result<Value> {
+        let bound = Self::bind_outer_columns(expr, row, schema);
+        let resolved = self.run_subqueries(&bound)?;
+        self.eval_projected_expr(&resolved, row, schema)
+    }
+
+    /// Every subquery node of `expr`, run — a scalar subquery and `EXISTS` by
+    /// their value, `IN (SELECT …)` by the set it selects (`InHashset`, the
+    /// node an uncorrelated `IN` becomes) — and replaced by a literal.
+    fn run_subqueries(&self, expr: &Expr) -> Result<Expr> {
+        match expr {
+            Expr::Subquery(sub) => {
+                let result = self.execute_select_internal(sub)?;
+                let QueryResult::Select { rows, .. } = result else {
+                    return Err(MoteDBError::Query(
+                        "Subquery must return SELECT result".into(),
+                    ));
+                };
+                if rows.len() > 1 {
+                    return Err(MoteDBError::Query(
+                        "Scalar subquery returned more than one row".to_string(),
+                    ));
+                }
+                Ok(Expr::Literal(
+                    rows.first()
+                        .and_then(|r| r.first())
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                ))
+            }
+            Expr::Exists(stmt) => {
+                let sub = match stmt.as_ref() {
+                    crate::sql::ast::Statement::Select { stmt, .. } => stmt,
+                    _ => return Ok(Expr::Literal(Value::Bool(false))),
+                };
+                let result = self.execute_select_internal(sub)?;
+                Ok(match result {
+                    QueryResult::Select { rows, .. } => {
+                        Expr::Literal(Value::Bool(!rows.is_empty()))
+                    }
+                    _ => Expr::Literal(Value::Bool(false)),
+                })
+            }
+            Expr::In {
+                expr,
+                list,
+                negated,
+            } if list.len() == 1 && matches!(list[0], Expr::Subquery(_)) => {
+                let Expr::Subquery(sub) = &list[0] else {
+                    unreachable!("guarded by the match arm")
+                };
+                let result = self.execute_select_internal(sub)?;
+                let QueryResult::Select { rows, .. } = result else {
+                    return Err(MoteDBError::Query(
+                        "Subquery must return SELECT result".into(),
+                    ));
+                };
+                let mut set: std::collections::HashSet<Value> = std::collections::HashSet::new();
+                let mut has_null = false;
+                for r in &rows {
+                    match r.first() {
+                        Some(Value::Null) | None => has_null = true,
+                        Some(v) => {
+                            set.insert(v.clone());
+                        }
+                    }
+                }
+                Ok(Expr::InHashset {
+                    expr: expr.clone(),
+                    set,
+                    negated: *negated,
+                    has_null,
+                })
+            }
+            other => {
+                let mut out = other.clone();
+                let mut err: Option<MoteDBError> = None;
+                for_each_child_mut(&mut out, &mut |c| {
+                    if err.is_none() {
+                        match self.run_subqueries(c) {
+                            Ok(v) => *c = v,
+                            Err(e) => err = Some(e),
+                        }
+                    }
+                });
+                match err {
+                    Some(e) => Err(e),
+                    None => Ok(out),
+                }
+            }
+        }
+    }
+
+    /// Whether any SET expression of an `UPDATE` holds a subquery.
+    fn assignments_have_subquery(assignments: &[(String, Expr)]) -> bool {
+        assignments
+            .iter()
+            .any(|(_, e)| Self::expr_contains_subquery(e))
     }
 
     /// Evaluate an expression that may contain a (now-bound) scalar subquery.
@@ -22851,7 +23195,13 @@ impl QueryExecutor {
                 }
                 // An evaluation error is the statement's, not "the group does
                 // not pass" (`unwrap_or(false)` dropped every group).
-                let val = self.evaluator.eval(having_expr, &temp_row)?;
+                // 🔴 0.18.9: a subquery in the HAVING runs per group, bound to
+                // the group's row (`group_passes_having`, same rule).
+                let val = if Self::expr_contains_subquery(having_expr) {
+                    self.eval_subquery_expr_on_row(having_expr, &temp_row, group_rows.is_empty())?
+                } else {
+                    self.evaluator.eval(having_expr, &temp_row)?
+                };
                 if !self.to_bool(&val)? {
                     continue;
                 }
@@ -23371,103 +23721,31 @@ impl QueryExecutor {
                     Ok(Value::Integer(count as i64))
                 }
             }
-            "SUM" => {
-                let mut int_sum: i64 = 0;
-                let mut float_sum = CompSum::default();
-                let mut has_float = false;
-                let mut has_value = false;
-                // DISTINCT: dedup non-NULL values first.
-                let distinct_vals: Vec<Value> = if agg.distinct {
-                    collect_distinct_positional(agg.col_pos, rows)
+            "SUM" | "AVG" => {
+                // 🔴 0.18.9: the shared accumulator (`agg::ValueAgg`) — the
+                // type rules of every other path: BOOLEAN as 0 / 1, DATE as
+                // days, TIMESTAMP as micros, TEXT as 0. The local copy that
+                // ran here knew Integer and Float only, so `SUM(b)` of a
+                // BOOLEAN column was a "Type error" on this path — inside a
+                // transaction, where the aggregate ran over the overlaid
+                // rows — and a number outside of it.
+                let mut acc = agg::ValueAgg::new();
+                if agg.distinct {
+                    for v in collect_distinct_positional(agg.col_pos, rows) {
+                        acc.add(&v);
+                    }
                 } else {
-                    Vec::new()
-                };
-                let iter_vals = distinct_vals.into_iter();
-                let iter: Box<dyn Iterator<Item = Value>> = if agg.distinct {
-                    Box::new(iter_vals)
-                } else {
-                    Box::new(
-                        rows.iter()
-                            .filter_map(|r| agg.col_pos.and_then(|p| r.get(p).cloned())),
-                    )
-                };
-                for val in iter {
-                    match val {
-                        Value::Integer(i) => {
-                            has_value = true;
-                            if has_float {
-                                float_sum.add(i as f64);
-                            } else if let Some(s) = int_sum.checked_add(i) {
-                                int_sum = s;
-                            } else {
-                                has_float = true;
-                                float_sum.add(int_sum as f64);
-                                float_sum.add(i as f64);
-                            }
-                        }
-                        Value::Float(f) => {
-                            has_value = true;
-                            if !has_float {
-                                has_float = true;
-                                float_sum.add(int_sum as f64);
-                            }
-                            float_sum.add(f);
-                        }
-                        Value::Null => {}
-                        _ => {
-                            return Err(MoteDBError::TypeError(
-                                "SUM requires numeric values".to_string(),
-                            ))
+                    for row in rows {
+                        if let Some(v) = agg.col_pos.and_then(|p| row.get(p)) {
+                            acc.add(v);
                         }
                     }
                 }
-                if !has_value {
-                    Ok(Value::Null)
-                } else if has_float {
-                    Ok(Value::Float(float_sum.total()))
+                Ok(if agg.func == "SUM" {
+                    acc.sum_value()
                 } else {
-                    Ok(Value::Integer(int_sum))
-                }
-            }
-            "AVG" => {
-                let mut sum = CompSum::default();
-                let mut count = 0;
-                let distinct_vals: Vec<Value> = if agg.distinct {
-                    collect_distinct_positional(agg.col_pos, rows)
-                } else {
-                    Vec::new()
-                };
-                let iter: Box<dyn Iterator<Item = Value>> = if agg.distinct {
-                    Box::new(distinct_vals.into_iter())
-                } else {
-                    Box::new(
-                        rows.iter()
-                            .filter_map(|r| agg.col_pos.and_then(|p| r.get(p).cloned())),
-                    )
-                };
-                for val in iter {
-                    match val {
-                        Value::Integer(i) => {
-                            sum.add(i as f64);
-                            count += 1;
-                        }
-                        Value::Float(f) => {
-                            sum.add(f);
-                            count += 1;
-                        }
-                        Value::Null => {}
-                        _ => {
-                            return Err(MoteDBError::TypeError(
-                                "AVG requires numeric values".to_string(),
-                            ))
-                        }
-                    }
-                }
-                if count > 0 {
-                    Ok(Value::Float(sum.total() / count as f64))
-                } else {
-                    Ok(Value::Null)
-                }
+                    acc.avg_value()
+                })
             }
             "MIN" => {
                 let mut min_val: Option<Value> = None;
@@ -25009,9 +25287,17 @@ impl QueryExecutor {
                             let new_val = if let Expr::Literal(v) = expr {
                                 v.clone()
                             } else if Self::expr_contains_subquery(expr) {
-                                let materialized = self.materialize_subqueries(expr)?;
+                                // 🔴 0.18.9: a correlated subquery runs per
+                                // conflicting row with `t.col` / `excluded.col`
+                                // bound — `SET v = (SELECT COUNT(*) FROM a WHERE
+                                // a.g = b.k)` failed with "Column not found:
+                                // b.k"; an uncorrelated one is a constant, as
+                                // before.
+                                let materialized = self.materialize_subqueries_checked(expr)?;
                                 if let Expr::Literal(v) = materialized {
                                     v
+                                } else if Self::expr_contains_subquery(&materialized) {
+                                    self.eval_subquery_expr_on_row(&materialized, &eval_row, false)?
                                 } else {
                                     self.evaluator.eval(&materialized, &eval_row)?
                                 }
@@ -25079,9 +25365,23 @@ impl QueryExecutor {
                             &stmt.table,
                             rid,
                             existing_row,
-                            updated_row,
+                            updated_row.clone(),
                             schema,
                         )?;
+                        // 🔴 0.18.9: the write is this transaction's own — the
+                        // undo replay of a close (and of the API rollback)
+                        // restores a row only when storage holds its
+                        // snapshot or a value this executor wrote. Unlisted,
+                        // the uncommitted value passed for a concurrent
+                        // committer's and was kept: a database closed (or
+                        // dropped) with the transaction open reopened with
+                        // the `DO UPDATE` value in place of the stored one.
+                        TXN_WROTE.with(|m| {
+                            m.borrow_mut()
+                                .entry((stmt.table.clone(), rid))
+                                .or_default()
+                                .push(Arc::new(updated_row))
+                        });
                         affected_rows += 1;
                         continue;
                     }
@@ -25591,7 +25891,13 @@ impl QueryExecutor {
                 // Column index fast path: use index to find matching rows.
                 // 🔑 Still txn-gated: the index reads storage only, so rows
                 // INSERTed in this txn would be missed.
-                if !self.is_in_transaction() {
+                // 🔴 0.18.9: not with a subquery in SET — that path evaluates
+                // SET without them (`UPDATE t SET v = (SELECT …) WHERE k = 1`
+                // with an index on k failed on the Subquery node), and writes
+                // each row before the next one is evaluated. The scan path
+                // below evaluates every row's subqueries first.
+                if !Self::assignments_have_subquery(&stmt.assignments) && !self.is_in_transaction()
+                {
                     if let Some(index_name) = self.db.index_registry.find_by_column(
                         &stmt.table,
                         &col_name,
@@ -26143,7 +26449,7 @@ impl QueryExecutor {
             .as_ref()
             .is_some_and(Self::expr_contains_subquery);
         let mut deferred_storage: Vec<(RowId, Row)> = Vec::new();
-        let mut deferred_write_set: Vec<RowId> = Vec::new();
+        let mut deferred_write_set: Vec<(RowId, Row)> = Vec::new();
 
         let mut pending_deletes: Vec<(crate::types::RowId, Vec<Value>)> = Vec::new();
         for result in row_iter {
@@ -26240,16 +26546,13 @@ impl QueryExecutor {
             }
             if row_subqueries {
                 // 等 write_set 这一段也求值完（见上）
-                deferred_write_set.push(*ws_row_id);
+                deferred_write_set.push((*ws_row_id, ws_row.clone()));
                 affected_rows += 1;
                 continue;
             }
             // Remove from write_set (the row was never committed to storage).
             if let Some(tid) = self.current_txn_id() {
-                let ctx = self.db.txn_coordinator.get_context(tid)?;
-                ctx.write_set
-                    .write()
-                    .remove(&(stmt.table.clone(), *ws_row_id));
+                self.remove_write_set_row_for_delete(tid, &stmt.table, *ws_row_id, ws_row)?;
             }
             affected_rows += 1;
         }
@@ -26273,11 +26576,8 @@ impl QueryExecutor {
                         stored_row,
                     )?;
                 }
-                for ws_row_id in deferred_write_set {
-                    let ctx = self.db.txn_coordinator.get_context(tid)?;
-                    ctx.write_set
-                        .write()
-                        .remove(&(stmt.table.clone(), ws_row_id));
+                for (ws_row_id, ws_row) in deferred_write_set {
+                    self.remove_write_set_row_for_delete(tid, &stmt.table, ws_row_id, &ws_row)?;
                 }
             }
         }
@@ -26554,19 +26854,10 @@ impl QueryExecutor {
         let mut new_row = buffered.clone();
         for (col_name, expr) in &stmt.assignments {
             if let Some(cd) = schema.get_column(col_name) {
-                let new_val = if let Expr::Literal(v) = expr {
-                    v.clone()
-                } else if Self::expr_contains_subquery(expr) {
-                    let materialized = self.materialize_subqueries(expr)?;
-                    if let Expr::Literal(v) = materialized {
-                        v
-                    } else {
-                        Self::eval_expr_on_row(&materialized, buffered, schema)
-                            .unwrap_or(Value::Null)
-                    }
-                } else {
-                    Self::eval_expr_on_row(expr, buffered, schema)?
-                };
+                // 🔴 0.18.9: `eval_set_expr` (see `execute_update_pk`); the
+                // schema-less materialization also swallowed an evaluation
+                // error into NULL here.
+                let new_val = self.eval_set_expr(expr, buffered, schema)?;
                 while new_row.len() <= cd.position {
                     new_row.push(Value::Null);
                 }
@@ -26849,21 +27140,14 @@ impl QueryExecutor {
             let mut new_values: Vec<(usize, Value)> = Vec::with_capacity(stmt.assignments.len());
             for (col_name, expr) in &stmt.assignments {
                 if let Some(cd) = schema.get_column(col_name) {
-                    let new_val = if let Expr::Literal(v) = expr {
-                        v.clone()
-                    } else if Self::expr_contains_subquery(expr) {
-                        // 🔑 Resolve scalar subqueries in SET expression (same
-                        // fix as execute_update scan path). Without this,
-                        // eval_expr_on_row fails on Subquery nodes.
-                        let materialized = self.materialize_subqueries(expr)?;
-                        if let Expr::Literal(v) = materialized {
-                            v
-                        } else {
-                            Self::eval_expr_on_row(&materialized, &row, schema)?
-                        }
-                    } else {
-                        Self::eval_expr_on_row(expr, &row, schema)?
-                    };
+                    // 🔴 0.18.9: through `eval_set_expr`, like the scan path. A
+                    // subquery in SET went to the schema-less materialization
+                    // here: a correlated one — `SET v = (SELECT COUNT(*) FROM a
+                    // WHERE a.g = b.k) WHERE id = 1` — ran once with the outer
+                    // column unbound, and the statement failed with "Column not
+                    // found: b.k" although the same SET without a PK predicate
+                    // worked.
+                    let new_val = self.eval_set_expr(expr, &row, schema)?;
                     new_values.push((cd.position, new_val));
                 }
             }
@@ -26957,6 +27241,34 @@ impl QueryExecutor {
         Ok(QueryResult::Modification { affected_rows })
     }
 
+    /// 🔴 0.18.9: a DELETE of a row this transaction INSERTed takes the row
+    /// out of the write_set. The removal is recorded for the current
+    /// savepoint — a `Delete` delta, savepoint-only: the row has no storage
+    /// version, so there is nothing for a full ROLLBACK to restore — and
+    /// `ROLLBACK TO` puts it back. Until now nothing was recorded ("never
+    /// durable, no undo needed"), and the row was gone after the rollback
+    /// and after COMMIT: `INSERT …; SAVEPOINT s; DELETE …; ROLLBACK TO s`
+    /// lost the row, on the PK path, the scan path and the deferred one.
+    fn remove_write_set_row_for_delete(
+        &self,
+        tid: crate::txn::TransactionId,
+        table: &str,
+        row_id: RowId,
+        row: &Row,
+    ) -> Result<()> {
+        self.db.txn_coordinator.record_savepoint_delta(
+            tid,
+            crate::txn::coordinator::DeltaOperation::Delete(
+                row_id,
+                table.to_string(),
+                Arc::new(row.clone()),
+            ),
+        )?;
+        let ctx = self.db.txn_coordinator.get_context(tid)?;
+        ctx.write_set.write().remove(&(table.to_string(), row_id));
+        Ok(())
+    }
+
     /// PK fast path for DELETE: direct lookup instead of full table scan
     fn execute_delete_pk(
         &self,
@@ -27044,7 +27356,7 @@ impl QueryExecutor {
                         .and_then(|pos| row.get(pos))
                         .is_some_and(|v| v == target_value);
                     if matches {
-                        ctx.write_set.write().remove(&(stmt.table.clone(), row_id));
+                        self.remove_write_set_row_for_delete(tid, &stmt.table, row_id, &row)?;
                         affected_rows += 1;
                     }
                 }

@@ -1544,14 +1544,19 @@ impl Parser {
     fn parse_update(&mut self) -> Result<UpdateStmt> {
         self.expect(TokenType::Update)?;
         let table = self.parse_identifier()?;
+        let alias = self.parse_target_alias()?;
         self.expect(TokenType::Set)?;
 
         // Parse assignments
         let mut assignments = Vec::new();
         loop {
-            let column = self.parse_identifier()?;
+            let mut column = self.parse_identifier()?;
             self.expect(TokenType::Eq)?;
-            let expr = self.parse_expr(0)?;
+            let mut expr = self.parse_expr(0)?;
+            if let Some(a) = &alias {
+                Self::rename_qualified(&mut column, a, &table);
+                Self::rename_target_alias(&mut expr, a, &table);
+            }
             assignments.push((column, expr));
 
             if !self.match_token(TokenType::Comma) {
@@ -1560,11 +1565,14 @@ impl Parser {
         }
 
         // WHERE clause (optional)
-        let where_clause = if self.match_token(TokenType::Where) {
+        let mut where_clause = if self.match_token(TokenType::Where) {
             Some(self.parse_expr(0)?)
         } else {
             None
         };
+        if let (Some(a), Some(w)) = (&alias, &mut where_clause) {
+            Self::rename_target_alias(w, a, &table);
+        }
 
         Ok(UpdateStmt {
             table,
@@ -1578,18 +1586,98 @@ impl Parser {
         self.expect(TokenType::Delete)?;
         self.expect(TokenType::From)?;
         let table = self.parse_identifier()?;
+        let alias = self.parse_target_alias()?;
 
         // WHERE clause (optional)
-        let where_clause = if self.match_token(TokenType::Where) {
+        let mut where_clause = if self.match_token(TokenType::Where) {
             Some(self.parse_expr(0)?)
         } else {
             None
         };
+        if let (Some(a), Some(w)) = (&alias, &mut where_clause) {
+            Self::rename_target_alias(w, a, &table);
+        }
 
         Ok(DeleteStmt {
             table,
             where_clause,
         })
+    }
+
+    /// 🔴 0.18.9: `AS <alias>` after the target table of an `UPDATE` / a
+    /// `DELETE` (`UPDATE t AS x SET … WHERE x.id = 1`, as in SQLite and
+    /// PostgreSQL) — a parse error before ("Expected Set"). The statements
+    /// carry the table name only, so a column written with the alias is
+    /// renamed to the table here (`rename_target_alias`).
+    fn parse_target_alias(&mut self) -> Result<Option<String>> {
+        if self.match_token(TokenType::As) {
+            return Ok(Some(self.parse_identifier()?));
+        }
+        // `DELETE FROM emp e …` / `UPDATE emp e SET …`: the clause that
+        // follows the table (`WHERE` / `SET`) is a keyword token, so a bare
+        // Identifier here can only be the alias.
+        if matches!(self.current().token_type, TokenType::Identifier(_)) {
+            return Ok(Some(self.parse_identifier()?));
+        }
+        Ok(None)
+    }
+
+    /// `alias.col` → `table.col` in a SET column, a SET expression or a WHERE
+    /// — at this level only, not inside a subquery: there the reference is an
+    /// outer one, which the executor binds by its column name.
+    fn rename_qualified(name: &mut String, alias: &str, table: &str) {
+        if let Some((qual, col)) = name.split_once('.') {
+            if qual.eq_ignore_ascii_case(alias) {
+                *name = format!("{table}.{col}");
+            }
+        }
+    }
+
+    fn rename_target_alias(expr: &mut Expr, alias: &str, table: &str) {
+        if let Expr::Column(name) = expr {
+            Self::rename_qualified(name, alias, table);
+        }
+        match expr {
+            Expr::BinaryOp { left, right, .. } => {
+                Self::rename_target_alias(left, alias, table);
+                Self::rename_target_alias(right, alias, table);
+            }
+            Expr::UnaryOp { expr, .. } | Expr::IsNull { expr, .. } => {
+                Self::rename_target_alias(expr, alias, table)
+            }
+            Expr::FunctionCall { args, .. } => {
+                for a in args {
+                    Self::rename_target_alias(a, alias, table);
+                }
+            }
+            Expr::In { expr, list, .. } => {
+                Self::rename_target_alias(expr, alias, table);
+                for e in list {
+                    Self::rename_target_alias(e, alias, table);
+                }
+            }
+            Expr::Between {
+                expr, low, high, ..
+            } => {
+                Self::rename_target_alias(expr, alias, table);
+                Self::rename_target_alias(low, alias, table);
+                Self::rename_target_alias(high, alias, table);
+            }
+            Expr::Like { expr, pattern, .. } => {
+                Self::rename_target_alias(expr, alias, table);
+                Self::rename_target_alias(pattern, alias, table);
+            }
+            Expr::Case { whens, else_expr } => {
+                for (c, v) in whens {
+                    Self::rename_target_alias(c, alias, table);
+                    Self::rename_target_alias(v, alias, table);
+                }
+                if let Some(e) = else_expr {
+                    Self::rename_target_alias(e, alias, table);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// 当前 token 为标识符且等于关键字（大小写不敏感）。

@@ -1225,7 +1225,9 @@ impl QueryExecutor {
             && stmt.limit.is_some()
             && !select_has_subquery
         {
-            if let Some(rows) = crate::sql::vector_exec::try_vec_filter_topk(store, schema, stmt)? {
+            if let Some(rows) =
+                crate::sql::vector_exec::try_vec_filter_topk(store, schema, stmt, None)?
+            {
                 crate::trace_plan!(
                     "knn",
                     "brute top-k bounded heap (col-seg order-by distance)"
@@ -1311,6 +1313,25 @@ impl QueryExecutor {
                                         | Some(crate::types::ColumnType::Date)
                                 );
                                 if is_numeric {
+                                    // 🔴 0.18.9: 无 WHERE 的形状先试批 top-k（与带 WHERE 的
+                                    // M4b 同一个内核: 只提排序键, 每块自己 select_nth, 只拼
+                                    // 最终页的行）。下面的存储级 top-k 再取那 k 行时要整列
+                                    // 解码投影列: 100 万行 `ORDER BY id DESC LIMIT 10` 4.6 →
+                                    // 1.2 ms, `SELECT id, v …` 6.3 → 1.2 ms。内核不收的形状
+                                    // （表达式列、文字键、向量列 …）照旧走下面的路径。
+                                    if text_eq_filter.is_none() {
+                                        let _ = store.flush_buffer();
+                                        if let Some(rows) =
+                                            crate::sql::vector_exec::try_vec_filter_topk(
+                                                store, schema, stmt, None,
+                                            )?
+                                        {
+                                            return Ok(StreamingQueryResult::SelectReady {
+                                                columns,
+                                                rows,
+                                            });
+                                        }
+                                    }
                                     let is_float = matches!(
                                         schema.col_types().get(order_col),
                                         Some(crate::types::ColumnType::Float)
@@ -2349,7 +2370,7 @@ impl QueryExecutor {
     pub(super) fn execute_full_scan_txn_merge(
         &self,
         stmt: &SelectStmt,
-        _table: &str,
+        table: &str,
         schema: &TableSchema,
         store: &crate::storage::col_segment::ColSegmentStore,
         ws_rows: Vec<(RowId, Row)>,
@@ -2360,6 +2381,28 @@ impl QueryExecutor {
         let columns: Vec<String> = self.build_select_columns(&stmt.columns, schema)?;
         let is_star = stmt.columns.iter().any(|c| matches!(c, SelectColumn::Star));
         let where_clause = stmt.where_clause.clone();
+
+        // 🔴 0.18.9: `… WHERE 简单谓词 ORDER BY <数值列> LIMIT n` 在事务里也走批
+        // top-k —— 存储的行上取前 k 行, 本事务删掉 / 改过的行从段里摘出来, 它插入
+        // 的行和新版本作为最后一批参与排序（`VecTxnOverlay`）。此前这样的语句
+        // 连同所有读都先把整张表物化: 100 万行改过一行之后带 WHERE 的 290 ms、不带 WHERE 的
+        // 330 ms, 批路径 2 / 1.4 ms。
+        // 批路径不收的形状（多个排序键、表达式键、文字键 …）照旧走下面的合并扫描。
+        if stmt.order_by.is_some()
+            && stmt.limit.is_some()
+            && !stmt.distinct
+            && !where_clause
+                .as_ref()
+                .is_some_and(Self::expr_contains_subquery)
+        {
+            let _ = store.prepare_for_query();
+            let overlay = self.txn_vec_overlay(table)?;
+            if let Some(rows) =
+                crate::sql::vector_exec::try_vec_filter_topk(store, schema, stmt, overlay.as_ref())?
+            {
+                return Ok(StreamingQueryResult::SelectReady { columns, rows });
+            }
+        }
 
         // 🔴 0.18.9: the segment scan must include what this transaction wrote
         // straight to storage — the upsert's DO UPDATE, the direct DELETE of

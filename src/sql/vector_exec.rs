@@ -14,7 +14,7 @@
 use std::sync::Arc;
 
 use crate::sql::ast::{BinaryOperator, Expr, SelectColumn, SelectStmt};
-use crate::storage::col_segment::ColSegmentStore;
+use crate::storage::col_segment::{ColSegmentStore, Segment};
 use crate::storage::colbatch::{ColData, ColumnBatch, ColumnVector, SelectionVec};
 use crate::types::{ColumnType, CompSum, TableSchema, Value};
 use crate::Result;
@@ -614,6 +614,7 @@ impl DistinctSet {
     }
 }
 
+#[derive(Clone)]
 pub struct VecAggSpec {
     pub func: VecAggFunc,
     pub col: Option<usize>, // None = COUNT(*)
@@ -962,6 +963,272 @@ impl VecAcc {
     }
 }
 
+// ───────────────────────── 事务叠加 ─────────────────────────
+
+/// 🔴 0.18.9: what a transaction has changed of one table's stored rows, for
+/// the batch kernels inside the transaction. The kernels fold the stored
+/// rows — the newest version of every key — and the transaction's own
+/// writes go on top of that: the stored rows it deleted, and the stored
+/// version of every row it updated, are cut out of the segments before the
+/// fold (`excluded`: their keys, as the segments hold them), and the rows it
+/// inserted, with the new version of every row it updated, are folded in
+/// afterwards (`added`). Nothing is taken back out of an accumulator, so
+/// every aggregate is exact — a floating-point sum, MIN / MAX, `COUNT
+/// (DISTINCT …)`.
+///
+/// Until now every aggregate inside a transaction materialized the whole
+/// table (1M rows: `SELECT COUNT(*)` 85 ms against 6 µs, `SUM(v)` 89 ms
+/// against 0.3, `GROUP BY` 1000 ms against 7.5) — the batch paths declined
+/// and `txn_aggregate_overlaid` scanned every row to apply a handful of
+/// writes.
+#[derive(Default)]
+pub struct VecTxnOverlay {
+    /// keys of the stored rows the transaction deleted, and of the stored
+    /// version of every row it updated
+    pub excluded: Vec<u64>,
+    /// the rows the transaction inserted, and the new version of every row
+    /// it updated
+    pub added: Vec<crate::types::Row>,
+    /// `added`'s row ids, in the same order
+    pub added_rids: Vec<u64>,
+}
+
+/// `0..n` without `gone` (ascending).
+fn rows_without(n: usize, gone: &[usize]) -> Vec<u32> {
+    let mut rows: Vec<u32> = Vec::with_capacity(n.saturating_sub(gone.len()));
+    let mut write = 0usize;
+    for &g in gone {
+        rows.extend((write..g).map(|i| i as u32));
+        write = g + 1;
+    }
+    rows.extend((write..n).map(|i| i as u32));
+    rows
+}
+
+/// `rows` without `gone`, both ascending.
+fn cut_sorted(rows: &mut Vec<u32>, gone: &[usize]) {
+    let mut write = 0usize;
+    let mut gi = 0usize;
+    for read in 0..rows.len() {
+        let r = rows[read] as usize;
+        while gi < gone.len() && gone[gi] < r {
+            gi += 1;
+        }
+        if gi < gone.len() && gone[gi] == r {
+            continue;
+        }
+        rows[write] = r as u32;
+        write += 1;
+    }
+    rows.truncate(write);
+}
+
+/// Cuts the overlay's excluded keys out of the visible rows of each segment
+/// (`visible_rows_per_segment`'s answer): each key is located with the
+/// segments' point lookup, O(log n) per key per segment.
+fn exclude_rows(segments: &[Arc<Segment>], live: &mut [Option<Vec<u32>>], excluded: &[u64]) {
+    if excluded.is_empty() {
+        return;
+    }
+    for (idx, seg) in segments.iter().enumerate() {
+        let n = seg.row_count;
+        if n == 0 {
+            continue;
+        }
+        let mut gone: Vec<usize> = excluded
+            .iter()
+            .filter_map(|k| seg.sst.find_row_by_key(*k))
+            .collect();
+        if gone.is_empty() {
+            continue;
+        }
+        gone.sort_unstable();
+        gone.dedup();
+        match &mut live[idx] {
+            // every row was visible: all but the excluded ones are now
+            None => live[idx] = Some(rows_without(n, &gone)),
+            // both ascending: one merge, no per-row set lookup (1M rows:
+            // 5 ms against 0.5)
+            Some(rows) => cut_sorted(rows, &gone),
+        }
+    }
+}
+
+/// A column of the overlay batch built row by row — the same layout the
+/// segment batches use for the column's type (`ColumnVector`), so the
+/// kernels read an overlay row exactly as a stored one. `push` is `None` for
+/// a value of another type than the column's (the caller declines).
+enum OverlayCol {
+    I64(Vec<i64>, crate::storage::colbatch::ValidityBitmap),
+    F64(Vec<f64>, crate::storage::colbatch::ValidityBitmap),
+    Bool(Vec<u64>, crate::storage::colbatch::ValidityBitmap),
+    Utf8(
+        Vec<std::sync::Arc<str>>,
+        crate::storage::colbatch::ValidityBitmap,
+    ),
+    Values(Vec<Value>, crate::storage::colbatch::ValidityBitmap),
+}
+
+impl OverlayCol {
+    fn new(ct: &ColumnType, n: usize) -> Self {
+        use crate::storage::colbatch::ValidityBitmap;
+        match ct {
+            ColumnType::Integer | ColumnType::Timestamp | ColumnType::Date => {
+                OverlayCol::I64(Vec::with_capacity(n), ValidityBitmap::with_capacity(n))
+            }
+            ColumnType::Float => {
+                OverlayCol::F64(Vec::with_capacity(n), ValidityBitmap::with_capacity(n))
+            }
+            ColumnType::Boolean => {
+                OverlayCol::Bool(vec![0u64; n.div_ceil(64)], ValidityBitmap::with_capacity(n))
+            }
+            ColumnType::Text => {
+                OverlayCol::Utf8(Vec::with_capacity(n), ValidityBitmap::with_capacity(n))
+            }
+            _ => OverlayCol::Values(Vec::with_capacity(n), ValidityBitmap::with_capacity(n)),
+        }
+    }
+
+    fn push(&mut self, v: &Value) -> Option<()> {
+        let i = match self {
+            OverlayCol::I64(v, _) => v.len(),
+            OverlayCol::F64(v, _) => v.len(),
+            OverlayCol::Bool(_, valid) => valid.len(),
+            OverlayCol::Utf8(v, _) => v.len(),
+            OverlayCol::Values(v, _) => v.len(),
+        };
+        match self {
+            OverlayCol::I64(vals, valid) => {
+                let x = match v {
+                    Value::Integer(x) => *x,
+                    Value::Timestamp(t) => t.as_micros(),
+                    Value::Date(d) => d.days() as i64,
+                    Value::Null => {
+                        vals.push(0);
+                        valid.push(false);
+                        return Some(());
+                    }
+                    _ => return None,
+                };
+                vals.push(x);
+                valid.push(true);
+            }
+            OverlayCol::F64(vals, valid) => {
+                let x = match v {
+                    Value::Float(x) => *x,
+                    Value::Integer(x) => *x as f64,
+                    Value::Null => {
+                        vals.push(0.0);
+                        valid.push(false);
+                        return Some(());
+                    }
+                    _ => return None,
+                };
+                vals.push(x);
+                valid.push(true);
+            }
+            OverlayCol::Bool(bits, valid) => match v {
+                Value::Bool(b) => {
+                    if *b {
+                        bits[i / 64] |= 1u64 << (i % 64);
+                    }
+                    valid.push(true);
+                }
+                Value::Null => valid.push(false),
+                _ => return None,
+            },
+            OverlayCol::Utf8(vals, valid) => match v {
+                Value::Text(t) => {
+                    vals.push(std::sync::Arc::clone(&t.0));
+                    valid.push(true);
+                }
+                Value::Null => {
+                    vals.push(std::sync::Arc::from(""));
+                    valid.push(false);
+                }
+                _ => return None,
+            },
+            OverlayCol::Values(vals, valid) => {
+                vals.push(v.clone());
+                valid.push(!matches!(v, Value::Null));
+            }
+        }
+        Some(())
+    }
+
+    fn finish(self) -> std::sync::Arc<ColumnVector> {
+        use crate::storage::colbatch::{ColData, ColumnVector};
+        let (data, valid) = match self {
+            OverlayCol::I64(v, valid) => (ColData::I64(v), valid),
+            OverlayCol::F64(v, valid) => (ColData::F64(v), valid),
+            OverlayCol::Bool(v, valid) => (ColData::Bool(v), valid),
+            OverlayCol::Utf8(v, valid) => (ColData::Utf8(v), valid),
+            OverlayCol::Values(v, valid) => (ColData::Values(v), valid),
+        };
+        std::sync::Arc::new(ColumnVector { data, valid })
+    }
+}
+
+/// The overlay's added rows as a column batch over the `needed` schema
+/// columns, in their order (the kernels' column positions are remapped to
+/// it).
+fn overlay_batch(
+    overlay: &VecTxnOverlay,
+    needed: &[usize],
+    cts: &[ColumnType],
+) -> Option<ColumnBatch> {
+    let n = overlay.added.len();
+    let mut cols: Vec<std::sync::Arc<ColumnVector>> = Vec::with_capacity(needed.len());
+    for &c in needed {
+        let ct = cts.get(c)?;
+        let mut col = OverlayCol::new(ct, n);
+        for row in &overlay.added {
+            col.push(row.get(c).unwrap_or(&Value::Null))?;
+        }
+        cols.push(col.finish());
+    }
+    Some(ColumnBatch::new_shared(cols))
+}
+
+/// Whether the overlay row `i` of `batch` passes the (remapped) predicate.
+#[inline]
+fn overlay_row_passes(pred: Option<&VecPred>, batch: &ColumnBatch, i: usize) -> bool {
+    match pred {
+        None => true,
+        Some(p) => p.eval_row(batch, i) == TV::True,
+    }
+}
+
+/// M1: the overlay's added rows on the no-group accumulators (`specs` and
+/// `pred` already remapped to `needed`). `false` — a row is not of its
+/// columns' types — and the statement takes the row path.
+fn overlay_no_group(
+    accs: &mut [VecAcc],
+    specs: &[VecAggSpec],
+    pred: Option<&VecPred>,
+    overlay: &VecTxnOverlay,
+    needed: &[usize],
+    cts: &[ColumnType],
+) -> bool {
+    let Some(batch) = overlay_batch(overlay, needed, cts) else {
+        return false;
+    };
+    for i in 0..overlay.added.len() {
+        if !overlay_row_passes(pred, &batch, i) {
+            continue;
+        }
+        for (acc, sp) in accs.iter_mut().zip(specs.iter()) {
+            if sp.func == VecAggFunc::CountStar {
+                acc.count += 1;
+                continue;
+            }
+            let c = sp.col.expect("non-CountStar has col");
+            acc.fold_one(&batch.cols[c], i, sp.func);
+        }
+    }
+    true
+}
+
 // ───────────────────────── 接线 API ─────────────────────────
 
 pub struct VecScanAggOutcome {
@@ -976,15 +1243,18 @@ pub fn try_vec_no_group_aggregate(
     store: &Arc<ColSegmentStore>,
     schema: &TableSchema,
     stmt: &SelectStmt,
+    overlay: Option<&VecTxnOverlay>,
 ) -> Result<Option<VecScanAggOutcome>> {
     crate::trace_plan!("vec", "entry: M1 no-group aggregate pushdown");
     if !vec_enabled() {
         return Ok(None);
     }
     // 🔑 事务 read-your-writes: 段批只含已 flush 的已提交行, 看不到
-    // write_set 的未提交 INSERT/DELETE — 事务激活时 decline 走旧路径
-    // (ryw_insert_visible_in_full_scan: 事务内 COUNT 必须含未提交行)。
-    if crate::sql::executor::QueryExecutor::is_in_transaction_tls() {
+    // write_set 的未提交 INSERT/DELETE — 事务里没有叠加 (`overlay`) 时
+    // decline 走旧路径 (ryw_insert_visible_in_full_scan: 事务内 COUNT 必须
+    // 含未提交行)。🔴 0.18.9: 有叠加时批路径照跑, 事务的写入最后加在
+    // 累加器上（`overlay_no_group`）。
+    if crate::sql::executor::QueryExecutor::is_in_transaction_tls() && overlay.is_none() {
         return Ok(None);
     }
     if stmt.group_by.is_some()
@@ -1035,8 +1305,13 @@ pub fn try_vec_no_group_aggregate(
     // counter's — O(1) on the executor's count fast path, which every table
     // state reaches. A scan, batch or not, is the wrong tool for it: with a
     // tombstone in the table this path declined and the statement took 6 µs,
-    // on a clean table the scan here took 100 µs.
-    if stmt.where_clause.is_none() && specs.iter().all(|(_, s)| s.func == VecAggFunc::CountStar) {
+    // on a clean table the scan here took 100 µs. (Not inside a transaction:
+    // the counter is storage's, and the transaction's writes go on top of
+    // it here.)
+    if overlay.is_none()
+        && stmt.where_clause.is_none()
+        && specs.iter().all(|(_, s)| s.func == VecAggFunc::CountStar)
+    {
         return Ok(None);
     }
     let mut pred = match &stmt.where_clause {
@@ -1093,6 +1368,9 @@ pub fn try_vec_no_group_aggregate(
     let Some(mut live) = store.visible_rows_per_segment(&segments) else {
         return Ok(None);
     };
+    if let Some(overlay) = overlay {
+        exclude_rows(&segments, &mut live, &overlay.excluded);
+    }
 
     let mut accs: Vec<VecAcc> = specs.iter().map(|_| VecAcc::default()).collect();
     for (idx, seg) in segments.iter().enumerate().rev() {
@@ -1292,6 +1570,14 @@ pub fn try_vec_no_group_aggregate(
                     }
                 }
             }
+        }
+    }
+
+    // 🔴 0.18.9: the transaction's own writes, on top of the batch
+    if let Some(overlay) = overlay {
+        let only_specs: Vec<VecAggSpec> = specs.iter().map(|(_, s)| s.clone()).collect();
+        if !overlay_no_group(&mut accs, &only_specs, pred.as_ref(), overlay, &needed, cts) {
+            return Ok(None);
         }
     }
 
@@ -1583,6 +1869,7 @@ pub fn try_vec_group_by(
     store: &Arc<ColSegmentStore>,
     schema: &TableSchema,
     stmt: &SelectStmt,
+    overlay: Option<&VecTxnOverlay>,
 ) -> Result<Option<VecGroupByOutcome>> {
     crate::trace_plan!("vec", "entry: M2 GROUP BY batch pushdown");
     use std::collections::HashMap;
@@ -1590,7 +1877,9 @@ pub fn try_vec_group_by(
     if !vec_enabled() {
         return Ok(None);
     }
-    if crate::sql::executor::QueryExecutor::is_in_transaction_tls() {
+    // 🔴 0.18.9: inside a transaction the batch runs with the transaction's
+    // writes applied on top of the groups (`overlay_groups`) — see M1.
+    if crate::sql::executor::QueryExecutor::is_in_transaction_tls() && overlay.is_none() {
         return Ok(None);
     }
     let Some(group_items) = stmt.group_by.as_ref() else {
@@ -1625,7 +1914,13 @@ pub fn try_vec_group_by(
                 // &str 零分配路径; 大表 (≥PARALLEL_MIN_ROWS) 走 M2 morsel
                 // 并行 — 1M 行实测 &str 串行 14.3ms vs M2 并行 4.8ms,
                 // "不截胡"在大表上是负优化。
-                if stmt.order_by.is_none() && stmt.limit.is_none() && stmt.offset.is_none() {
+                // (not inside a transaction: there G1 does not run — see the
+                // executor's GROUP BY dispatch)
+                if overlay.is_none()
+                    && stmt.order_by.is_none()
+                    && stmt.limit.is_none()
+                    && stmt.offset.is_none()
+                {
                     #[cfg(not(feature = "rayon"))]
                     {
                         return Ok(None);
@@ -1778,6 +2073,9 @@ pub fn try_vec_group_by(
     let Some(mut live) = store.visible_rows_per_segment(&segments) else {
         return Ok(None);
     };
+    if let Some(overlay) = overlay {
+        exclude_rows(&segments, &mut live, &overlay.excluded);
+    }
 
     // 🔑 单整型键快路径: HashMap<i64> + 零 Value 构造; 键含 NULL/文本/浮点
     // 或多键 → 通用 Vec<Value> 路径。
@@ -1998,6 +2296,25 @@ pub fn try_vec_group_by(
         }
     }
 
+    // 🔴 0.18.9: the transaction's own writes, on top of the groups
+    if let Some(overlay) = overlay {
+        if !overlay_groups(
+            &mut groups_i,
+            &mut groups_1,
+            &mut groups_v,
+            single_int_key,
+            &key_exprs,
+            &agg_specs,
+            pred.as_ref(),
+            &key_remap,
+            overlay,
+            &needed,
+            cts,
+        ) {
+            return Ok(None);
+        }
+    }
+
     // 组装输出行: 键 + 聚合值 (输出序)。i64 快表与单键 Value 表并入通用表。
     let mut merged: Vec<(Vec<Value>, Vec<VecAcc>)> = groups_v.into_iter().collect();
     for (k, accs) in groups_i {
@@ -2098,6 +2415,80 @@ pub fn try_vec_group_by(
         columns: out_names,
         rows,
     }))
+}
+
+/// M2: the overlay's added rows on the group tables — the same three tables
+/// and the same key evaluation as the segment loop above (which ran without
+/// the excluded rows). `false` — see `overlay_no_group`.
+#[allow(clippy::too_many_arguments)]
+fn overlay_groups(
+    groups_i: &mut std::collections::HashMap<i64, Vec<VecAcc>>,
+    groups_1: &mut std::collections::HashMap<Value, Vec<VecAcc>>,
+    groups_v: &mut std::collections::HashMap<Vec<Value>, Vec<VecAcc>>,
+    single_int_key: bool,
+    key_exprs: &[KeyExpr],
+    agg_specs: &[VecAggSpec],
+    pred: Option<&VecPred>,
+    key_remap: &dyn Fn(usize) -> usize,
+    overlay: &VecTxnOverlay,
+    needed: &[usize],
+    cts: &[ColumnType],
+) -> bool {
+    let Some(batch) = overlay_batch(overlay, needed, cts) else {
+        return false;
+    };
+    // the table and key a row's group lives under — the three cases of the
+    // segment loop
+    enum At {
+        I(i64),
+        One(Value),
+        V(Vec<Value>),
+    }
+    let single_key = key_exprs.len() == 1;
+    for i in 0..overlay.added.len() {
+        if !overlay_row_passes(pred, &batch, i) {
+            continue;
+        }
+        let at = if single_int_key {
+            match key_exprs[0].eval_i64(&batch, i, key_remap) {
+                Some(k) => At::I(k),
+                None => match key_exprs[0].eval(&batch, i, key_remap) {
+                    Some(kv) => At::One(kv),
+                    None => return false,
+                },
+            }
+        } else if single_key {
+            match key_exprs[0].eval_i64(&batch, i, key_remap) {
+                Some(kv) => At::One(Value::Integer(kv)),
+                None => match key_exprs[0].eval(&batch, i, key_remap) {
+                    Some(kv) => At::One(kv),
+                    None => return false,
+                },
+            }
+        } else {
+            let mut key = Vec::with_capacity(key_exprs.len());
+            for ke in key_exprs {
+                match ke.eval(&batch, i, key_remap) {
+                    Some(v) => key.push(v),
+                    None => return false,
+                }
+            }
+            At::V(key)
+        };
+        let accs: &mut Vec<VecAcc> = match at {
+            At::I(k) => groups_i
+                .entry(k)
+                .or_insert_with(|| vec![VecAcc::default(); agg_specs.len()]),
+            At::One(k) => groups_1
+                .entry(k)
+                .or_insert_with(|| vec![VecAcc::default(); agg_specs.len()]),
+            At::V(k) => groups_v
+                .entry(k)
+                .or_insert_with(|| vec![VecAcc::default(); agg_specs.len()]),
+        };
+        fold_row(accs, agg_specs, &batch.cols, i);
+    }
+    true
 }
 
 /// 没有 ORDER BY 时分组结果的默认输出序: 依次按每个 GROUP BY 项对应的输出列
@@ -2304,13 +2695,22 @@ pub struct VecDistinctOutcome {
 /// 收编条件：ColSegmentStore 表、单表、SELECT 列表全是普通列、没有 GROUP BY /
 /// HAVING / ORDER BY / LIMIT / OFFSET / LATEST BY、列不是 Tensor / Spatial。
 /// 返回 None → 原路径。
+///
+/// 🔴 0.18.9: inside a transaction the statement runs on the same kernel
+/// with the transaction's writes on top ([`VecTxnOverlay`]): the stored rows
+/// it deleted or updated are cut out of the segments, the rows it inserted
+/// and the new versions go into the sets under their own row ids — the order
+/// is the one the row path gave (1M rows: `SELECT DISTINCT g` 740 → 3 ms).
 pub fn try_vec_distinct(
     store: &ColSegmentStore,
     schema: &TableSchema,
     stmt: &SelectStmt,
+    overlay: Option<&VecTxnOverlay>,
 ) -> Result<Option<VecDistinctOutcome>> {
     crate::trace_plan!("vec", "entry: M7 DISTINCT column pushdown");
-    if !vec_enabled() || crate::sql::executor::QueryExecutor::is_in_transaction_tls() {
+    if !vec_enabled()
+        || (crate::sql::executor::QueryExecutor::is_in_transaction_tls() && overlay.is_none())
+    {
         return Ok(None);
     }
     if !stmt.distinct
@@ -2380,6 +2780,25 @@ pub fn try_vec_distinct(
     let Some(mut live) = store.visible_rows_per_segment(&segments) else {
         return Ok(None);
     };
+    if let Some(ov) = overlay {
+        exclude_rows(&segments, &mut live, &ov.excluded);
+    }
+    // the overlay's rows as one more batch over the same columns (`None` —
+    // a row is not of its columns' types — and the statement takes the row path)
+    let ov_batch = match overlay {
+        Some(ov) if !ov.added.is_empty() => {
+            let Some(b) = overlay_batch(ov, &needed, cts) else {
+                return Ok(None);
+            };
+            Some(b)
+        }
+        _ => None,
+    };
+    if let Some(b) = &ov_batch {
+        if out_idx.len() == 1 && matches!(b.cols[out_idx[0]].data, ColData::Values(_)) {
+            return Ok(None);
+        }
+    }
 
     // one column: value → the smallest row id it was met at
     type Fx = std::hash::BuildHasherDefault<crate::storage::lsm::columnar::FxHasher>;
@@ -2473,6 +2892,35 @@ pub fn try_vec_distinct(
             (0..n).for_each(&mut many);
         } else {
             all.iter().for_each(|&r| many(r as usize));
+        }
+    }
+    // the overlay's rows, each under its own row id (the stored version of
+    // an updated row is already cut out, so the id is free)
+    if let Some(batch) = ov_batch {
+        let ov = overlay.expect("ov_batch is only built for an overlay");
+        let o0 = out_idx[0];
+        for i in 0..ov.added.len() {
+            if !overlay_row_passes(pred.as_ref(), &batch, i) {
+                continue;
+            }
+            let rid = ov.added_rids[i];
+            if single {
+                let cv = &batch.cols[o0];
+                if cv.valid.is_null(i) {
+                    null_rid = Some(null_rid.map_or(rid, |m| m.min(rid)));
+                } else {
+                    by_val
+                        .entry(cv.get(i))
+                        .and_modify(|m| *m = (*m).min(rid))
+                        .or_insert(rid);
+                }
+            } else {
+                let key: Vec<Value> = out_idx.iter().map(|&c| batch.cols[c].get(i)).collect();
+                by_row
+                    .entry(key)
+                    .and_modify(|m| *m = (*m).min(rid))
+                    .or_insert(rid);
+            }
         }
     }
     let restore = |mut row: Vec<Value>| {
@@ -3580,16 +4028,26 @@ fn topk_ord_key(kc: &ColumnVector, i: usize, desc: bool) -> u64 {
                 }
             }
         },
-        // Bool 位图列按布尔序（false<true）折算 i64 键。
+        // Bool 位图列按布尔序（false<true）折算 i64 键。NULL 与数值列同一规矩:
+        // 升序排最前、降序排最后 —— 此前它落进 `_ => 0`, 与 false 同键, `ORDER BY b
+        // LIMIT n` 里 NULL 行和 false 行谁进前 n 行看运气。
         crate::storage::colbatch::ColData::Bool(_) => {
-            let v = match kc.get(i) {
-                Value::Bool(x) => x as i64,
-                _ => 0,
-            };
-            if desc {
-                !(v as u64 ^ (1u64 << 63))
-            } else {
-                v as u64 ^ (1u64 << 63)
+            match (kc.valid.is_valid(i)).then(|| matches!(kc.get(i), Value::Bool(true))) {
+                Some(x) => {
+                    let v = x as i64;
+                    if desc {
+                        !(v as u64 ^ (1u64 << 63))
+                    } else {
+                        v as u64 ^ (1u64 << 63)
+                    }
+                }
+                None => {
+                    if desc {
+                        u64::MAX
+                    } else {
+                        u64::MIN
+                    }
+                }
             }
         }
         _ => {
@@ -3602,23 +4060,86 @@ fn topk_ord_key(kc: &ColumnVector, i: usize, desc: bool) -> u64 {
     }
 }
 
+/// The largest `k` the chunk-wise selection is used for; above it every
+/// matching row is kept and the final `select_nth` does all the work.
+const TOPK_CAPPED_MAX_K: usize = 4096;
+/// How many rows on a chunk's k-th key a chunk may hand on: more (a column
+/// of few values) and it hands on every matching row, as before.
+const TOPK_TIE_CAP: usize = 8192;
+
+/// The `k` smallest `(key, segment, row)` tuples of the chunk — and the
+/// rows that tie with the k-th one — without keeping every row. The chunk's
+/// `(key, row)` pairs get a `select_nth` of their own (16 bytes a row,
+/// cache-sized chunks instead of the whole table's 16 MB), and only the
+/// pairs up to the k-th key survive: fewer than `k` under it by the
+/// pivot's definition, the rows on it in tuple order — all of them, or the
+/// chunk hands on every matching row (a tie is settled by row, and the
+/// final selection needs at most `k` of them). The final selection over the
+/// chunks' candidates is the same `select_nth` as before, on a fraction of
+/// the rows: 1M rows, `LIMIT 10`, `… WHERE v > 0` 4.4 → 1.9 ms; a sorted
+/// key (`ORDER BY id`) 3.9 → 1.1 ms.
+fn topk_chunk(
+    vis: &[u32],
+    sidx: u32,
+    k: usize,
+    kc: &ColumnVector,
+    desc: bool,
+    pass: impl Fn(u32) -> bool,
+) -> Vec<(u64, u32, u32)> {
+    let mut ents: Vec<(u64, u32)> = Vec::with_capacity(vis.len());
+    for &r in vis {
+        if pass(r) {
+            ents.push((topk_ord_key(kc, r as usize, desc), r));
+        }
+    }
+    let mapped = |ents: Vec<(u64, u32)>| ents.into_iter().map(|(key, r)| (key, sidx, r)).collect();
+    if ents.len() <= k || k > TOPK_CAPPED_MAX_K {
+        return mapped(ents);
+    }
+    let (_, kth, _) = ents.select_nth_unstable_by(k - 1, Ord::cmp);
+    let kth_key = kth.0;
+    // the rows after the k-th tuple that tie with its key
+    let ties = ents[k..].iter().filter(|e| e.0 == kth_key).count();
+    if ties > TOPK_TIE_CAP {
+        return mapped(ents);
+    }
+    mapped(ents.into_iter().filter(|e| e.0 <= kth_key).collect())
+}
+
+/// `… [WHERE 简单谓词] ORDER BY <数值列> LIMIT n [OFFSET m]` — the batch
+/// top-k: the matching rows contribute their sort key only, each chunk keeps
+/// its own `k` smallest ([`topk_chunk`]), the final `select_nth` keeps the
+/// first `offset + limit`, and only those rows are projected off the column
+/// batches.
+///
+/// 🔴 0.18.9: inside a transaction the statement runs on the same kernel
+/// with the transaction's writes on top ([`VecTxnOverlay`]) — the stored
+/// rows it deleted or updated are cut out of the segments, the rows it
+/// inserted and the new versions take part as one more batch, projected
+/// from the rows themselves. 1M rows and one updated row: `… WHERE v > 0
+/// ORDER BY v DESC LIMIT 10` 290 → 1.9 ms, `… ORDER BY id DESC LIMIT 10`
+/// 300 → 1.2 ms.
 pub fn try_vec_filter_topk(
     store: &ColSegmentStore,
     schema: &TableSchema,
     stmt: &SelectStmt,
+    overlay: Option<&VecTxnOverlay>,
 ) -> Result<Option<Vec<Vec<Value>>>> {
-    if !vec_enabled() {
-        return Ok(None);
-    }
-    if crate::sql::executor::QueryExecutor::is_in_transaction_tls() {
+    if !vec_enabled()
+        || (crate::sql::executor::QueryExecutor::is_in_transaction_tls() && overlay.is_none())
+    {
         return Ok(None);
     }
     if stmt.distinct || stmt.group_by.is_some() || stmt.having.is_some() || stmt.latest_by.is_some()
     {
         return Ok(None);
     }
-    let Some(w) = &stmt.where_clause else {
-        return Ok(None); // 无 WHERE 走既有 top_k_row_indices_typed 快路径
+    let mut pred = match &stmt.where_clause {
+        Some(w) => match VecPred::compile(w, schema) {
+            Some(p) => Some(p),
+            None => return Ok(None),
+        },
+        None => None,
     };
     // 单一 ORDER BY 键、纯列（含限定名）、数值/Timestamp。
     let Some(ob) = stmt.order_by.as_ref() else {
@@ -3670,10 +4191,6 @@ pub fn try_vec_filter_topk(
         return Ok(None);
     }
 
-    let Some(mut pred) = VecPred::compile(w, schema) else {
-        return Ok(None);
-    };
-
     // 投影解析（同 try_vec_projection）。
     let mut proj: Vec<usize> = Vec::new();
     for sc in &stmt.columns {
@@ -3700,7 +4217,9 @@ pub fn try_vec_filter_topk(
     }
 
     let mut needed: Vec<usize> = Vec::new();
-    collect_pred_cols(&pred, &mut needed);
+    if let Some(p) = &pred {
+        collect_pred_cols(p, &mut needed);
+    }
     needed.push(order_col);
     needed.extend_from_slice(&proj);
     needed.sort_unstable();
@@ -3713,7 +4232,20 @@ pub fn try_vec_filter_topk(
     }) {
         return Ok(None);
     }
-    remap_pred(&mut pred, &needed);
+    // Without a WHERE the statement has the storage's own top-k path, which
+    // projects the k rows off the column segments; a text or blob column
+    // would be copied whole into the batch here (a string per row) for the
+    // sake of a page of rows. Those stay with it.
+    if stmt.where_clause.is_none()
+        && proj
+            .iter()
+            .any(|&c| matches!(cts.get(c), Some(ColumnType::Text | ColumnType::Blob)))
+    {
+        return Ok(None);
+    }
+    if let Some(p) = pred.as_mut() {
+        remap_pred(p, &needed);
+    }
     let Some(order_bi) = needed.iter().position(|&x| x == order_col) else {
         return Ok(None);
     };
@@ -3739,6 +4271,20 @@ pub fn try_vec_filter_topk(
     let Some(mut live) = store.visible_rows_per_segment(&segments) else {
         return Ok(None);
     };
+    // the transaction's deleted / updated stored rows are cut out; its rows
+    // are one more batch after the segments (segment index `segments.len()`)
+    if let Some(ov) = overlay {
+        exclude_rows(&segments, &mut live, &ov.excluded);
+    }
+    let ov_batch = match overlay {
+        Some(ov) if !ov.added.is_empty() => {
+            let Some(b) = overlay_batch(ov, &needed, cts) else {
+                return Ok(None);
+            };
+            Some(b)
+        }
+        _ => None,
+    };
 
     // (ord_key, seg_idx, row) — 全命中行入表，select_nth 取前 k。
     let mut entries: Vec<(u64, u32, u32)> = Vec::new();
@@ -3762,6 +4308,26 @@ pub fn try_vec_filter_topk(
         if vis.is_empty() {
             continue;
         }
+        // no WHERE (a transaction only): every visible row takes part
+        let Some(pred) = pred.as_mut() else {
+            let kc = &batch.cols[order_bi];
+            #[cfg(feature = "rayon")]
+            if vis.len() >= PARALLEL_MORSEL_MIN_ROWS {
+                use rayon::prelude::*;
+                let nchunks = par_chunk_count(vis.len());
+                let chunk_len = vis.len().div_ceil(nchunks).max(1);
+                let parts: Vec<Vec<(u64, u32, u32)>> = vis
+                    .par_chunks(chunk_len)
+                    .map(|chunk| topk_chunk(chunk, sidx as u32, k, kc, desc, |_| true))
+                    .collect();
+                for p in parts {
+                    entries.extend(p);
+                }
+                continue;
+            }
+            entries.extend(topk_chunk(&vis, sidx as u32, k, kc, desc, |_| true));
+            continue;
+        };
         // 🔑 M4 morsel 并行 (大段): 谓词过滤 + 有序键提取按 chunk 分 rayon
         // 线程, partial entries 主线程拼接; select_nth/物化仍顺序 (k 有界)。
         // 去重/可见集已顺序算好; 谓词是纯字面量 (雷#1/#2/#3 不触碰)。
@@ -3781,21 +4347,15 @@ pub fn try_vec_filter_topk(
             let parts: Vec<Vec<(u64, u32, u32)>> = vis
                 .par_chunks(chunk_len)
                 .map(|chunk| {
-                    let mut out: Vec<(u64, u32, u32)> = Vec::new();
-                    for &r in chunk {
-                        let pass = if is_chain {
+                    topk_chunk(chunk, sidx as u32, k, kc, desc, |r| {
+                        if is_chain {
                             chain
                                 .iter()
                                 .all(|l| leaf_tv_leaf(&batch.cols, l, r as usize) == TV::True)
                         } else {
                             mixed_set.as_ref().is_some_and(|s| s.contains(&r))
-                        };
-                        if !pass {
-                            continue;
                         }
-                        out.push((topk_ord_key(kc, r as usize, desc), sidx as u32, r));
-                    }
-                    out
+                    })
                 })
                 .collect();
             let total: usize = parts.iter().map(|p| p.len()).sum();
@@ -3805,26 +4365,33 @@ pub fn try_vec_filter_topk(
             }
             continue;
         }
-        let filtered: Vec<u32> = {
-            let mut chain: Vec<&VecPredLeaf> = Vec::new();
-            if pred.as_and_chain(&mut chain) {
-                vis.into_iter()
-                    .filter(|&r| {
-                        chain
-                            .iter()
-                            .all(|l| leaf_tv_leaf(&batch.cols, l, r as usize) == TV::True)
-                    })
-                    .collect()
-            } else {
-                let set: std::collections::HashSet<u32> = pred.eval_sel(&batch).iter().collect();
-                vis.into_iter().filter(|r| set.contains(r)).collect()
-            }
-        };
+        let mut chain: Vec<&VecPredLeaf> = Vec::new();
         let kc = &batch.cols[order_bi];
-        for r in filtered {
-            let i = r as usize;
-            let ord_key: u64 = topk_ord_key(kc, i, desc);
-            entries.push((ord_key, sidx as u32, r));
+        if pred.as_and_chain(&mut chain) {
+            entries.extend(topk_chunk(&vis, sidx as u32, k, kc, desc, |r| {
+                chain
+                    .iter()
+                    .all(|l| leaf_tv_leaf(&batch.cols, l, r as usize) == TV::True)
+            }));
+        } else {
+            let set: std::collections::HashSet<u32> = pred.eval_sel(&batch).iter().collect();
+            entries.extend(topk_chunk(&vis, sidx as u32, k, kc, desc, |r| {
+                set.contains(&r)
+            }));
+        }
+    }
+    // the transaction's rows: the same keys, the batch after the segments
+    if let Some(batch) = &ov_batch {
+        let kc = &batch.cols[order_bi];
+        let n = overlay
+            .expect("ov_batch is only built for an overlay")
+            .added
+            .len();
+        for i in 0..n {
+            if !overlay_row_passes(pred.as_ref(), batch, i) {
+                continue;
+            }
+            entries.push((topk_ord_key(kc, i, desc), segments.len() as u32, i as u32));
         }
     }
     if entries.is_empty() {
@@ -3832,18 +4399,18 @@ pub fn try_vec_filter_topk(
     }
     let k_actual = k.min(entries.len());
     if k_actual < entries.len() {
-        entries.select_nth_unstable_by(k_actual - 1, |a, b| a.0.cmp(&b.0));
+        entries.select_nth_unstable_by(k_actual - 1, Ord::cmp);
     }
     entries.truncate(k_actual);
-    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    entries.sort_unstable_by(Ord::cmp);
 
     // 只对 K 行拼装（read_column_batch 已入段缓存，二次读取零解压）。
     let mut rows_out: Vec<Vec<Value>> = Vec::with_capacity(page.min(k_actual));
-    let mut batches: Vec<Option<ColumnBatch>> = vec![None; segments.len()];
+    let mut batches: Vec<Option<ColumnBatch>> = vec![None; segments.len() + 1];
     for idx in offset..k_actual {
         let (_, sidx, r) = entries[idx];
         let si = sidx as usize;
-        if batches[si].is_none() {
+        if si < segments.len() && batches[si].is_none() {
             let seg = &segments[si];
             let mut cols: Vec<std::sync::Arc<ColumnVector>> = Vec::with_capacity(needed.len());
             for &c in &needed {
@@ -3854,7 +4421,14 @@ pub fn try_vec_filter_topk(
             }
             batches[si] = Some(ColumnBatch::new_shared(cols));
         }
-        let batch = batches[si].as_ref().expect("just set");
+        // the overlay's batch is laid out like a segment's: the same projection
+        let batch = if si == segments.len() {
+            ov_batch
+                .as_ref()
+                .expect("an overlay entry comes with its batch")
+        } else {
+            batches[si].as_ref().expect("just set")
+        };
         let i = r as usize;
         let row: Vec<Value> = proj_meta
             .iter()

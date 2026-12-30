@@ -640,7 +640,9 @@ impl QueryExecutor {
             // per row (1M rows: `SELECT DISTINCT g` 70 → 3 ms). Same order as
             // the scan below (by the row id a value first appears at). It
             // declines → the scan, as before.
-            if let Some(out) = crate::sql::vector_exec::try_vec_distinct(store, &schema, stmt)? {
+            if let Some(out) =
+                crate::sql::vector_exec::try_vec_distinct(store, &schema, stmt, None)?
+            {
                 let columns = self
                     .build_select_columns(&stmt.columns, &schema)
                     .unwrap_or_default();
