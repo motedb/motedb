@@ -287,7 +287,11 @@ jobs:
       # ROUND 的负零, 多段表上删除 / 更新之后各条批路径的可见行（含 top-k 的旧版本）;
       # 再四个（第四批）: GROUP BY 的谓词键（IS [NOT] NULL / BETWEEN / IN / LIKE）, ON 子句
       # 引用后面才连接的表, 事务里对同一行的第二种写（upsert / DELETE / ROLLBACK TO）,
-      # COUNT(DISTINCT) / SELECT DISTINCT / 没有聚合的 GROUP BY / 删改过的表上的 JOIN + GROUP BY。
+      # COUNT(DISTINCT) / SELECT DISTINCT / 没有聚合的 GROUP BY / 删改过的表上的 JOIN + GROUP BY;
+      # 再五个（第五批）: UPDATE 的 SET 子查询 / 目标别名 / DO UPDATE 的子查询, GROUP BY / HAVING /
+      # 窗口里的相关子查询, ROLLBACK TO 与事务自己插入又删掉的行, 带着未提交的事务关闭,
+      # 事务里的批聚合 / GROUP BY / DISTINCT / top-k（叠本事务的写入）; 批 top-k 的 BOOLEAN 键（NULL 与
+      # false 同键）—— 直接调内核的那个套件。
       - name: regression matrix with the vectorized executor off (MOTE_VEC=off)
         if: matrix.os == 'ubuntu-latest'
         env:
@@ -424,6 +428,12 @@ jobs:
             --test test_join_on_scope \
             --test test_txn_upsert_delete_visibility \
             --test test_vec_distinct_shapes \
+            --test test_update_set_subquery_paths \
+            --test test_grouped_correlated_subquery \
+            --test test_savepoint_delete_write_set \
+            --test test_close_with_open_transaction \
+            --test test_txn_batch_aggregates \
+            --test test_vec_m4 \
             -- --test-threads=1
       - name: diagnostics (per-binary pass → step summary + annotations)
         if: failure()

@@ -408,6 +408,104 @@ WHERE pk = …` 各有自己的记账。同一个键先 UPDATE 再写第二次�
 回归: `tests/test_vec_distinct_shapes.rs`（6 条, 每条语句同时与 SQLite 核对; 删过、改过的多段表上
 `COUNT(DISTINCT)`、`DISTINCT`、JOIN + GROUP BY 的结果两种模式相同）。
 
+### 🔴 UPDATE 的 SET 带子查询: 按主键的那条路报 `Column not found`, 带索引的谓词报 `unsupported expression: Subquery`; `UPDATE t AS x` / `DELETE FROM t AS x` 是语法错; DO UPDATE 的 SET 同样
+
+`SET col = (SELECT …)` 在 UPDATE 的每一条路上都按同一种方式求值了 —— 不相关的子查询跑一次, 相关的
+每行跑一次、把这一行的列绑给外层引用（事务里也一样: 存储里的行、本事务已经改过一次的行、本事务插入
+的行）。0.18.8:
+
+- `UPDATE b SET v = (SELECT COUNT(*) FROM a WHERE a.g = b.k) WHERE id = 1` —— 按主键的那条路报
+  `Column not found: b.k`（它的 SET 交给了一个不带外层行的物化）; 同一个 SET 不带 `WHERE id = …` 是对的
+- `UPDATE b SET v = (SELECT …) WHERE k = 1`、`k` 上有索引 —— 列索引路径, SET 里任何子查询（相关的、
+  不相关的）都报 `unsupported expression: Subquery`
+- `UPDATE b AS x SET … WHERE x.id = 1`、`DELETE FROM b AS x WHERE …` 报 `Expected Set`: 解析器不认目标
+  表后面的别名。现在 `SET` / `WHERE` 顶层的 `x.col` 就是 `b.col`（子查询里的 `x.k` 也绑得到）; 不带 AS 的
+  `UPDATE b x SET …` / `DELETE FROM b x …`（PostgreSQL / MySQL 的写法; SQLite 只认带 AS 的 UPDATE）同样
+- `INSERT INTO b … ON CONFLICT (id) DO UPDATE SET v = (SELECT COUNT(*) FROM a WHERE a.g = b.k)` 报
+  `Column not found: b.k`（`excluded.k` 同样）。现在在语句正在更新的那一行上求值
+- 子查询里的错误（不存在的列、多于一行的标量子查询）是语句的错误, 什么都不写
+
+回归: `tests/test_update_set_subquery_paths.rs`（9 条; 0.18.8 上 8 条失败 —— 钉"错误是语句的错误"的那条
+本来就过）。
+
+### 🔴 GROUP BY / HAVING / 窗口函数旁边的相关子查询: 报错或读错行
+
+```sql
+SELECT g, COUNT(*), (SELECT MAX(v) FROM b WHERE b.k = a.g) FROM a GROUP BY g;
+SELECT g, COUNT(*) FROM a GROUP BY g HAVING COUNT(*) > (SELECT COUNT(*) FROM b WHERE b.k = a.g);
+SELECT id, (SELECT MAX(v) FROM b WHERE b.k = a.g) AS m, RANK() OVER (ORDER BY h) AS r FROM a;
+```
+
+0.18.8: 前两条报 `Non-aggregate expressions in SELECT with GROUP BY must be in GROUP BY clause` /
+`Subquery evaluation must be done by executor`, 窗口旁边的那条同样报错 —— 只有不分组的逐行路径给子查询
+绑外层引用。现在子查询每组 / 每行跑一次, 外层引用是这一组的键或这一行的列; 与聚合写在同一个表达式里
+（`COUNT(*) + (SELECT …)`）、套在函数下面、在 HAVING 里、与窗口函数并排, 都一样; 不相关的那个解析一次;
+空输入上的隐式分组里外层列是 NULL。子查询里的错误是语句的错误。
+
+回归: `tests/test_grouped_correlated_subquery.rs`（7 条, 每条与 SQLite 核对; 0.18.8 上全部失败）。
+
+### 🔴 `ROLLBACK TO` 丢掉事务自己插入、savepoint 之后又删掉的行; 带着未提交的事务关闭, DO UPDATE 写进存储的那一行留下来
+
+- `BEGIN; INSERT INTO b VALUES (1, …); SAVEPOINT s; DELETE FROM b WHERE id = 1; ROLLBACK TO s;
+  COMMIT;` —— 0.18.8: 行没有了, COMMIT 把它坐实。DELETE 一行写集里的行（事务自己插入的, 没有写进存储）
+  只是把它从写集里拿掉, 没有为 savepoint 记任何东西; 回滚到 savepoint 时无从恢复。现在删掉时带一条 undo
+  快照, `ROLLBACK TO` 把它放回写集 —— 按主键删、按别的列删、WHERE 带子查询的删、executemany 的批删除
+  四条路都一样
+- `close()`（或直接 drop）时事务还开着: 关闭走的是 undo 重放 + 清上下文, 不经引擎的回滚。DO UPDATE 落在
+  存储里的行上是事务直接写存储的那一步, 它的 undo 重放有一道"只还原自己写的或快照里的版本"的保护
+  （怕盖掉并发提交者的值）, 而这一步没有被记成本执行器写的 —— 保护把未提交的值留下了, 关闭时的
+  checkpoint 又把它做成持久的。0.18.8 上重开之后 `SELECT v FROM t WHERE id = 1` 给的是 99。现在这类
+  写入登记为本执行器写的, 关闭也像 `rollback_transaction` 那样经引擎回滚（WAL 的回滚记录、协调器的状态）;
+  SQL 的 `ROLLBACK` 本来就不经那道保护, 行为不变
+
+回归: `tests/test_savepoint_delete_write_set.rs`（9 条）、`tests/test_close_with_open_transaction.rs`
+（7 条）, 每一步与 SQLite 核对; 0.18.8 上分别 8 条 / 5 条失败（其余几条钉的是本来就对的行为）。
+
+### 🔴 位置路径上的 `SUM(b)` / `AVG(b)`: BOOLEAN 列报 `Type error`
+
+逐行的位置聚合路径（事务里的聚合、关闭向量化执行器时的聚合）对 BOOLEAN 列的 `SUM` / `AVG` 报 `Type
+error`, 与物化路径和批路径不一致（`SUM(b)` 是 0 / 1 的和, SQLite 也是）。现在位置路径与物化路径用同一个
+累加器（`agg::ValueAgg` 的类型规则: BOOLEAN 0 / 1、DATE 按天、TIMESTAMP 按微秒）。回归:
+`tests/test_txn_batch_aggregates.rs`（0.18.8 上 6 条里 5 条因此失败）。
+
+### 🔴 批 top-k 的 BOOLEAN 排序键: NULL 与 false 同键
+
+`… WHERE v > 0 ORDER BY b LIMIT n`、`b` 是 BOOLEAN 列且有 NULL（默认的向量化执行器）: 批 top-k 把布尔键
+折成 0 / 1 时 NULL 落进了"其它"分支, 与 false 同键 —— 升序 `LIMIT 4` 在 4 个 NULL 行和 3 个 false 行里取前
+4 个, 给的是 `[NULL, NULL, false, false]`（SQLite: 4 个 NULL）; 降序 `LIMIT 3` 给 `[NULL, true, true]`
+（SQLite: `[true, true, false]`）。哪个 NULL 行、哪个 false 行进来取决于选取的实现。现在 NULL 与数值键
+同一规矩: 升序排最前、降序排最后。不带 WHERE 的存储级 top-k 没有这个问题。回归: `tests/test_vec_m4.rs`
+的 `topk_boolean_key_nulls_first_and_last`（0.18.8 上失败: `[1, 2, 4, 5]` 对 `[1, 4, 6, 8]`）。
+
+### 🚀 性能: 事务里的聚合 / GROUP BY / DISTINCT / top-k 走批路径; top-k 每块自己选取; 没有 WHERE 的 top-k 也走批内核
+
+- **事务叠加（`VecTxnOverlay`）**: 批内核在事务里跑在存储的行上, 把本事务的写入叠上去 —— 它删掉或改过的
+  存储行在折叠之前从各段里摘出来（每个键一次点查）, 它插入的行和每一行的新版本在之后作为最后一批折进去。
+  不从累加器里往回减, 所以每个聚合都是精确的（浮点和、MIN / MAX、`COUNT(DISTINCT …)`）; DISTINCT 的
+  次序照旧（按每个值最先出现的行号）。一个事务在同一张表上挂着 50,000 行以上时回到逐行路径。1,000,000
+  行、事务里改过一行（0.18.8 → 现在）: `SELECT COUNT(*)` **85 → 0.1 ms**, `SUM(v)` **89 → 0.3**, `AVG`
+  89 → 0.3, `MIN(v), MAX(v)` 90 → 0.6, `… WHERE g = 7` 的 SUM 88 → 0.8, `COUNT(DISTINCT g)` 95 → 0.9,
+  `… WHERE id BETWEEN …` 的 COUNT 118 → 1.3, `GROUP BY g`（1,000 组）**1000 → 8**, `SELECT DISTINCT g`
+  **740 → 4**, `… WHERE v > 0 ORDER BY v DESC LIMIT 10` **290 → 2**, 不带 WHERE 的 `ORDER BY v DESC LIMIT 10`
+  **330 → 1.4**。
+  挂着 1,000 行 INSERT 或 1,000 行 DELETE 时数字相近（COUNT 0.2 ms, GROUP BY 8 ms）。自动提交下的参照:
+  COUNT 0.007、SUM 0.33、GROUP BY 8.4 ms。形状不收的（HAVING、带 ORDER BY / LIMIT 的 DISTINCT、多个排序
+  键、普通投影）照旧在叠加行集上逐行执行
+- **批 top-k 每块自己选取**（`… [WHERE …] ORDER BY <数值列> LIMIT n`）: 原来每个命中的行进一张 16 字节的
+  表（1,000,000 行 16 MB）, 最后在整张表上 `select_nth`; 现在每个并行块对自己的 `(键, 行)` 做一次
+  `select_nth`, 只交出前 k 个与和第 k 个键打平的行（打平的太多 —— 一个只有几个值的列 —— 就整块交出去,
+  与原来一样）。1,000,000 行: `… WHERE v > 0 ORDER BY v DESC LIMIT 10` **4.4 → 1.9 ms**; 排序键是有序的
+  （`ORDER BY id`）时一块内做有界堆的方案每行都要 pop + push（9.3 ms）, 选取不受影响。平局的行按
+  （段, 行）定序, 不再随排序算法的实现变
+- **没有 WHERE 的 `… ORDER BY <数值列> LIMIT n`** 先试同一个批内核: 存储级 top-k 取出 k 行之后要把投影列
+  整列解码, 而它的堆在有序键上同样每行 pop + push。1,000,000 行: `ORDER BY id DESC LIMIT 10` **4.6 → 1.2
+  ms**, `SELECT id, v … ORDER BY id DESC LIMIT 10` **6.3 → 1.2**。SELECT 列表里有 TEXT / BLOB / 向量列
+  （批内核要把整列复制进来）或表达式项时照旧走存储级 top-k
+
+回归: `tests/test_txn_batch_aggregates.rs`（6 条: 事务里每一步写入之后跑 31 条语句的同一组, 与 SQLite
+核对; 1,000 行 / 60,000 行的表, COMMIT 之后留着第二段的表, savepoint, 3,000 行缓冲 UPDATE 再删三分之
+一）; `tests/test_vec_m4.rs` 里直接调内核的那几条照旧。
+
 ### 其它
 
 - **行为变化, 现在是报错**: 相关子查询里不存在的列、多于一行的标量子查询; 窗口来源是 JOIN 时两侧
@@ -425,6 +523,12 @@ WHERE pk = …` 各有自己的记账。同一个键先 UPDATE 再写第二次�
   OR IGNORE` / `OR REPLACE` / `DO UPDATE` 对本事务删过的键照常插入（此前 IGNORE 跳过）; DO UPDATE
   落在本事务改过的行上时在缓冲里的版本上改; `SELECT DISTINCT col` / `COUNT(DISTINCT col)` / 没有聚合的
   `GROUP BY` 走批路径（结果与原来相同, 次序照旧: DISTINCT 按最先出现的行号, GROUP BY 按键升序）
+- **行为变化（第五批）**: 事务里的聚合、`GROUP BY`、`DISTINCT`、top-k 走批路径（结果与逐行路径相同,
+  次序照旧）; 批 top-k 里与第 k 个键打平的行按（段, 行）定序, 不再随排序算法的实现变; `SUM(布尔列)` /
+  `AVG(布尔列)` 在位置路径上不再报 `Type error`; `UPDATE t AS x` / `DELETE FROM t AS x`（以及不带 AS 的
+  `UPDATE t x` / `DELETE FROM t x`）被接受, 别名在 `SET` / `WHERE`（含其中的子查询）里命名列, 表名照旧
+  可用; 批 top-k 的 BOOLEAN 排序键上 NULL 排最前 / 最后（与数值键一样, 此前与 false 同键）; 事务叠加在一张表上超过 50,000 行挂起的写入时
+  回到逐行路径
 - clippy: 清掉 lib 里原有的 9 条警告（UPDATE 按主键取行处的 8 处多余的借用、`crud.rs` 里一个可以
   合并的 `if`）; `materialize_subqueries_checked` 不再要外层表的 schema（相关性只看子查询自己写的
   表名）
@@ -437,16 +541,23 @@ WHERE pk = …` 各有自己的记账。同一个键先 UPDATE 再写第二次�
   的隐式分组、`ORDER BY` 里列表外的聚合、HAVING 的错误; "删过、改过的行与多段的表"一节: 可见性与性能、
   top-k 的旧版本、`DISTINCT` 之后的 NULLS 排序; 同名的两个输出列; 折叠的 `COUNT(*)` 与分组 JOIN 里
   键列的别名; `%` 的浮点操作数、`REPLACE` 的空模式、`ROUND` 的负零; `SUBSTRING` 的位置 0 与 SQLite
-  的差别; GROUP BY 的谓词键; ON 子句的作用域; 事务里的 upsert 与 DELETE（冲突检查按事务看到的行、
+  的差别; GROUP BY 的谓词键; ON 子句的作用域; UPDATE 的 SET 子查询在各条路上、`UPDATE` / `DELETE` 的目标
+  别名; GROUP BY / HAVING / 窗口里的相关子查询; "删过、改过的行"一节: top-k 每块选取、无 WHERE 的 top-k、
+  BOOLEAN 键的 NULL; 事务里的 upsert 与 DELETE（冲突检查按事务看到的行、
   带缓冲的行上的 REPLACE / DO UPDATE、ROLLBACK TO）; "删过、改过的行与多段的表"一节: 删改过的表上的
   JOIN + GROUP BY、`COUNT(DISTINCT)`、`SELECT DISTINCT`、没有聚合的 `GROUP BY` 的批路径与性能数字）、
-  `docs/16-faq.md`（+10 条, 再 +4 条: 事务里 `INSERT OR REPLACE` 丢行、GROUP BY 的谓词键、ON 子句的
-  作用域、DISTINCT / COUNT(DISTINCT) 的速度）
+  `docs/05-transactions.md`（ROLLBACK TO 找回事务自己插入又删掉的行; 带着未提交的事务关闭; 事务里的
+  批聚合 / GROUP BY / DISTINCT / top-k 与它们的边界）、`docs/16-faq.md`（+10 条, 再 +4 条: 事务里
+  `INSERT OR REPLACE` 丢行、GROUP BY 的谓词键、ON 子句的作用域、DISTINCT / COUNT(DISTINCT) 的速度; 再
+  +6 条: 事务里的 COUNT 为什么慢、UPDATE 的 SET 子查询、GROUP BY 旁的相关子查询、ROLLBACK TO 丢行、
+  带着未提交的事务关闭、无 WHERE 的 top-k）
 - CI: 关闭向量化执行器的回归矩阵 +5 个套件（上面五个）、再 +3 个（被删的列、连接的谓词
   下推与输出列名、带子查询的连接）、再 +5 个（HAVING / 输出名 / 空聚合、向量化的连接 + GROUP BY
   的 IN 谓词、DISTINCT 之后的 NULLS 排序、`%` / `REPLACE` / `ROUND`、多段表上的可见行与 top-k）,
   再 +4 个（GROUP BY 的谓词键、ON 子句的作用域、事务里对同一行的第二种写、DISTINCT / COUNT(DISTINCT)
-  的批形状）—— 共 129 个
+  的批形状）, 再 +6 个（第五批: UPDATE 的 SET 子查询与目标别名、GROUP BY / HAVING / 窗口里的相关子查询、
+  ROLLBACK TO 与 write_set 里删掉的行、带着未提交的事务关闭、事务里的批聚合 / GROUP BY / DISTINCT /
+  top-k、批 top-k 的 BOOLEAN 键）—— 共 135 个
 - 全量矩阵跑出要跟着改的断言: `tests/test_join_equi_with_extra_conditions.rs` 里"LEFT / RIGHT
   JOIN 走通用路径"的那一条（计划文本）—— 它们现在走快路径; 结果那一半不用动; `tests/test_vec_m4.rs`
   里"批投影一见墓碑就 decline"的那一条 —— 它钉的正是这一批去掉的门, 改成 UPDATE / DELETE 之后批投影
@@ -454,14 +565,15 @@ WHERE pk = …` 各有自己的记账。同一个键先 UPDATE 再写第二次�
 
 ### 验证
 
-在本版最终的源码上（版本号仍是 0.18.8）: 435 个测试二进制（404 个 `test_*` 套件、21 个基准、9 个
-压力 / 探针 / 其它二进制, 加 lib 单元测试二进制; 带 `--all-features`、release-test 构建）+ 文档测试, 向量化
-执行器关 / 开各一遍 —— 各 5,051 条通过、0 失败（320 条是既有的 ignored; 其中本版新增的 17 个套件 103 条
-两种模式都是全过; lib 574 条、文档测试各 1 条通过）。其中 17 个看 `CI` 环境变量的二进制不带 `CI=1` 又各跑
+在本版最终的源码上（版本号仍是 0.18.8）: 440 个测试二进制（409 个 `test_*` 套件、21 个基准、10 个
+压力 / 探针 / 其它二进制, 含 lib 单元测试二进制; 带 `--all-features`、release-test 构建）+ 文档测试, 向量化
+执行器关 / 开各一遍 —— 各 5,078 条通过、0 失败（320 条是既有的 ignored; 其中本版新增的 22 个套件 141 条、
+外加 `test_vec_m4` 里新加的一条, 两种模式都是全过; lib 574 条、文档测试各 1 条通过）。其中 17 个看 `CI` 环境变量的二进制不带 `CI=1` 又各跑
 一遍（两种模式各 17 / 17 通过）。`cargo fmt --check` / clippy（0 错误, lib 0 警告; 剩下 8 条在三个既有
 测试文件里）/ check_sql_cmp 40/40 / check_doc_versions / check_docs_language / 公开 API 基线（只有
 既有的 6 项）/ 两个绑定 crate 的 check / `cargo deny check advisories licenses sources` 通过。
-没有一条既有断言要跟着改（第四批的四个套件之外, 矩阵里 431 个旧二进制原样全过）。
+没有一条既有断言要跟着改（第四批的四个套件之外, 矩阵里 431 个旧二进制原样全过; 第五批只有
+`tests/test_vec_m4.rs` 里直接调内核的那两处随签名改了 —— 多传一个 `None`, 434 个旧二进制原样全过）。
 
 可见性例程另有 storage 单元测试: 四种形状（删了 3 行 / 追加 / 成批 UPDATE / 整表合并后再追加）与 `KeyOrderCursor`
 逐行核对, 300 个随机布局（每段是 key 的随机子集, 活行与墓碑混在一起, 任意交叠）逐个核对, `rows_without`
@@ -499,6 +611,15 @@ WHERE pk = …` 各有自己的记账。同一个键先 UPDATE 再写第二次�
     1 个种子也是 0
   - 事务那五处修复各有手写的最小脚本（10 行的表）在 `tests/test_txn_upsert_delete_visibility.rs`
     里; 四个新套件里每条与 SQLite 有关的语句都与 SQLite 核对过
+  - **第五批（UPDATE 的 SET 子查询 / 别名 / DO UPDATE、GROUP BY / HAVING / 窗口里的相关子查询、ROLLBACK TO
+    与 write_set 里删掉的行、带着未提交的事务关闭、事务里的批聚合 / GROUP BY / DISTINCT / top-k、批 top-k
+    的 BOOLEAN 键）**: 事务脚本探针扩到 30 种读形状（聚合、GROUP BY / HAVING、DISTINCT（一列 / 两列）、
+    top-k、相关与不相关的子查询、JOIN、窗口 …）与带子查询 / 别名 / 预编译 / executemany 的 DML, 外加
+    "关闭再重开"的模式。最终源码上 6 个种子 × 60 个脚本 × 普通 / 重开 × 开 / 关两种模式, 共 24 组、
+    28,380 次核对: 0 条行分歧、0 条引擎报错、0 条 SQLite 报错。批 top-k 的 BOOLEAN 键那条是全量矩阵里
+    一个间歇的失败抓到的（`ORDER BY b LIMIT 6` 里 NULL 行与 false 行谁进来不确定）: 0.18.8 上用
+    `zz_sql` 复现（`[NULL, NULL, false, false]` 对 SQLite 的四个 NULL）, `tests/test_vec_m4.rs` 里
+    0.18.8 上失败、本版通过
 
 ### 留给维护者
 
@@ -521,16 +642,32 @@ WHERE pk = …` 各有自己的记账。同一个键先 UPDATE 再写第二次�
   多路路径（三表、两表带 GROUP BY）的下推仍只认 `列 op 字面量`; `ORDER BY` 主键不利用扫描顺序;
   `SELECT DISTINCT a, b`（两列）是每行一个 `Vec<Value>` 进集合, 1,000,000 行上 46 ms, 1,000,000 个不同值
   的单列 DISTINCT 95 ms（集合长到一百万项要反复扩容）; `SUM(DISTINCT …)` / `AVG(DISTINCT …)` 仍是
-  逐行形状; `COUNT(DISTINCT …)`、`SELECT DISTINCT`、没有聚合的 `GROUP BY` 在事务里照旧走逐行路径
-  （要叠本事务的写入）; GROUP BY 的谓词键（`IS NULL` 之类）走逐行的分组, 批 GROUP BY 只收列与算术键
+  逐行形状; `COUNT(DISTINCT …)`、`SELECT DISTINCT`、没有聚合的 `GROUP BY` 在事务里也是批路径了（第五批）; 事务里仍在叠加行集上逐行执行的:
+  带 `HAVING` 的 `GROUP BY`、带 `ORDER BY` / `LIMIT` 的 `DISTINCT`、多个排序键的 `ORDER BY … LIMIT`、排序键
+  是文字列、SELECT 列表带 TEXT / BLOB 列的 top-k、普通投影（`SELECT … FROM t WHERE …`, 出序是叠加行集的
+  行号序）; GROUP BY 的谓词键（`IS NULL` 之类）走逐行的分组, 批 GROUP BY 只收列与算术键
 - 四条批路径（无分组聚合、GROUP BY、投影、top-k）不再一见墓碑就 decline, 改为按快照算可见行; 事务内
-  照旧 decline。此前那道门是为了掩蔽"事务回滚的 undo 重插走双写、段与 builder 可能发散"（ACID 审计
+  第五批起无分组聚合、GROUP BY、DISTINCT、top-k 带着本事务的写入跑（`VecTxnOverlay`: 摘掉的键按同一套
+  可见行例程从段里去掉, 新版本作为最后一批折进去 —— 与 `KeyOrderCursor` 仍是同一个行集）, 投影照旧
+  decline。此前那道门是为了掩蔽"事务回滚的 undo 重插走双写、段与 builder 可能发散"（ACID 审计
   当年抓到回滚后 COUNT 少 1）; 现在可见行与逐行路径的 `KeyOrderCursor` 是同一个行集, 回滚后重插的行
   是更新的一个版本。事务 / ACID / 崩溃恢复 / 并发 / 多段的 249 个套件两种模式都跑过（见"验证"）。
   `execute_delete_by_row_ids`、事务里对**存储里的行**的 `INSERT OR REPLACE`（直接删除 + undo 重插）和
   upsert 的 DO UPDATE（直接写存储 + undo）仍是"直接写存储"的老路（其余 DELETE 是提交前只进 pending
   的）; 0.18.9 起它们落在带缓冲 UPDATE / DELETE 的行上时走缓冲, 合并扫描读之前自己 flush —— 但两套
   记账并存这件事本身值得统一成一套
+- 自动提交下"写一次、再聚合一次"的固定成本没有动: 一次自动提交的按主键 UPDATE 约 3 ms, 它之后第一次
+  聚合再多付约 10 ms（写缓冲的 flush）, 1,000 次 `UPDATE … WHERE id = ?` + `SELECT COUNT(*)` 约 86 秒;
+  自动提交的 INSERT 约 4 ms; `UPDATE … WHERE id BETWEEN a AND b` 改 100 行约 108 ms。事务里按主键的
+  UPDATE 1–20 µs、读走批路径（第五批）之后, 这一组是事务与自动提交之间剩下的大头
+- 事务里批路径的边界: 一张表上挂起的写入（缓冲 UPDATE + 缓冲 DELETE + 写集）超过 50,000 行时回到逐行路径
+  （每个键一次点查, 再多就不如整表合并）; COMMIT 之后留着第二段的表, 可见行表是物化的, 事务里的 COUNT
+  多付 0.5–1 ms（`cut_sorted` 的一次归并; 此前按集合逐行筛是 5 ms）。存储级的 top-k（SELECT 列表带
+  TEXT / BLOB / 向量列、或表达式项、没有 WHERE 的形状）仍是有界堆: 排序键有序时每行 pop + push（100 万行
+  4.6 ms）—— 它取 k 行时投影不解整列, 这一点值得保留, 换掉的是选取那一步
+- 相关子查询里不带表名的外层列（`WHERE b.k = g`, `g` 是外层的）按"最内层作用域"的规则解析, 报 `Column
+  not found: g` —— 写上表名即可（文档"相关子查询"一节）; `ORDER BY (相关子查询)` 本身、`GROUP BY` 键带
+  子查询, 仍不支持
 - 事务里的 upsert: 限定名不存在之类的放行照旧; `GROUP BY` 的键带子查询（`GROUP BY v IN (SELECT …)`）
   仍报 `Subquery evaluation must be done by executor`。ON 里带子查询而子查询引用后面的表（`… JOIN b ON
   b.k = (SELECT MAX(k) FROM c WHERE c.id = a.id) JOIN c ON …`）: SQLite 重嵌套后给 2 行, MoteDB 给 0 行

@@ -432,6 +432,32 @@ key another row holds is refused as a duplicate and nothing changes. Inside a
 transaction the row moves when the statement runs, and a `ROLLBACK` moves it
 back.
 
+A subquery in `SET` runs on every path of an `UPDATE` (0.18.9) — by primary
+key, by another column, on a row the transaction inserted or updated
+earlier — and a correlated one runs once per row, with the row's own columns
+bound:
+
+```sql
+UPDATE emp SET avg_dept = (SELECT AVG(salary) FROM emp e2 WHERE e2.dept_id = emp.dept_id)
+WHERE id = 7;
+```
+
+Before 0.18.9 the primary-key path failed a correlated `SET` subquery with
+`Column not found: emp.dept_id` (a row the transaction had updated before
+likewise), and the column-index path — an index on the `WHERE` column —
+refused every `SET` subquery with `unsupported expression: Subquery`.
+Regression: `tests/test_update_set_subquery_paths.rs`.
+
+`UPDATE` and `DELETE` take an alias for their table, as SQLite, PostgreSQL
+and MySQL do: `UPDATE emp AS e SET salary = salary * 2 WHERE e.id = 7`,
+`DELETE FROM emp AS e WHERE e.id = 7`, and without `AS` as PostgreSQL and
+MySQL write it (`UPDATE emp e SET …`; SQLite takes the `AS` form only). In
+`SET` and `WHERE` the alias names the columns, inside a subquery as well
+(`… SET v = (SELECT COUNT(*) FROM a WHERE a.g = e.dept_id)`); the table's
+own name keeps working beside it, which SQLite refuses (`no such column:
+emp.dept_id`). Before 0.18.9 both statements failed with `Parse error:
+Unexpected character 'A'`.
+
 ### DELETE
 
 ```rust
@@ -979,6 +1005,26 @@ subquery with several rows — fails the statement; before 0.18.9 it came out
 as NULL, or as no row. A correlated `IN (SELECT …)` runs per row too (see
 UPDATE above). Regression: `tests/test_correlated_subquery_binding.rs`.
 
+A correlated subquery is evaluated per group next to a `GROUP BY` — in the
+`SELECT` list and in `HAVING` — and per row next to window functions:
+
+```sql
+SELECT g, COUNT(*), (SELECT MAX(v) FROM b WHERE b.k = a.g) AS m
+FROM a GROUP BY g;
+SELECT g, COUNT(*) FROM a GROUP BY g
+HAVING COUNT(*) > (SELECT COUNT(*) FROM b WHERE b.k = a.g);
+SELECT id, (SELECT COUNT(*) FROM b WHERE b.k = a.g) AS c, RANK() OVER (ORDER BY h)
+FROM a;
+```
+
+The outer reference is the group's key (a column of the `GROUP BY`) or a
+column of the row, an uncorrelated subquery among them is resolved once.
+Before 0.18.9 the statement failed with `Column not found: a.g`, or
+answered from the wrong row; `INSERT … ON CONFLICT (id) DO UPDATE SET v =
+(SELECT … WHERE b.k = emp.dept_id)` failed the same way. Not supported: a
+`GROUP BY` key that holds a subquery. Regression:
+`tests/test_grouped_correlated_subquery.rs`.
+
 Not supported: `ORDER BY` written as the correlated expression itself while
 no SELECT item carries it (`ORDER BY (SELECT … WHERE inner.k = outer.k)`) —
 `Subquery evaluation must be done by executor`; and on a `JOIN` the sort
@@ -1159,9 +1205,27 @@ columns with no `ORDER BY` / `LIMIT` (3 ms, 6 ms with a `WHERE`; before,
 70 ms and 94 ms — NULL is one value of the set, and the rows come in the
 order of the scan, by the row id each one first appears at), and a `GROUP
 BY` with no aggregate (`SELECT g FROM t GROUP BY g`, 2 ms; before, 101
-ms). Inside a transaction these keep to the row path, which overlays the
-transaction's own writes. `SUM(DISTINCT …)` / `AVG(DISTINCT …)` are row
-shapes. Regression: `tests/test_vec_distinct_shapes.rs`.
+ms). `SUM(DISTINCT …)` / `AVG(DISTINCT …)` are row shapes. Inside a
+transaction these run on the same batch paths, with the transaction's own
+writes applied (see [Transactions](./05-transactions.md)). Regression:
+`tests/test_vec_distinct_shapes.rs`.
+
+`… [WHERE …] ORDER BY <column> LIMIT n [OFFSET m]` keeps the k best rows
+chunk by chunk (0.18.9): each chunk of the column runs its own selection
+over `(sort key, row)` pairs and hands on its k smallest and the rows that
+tie with them, so the final selection runs over a fraction of the table
+instead of a 16 MB list of every row — and a sorted key (`ORDER BY id`), on
+which a bounded heap pays a pop and a push per row, costs the same as a
+shuffled one. 1M rows: `… WHERE v > 0 ORDER BY v DESC LIMIT 10` 4.4 → 1.9
+ms; `… ORDER BY id DESC LIMIT 10` without a `WHERE` now takes this path
+too when the SELECT list is plain numeric or `TIMESTAMP` / `DATE` columns
+(4.6 → 1.2 ms; `SELECT id, v …` 6.3 → 1.2 ms). A text or blob column in the
+SELECT list keeps to the path that projects the k rows off the segments. A
+`BOOLEAN` sort key orders NULL first (ascending) and last (descending) like
+the numeric ones, and rows that tie come in segment-and-row order; before
+0.18.9 the batch top-k gave NULL the key of `false`, so `… ORDER BY b LIMIT
+4` over four NULLs and three `false`s answered `[NULL, NULL, false, false]`.
+Regression: `tests/test_vec_m4.rs`.
 
 Before 0.18.9 `… WHERE … ORDER BY v LIMIT n` on such a table kept the OLD
 version of an updated row: after `UPDATE t SET v = 99 WHERE id = 1`,

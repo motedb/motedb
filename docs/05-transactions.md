@@ -27,7 +27,19 @@ active join that transaction** (standard SQL behavior):
 - `ROLLBACK` undoes all writes made since `BEGIN` — including statements issued
   through `db.execute(...)` without an explicit transaction parameter.
 - `ROLLBACK TO SAVEPOINT sp` undoes writes made after `sp` was created; the
-  commit afterwards keeps only the pre-savepoint writes.
+  commit afterwards keeps only the pre-savepoint writes. A row the
+  transaction inserted before `sp` and deleted after it is back after the
+  rollback (0.18.9; before, the `DELETE` took it out of the transaction's
+  write set without a trace and the commit made that permanent — on the
+  primary-key, the scan and the subquery paths alike; `tests/
+  test_savepoint_delete_write_set.rs`).
+- A handle closed (`close()`) or dropped with a transaction still open rolls
+  the transaction back — the SQL `ROLLBACK`, the engine's rollback record
+  and the coordinator's state — and the database reopens without that
+  transaction's writes, the rows an `INSERT … ON CONFLICT DO UPDATE` wrote
+  to storage included (0.18.9; before, such a row kept the uncommitted
+  value; `tests/test_close_with_open_transaction.rs`). The API's
+  `rollback_transaction` behaves the same.
 - Writes made **before** `BEGIN` (plain auto-commit statements) are already
   durable and are never affected by a later rollback.
 
@@ -60,6 +72,23 @@ row sets of both sides in the same way.
 While a table has uncommitted writes, these queries run over the merged row
 set instead of the indexes, so they are slower than outside a transaction.
 After `COMMIT` or `ROLLBACK` they use the indexes again.
+
+The batch shapes of the default executor stay batch shapes inside a
+transaction (0.18.9): `SELECT COUNT(*)`, `SUM` / `AVG` / `MIN` / `MAX`,
+`COUNT(DISTINCT …)`, `GROUP BY g`, `SELECT DISTINCT c FROM t` and `… ORDER
+BY <column> LIMIT n` run over the column batches with the transaction's
+writes applied on top — the stored rows it deleted or updated are cut out
+of the segments, the rows it inserted and the new versions are added after.
+Every aggregate is exact (a floating-point sum, `MIN` / `MAX`, `COUNT
+(DISTINCT …)`), and a `DISTINCT` keeps its order (by the row id each value
+first appears at). 1M rows and one updated row: `COUNT(*)` 85 ms → 0.1,
+`SUM(v)` 89 → 0.3, `GROUP BY g` (1,000 groups) 1000 → 8, `SELECT DISTINCT
+g` 740 → 4, `… WHERE v > 0 ORDER BY v DESC LIMIT 10` 290 → 2. A transaction
+with more than 50,000 pending rows on a table takes the row path again.
+A `GROUP BY` with `HAVING`, a `DISTINCT` with `ORDER BY` / `LIMIT`, a
+multi-key `ORDER BY`, an `ORDER BY` on a text column and a plain projection
+(`SELECT … FROM t WHERE …`) go over the merged row set as before.
+Regression: `tests/test_txn_batch_aggregates.rs`.
 
 ## API Reference
 
