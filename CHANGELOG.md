@@ -1,5 +1,40 @@
 # Changelog
 
+## [Unreleased] — 开发中
+
+### 🔴 CI: npm 发布的 macOS 构建作业从没拿到 runner（0.18.7、0.18.8、0.18.9 三次都没发出去）
+
+每次打 `v*` 标签同时触发 5 个工作流, 20 秒内向 GitHub 托管的 macOS arm64 池要 5 个 runner。
+"Node SDK publish (npm)" 的两个 macOS 构建作业（arm64 原生; 在 arm64 上交叉编译 x64）里总有一个输掉排队
+竞争, 之后再没被分配 —— 作业上只有两条注解: `The job was not acquired by Runner of type hosted even
+after multiple attempts`、`Due to capacity constraints, jobs targeting macOS arm64 runners may experience
+longer queue times`。排队 15–25 分钟后被取消, 0 个步骤执行, `package` / `publish` / `report` 随之跳过。
+0.18.9 那次是 arm64 作业（job 163742579941, 03:03:51 创建 → 03:18:52 取消）; 0.18.8 那次反过来, 是 x64
+作业排了 25 分钟。对照: Python wheels 里一模一样的 arm64 构建作业晚建 6 分半, 一创建就拿到 runner、
+2 分钟跑完。构建本身没问题, 是同一秒的请求太多。
+
+- `node-publish.yml`: 两个 macOS 目标并在一个作业里 —— 同一台 arm64 runner 上先
+  `napi build --target aarch64-apple-darwin`, 再 `--target x86_64-apple-darwin`, 各自上传一份产物
+  （`package` / `publish` 按 `.node` 的文件名对平台包, 不变）。这个工作流只要 1 个 macOS runner, 不再自己
+  跟自己抢。本机按同样的顺序跑过: 67 s + 58 s, 两个文件各自是正确架构的 Mach-O, 加载器冒烟通过
+- 新增 `node-publish-retry.yml`（`workflow_run`, 只盯这一个工作流）: 运行失败、且失败的作业都是"从没跑
+  过"的（取消、0 个步骤）时, 等 10 分钟重跑该运行的失败作业（成功构建的产物沿用）, 等它结束再看, 最多
+  3 次; 仍有作业没拿到 runner, 就按 `report` 作业同一个标题开 issue。有作业是跑过之后失败的（真错误）
+  → 不碰, 留给 `report`。等待在 ubuntu 上做, 不占 macOS runner。判定与重试的脚本用假的 `gh` 跑过四个
+  场景（两次没拿到后成功 / 真失败不碰 / 一直没拿到 → 3 次后报错 / 重跑被接受却没启动 → 报错）
+- `release-smoke.yml`: 注册表等待挪到 ubuntu 作业（`wait-python` / `wait-node`, 顺带就是 ubuntu x64 的
+  冒烟）, 其余平台等版本可见之后再启动（再等 5 分钟）。此前每个平台作业从推标签那一刻起就在自己的
+  runner 上轮询 —— 两台 macOS runner 空等半小时, 正是发布工作流抢 runner 的那几分钟。node 的等待放宽到
+  90 分钟, 覆盖两轮重跑
+
+0.18.9 的 npm 包仍要手动补一次: 对运行 52890962942 "Re-run failed jobs"（npm 发布幂等）; 之后的版本
+由重试工作流自动补。
+
+### 其它
+
+- 只在 rayon 下用到的两个累加器合并函数（`DistinctSet::union`、`GbAcc::merge`）加了 `cfg` 门 —— 关掉
+  rayon 的构建（Node 绑定的特性组合）不再有 dead_code 警告
+
 ## [0.18.9] — 2026-12-31
 
 ### 🔴 相关子查询: 外层列写在比较之外就不绑定, 相关的 `IN (SELECT …)` 只算一次, 子查询里的错误不出声

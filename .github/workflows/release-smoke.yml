@@ -9,6 +9,17 @@ name: Release smoke (published packages)
 # This job installs the PUBLISHED artifacts — it does not build anything from
 # the tree, so it only passes once publish.yml / python-wheels.yml /
 # node-publish.yml have all landed for the same tag.
+#
+# 🔴 0.18.9 之后: the registry wait (`--wait`) runs on ubuntu (`wait-python`,
+# `wait-node`, which are the ubuntu x64 smokes at the same time); the other
+# platforms start once the version is visible and only wait SMOKE_SETTLE.
+# Until now every platform job polled from the moment the tag was pushed —
+# two macOS runners held for half an hour, in the very minutes in which the
+# publish workflows compete for the capacity-constrained macOS arm64 pool
+# (one of node-publish's build jobs lost that race three releases running).
+# The node wait covers a re-run cycle of that workflow (node-publish-retry.yml):
+# a job cancelled after ~15 min in the queue, a 10 min pause, ~15 min to
+# build, package and publish.
 
 on:
   push:
@@ -31,6 +42,11 @@ permissions:
 env:
   # Registries lag their publish workflows by minutes; poll up to 30 min.
   SMOKE_WAIT: "1800"
+  # npm: 90 min — two re-run cycles of node-publish.yml included.
+  SMOKE_WAIT_NODE: "5400"
+  # The per-platform jobs start after the wait job saw the version; they give
+  # the registry a few more minutes to serve it everywhere.
+  SMOKE_SETTLE: "300"
 
 jobs:
   resolve:
@@ -57,14 +73,11 @@ jobs:
           echo "langs=$l" >> "$GITHUB_OUTPUT"
           echo "smoking v$v ($l)"
 
-  python:
+  wait-python:
+    # the registry wait on the cheap runner (and the ubuntu x64 smoke itself)
     needs: resolve
     if: contains(needs.resolve.outputs.langs, 'python')
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -73,8 +86,37 @@ jobs:
       - shell: bash
         run: scripts/release_smoke.sh -v "${{ needs.resolve.outputs.version }}" -l python --wait "$SMOKE_WAIT"
 
-  node:
+  python:
+    needs: [resolve, wait-python]
+    if: contains(needs.resolve.outputs.langs, 'python')
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04-arm, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - shell: bash
+        run: scripts/release_smoke.sh -v "${{ needs.resolve.outputs.version }}" -l python --wait "$SMOKE_SETTLE"
+
+  wait-node:
+    # as wait-python; SMOKE_WAIT_NODE covers a re-run cycle of node-publish.yml
     needs: resolve
+    if: contains(needs.resolve.outputs.langs, 'node')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - shell: bash
+        run: scripts/release_smoke.sh -v "${{ needs.resolve.outputs.version }}" -l node --wait "$SMOKE_WAIT_NODE"
+
+  node:
+    needs: [resolve, wait-node]
     if: contains(needs.resolve.outputs.langs, 'node')
     strategy:
       fail-fast: false
@@ -83,7 +125,7 @@ jobs:
         # the loader throws on Windows today, so this job would be red every
         # release. Re-add windows-latest together with the package's return
         # (see node-publish.yml header).
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+        os: [ubuntu-24.04-arm, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -91,7 +133,7 @@ jobs:
         with:
           node-version: 22
       - shell: bash
-        run: scripts/release_smoke.sh -v "${{ needs.resolve.outputs.version }}" -l node --wait "$SMOKE_WAIT"
+        run: scripts/release_smoke.sh -v "${{ needs.resolve.outputs.version }}" -l node --wait "$SMOKE_SETTLE"
 
   node-alpine:
     # musl: the only place the motedb-linux-x64-musl platform package and the
@@ -99,7 +141,7 @@ jobs:
     # musl platform packages are actually published (node-publish.yml has
     # their matrix entries commented out pending a PR run) — until then this
     # job is expected to fail at the loader and must not open an issue.
-    needs: resolve
+    needs: [resolve, wait-node]
     if: contains(needs.resolve.outputs.langs, 'node')
     continue-on-error: true
     runs-on: ubuntu-latest
@@ -108,7 +150,7 @@ jobs:
       - run: apk add --no-cache bash curl git
       - uses: actions/checkout@v4
       - shell: bash
-        run: scripts/release_smoke.sh -v "${{ needs.resolve.outputs.version }}" -l node --wait "$SMOKE_WAIT"
+        run: scripts/release_smoke.sh -v "${{ needs.resolve.outputs.version }}" -l node --wait "$SMOKE_SETTLE"
 
   rust:
     needs: resolve
@@ -121,7 +163,7 @@ jobs:
         run: scripts/release_smoke.sh -v "${{ needs.resolve.outputs.version }}" -l rust --wait "$SMOKE_WAIT"
 
   report:
-    needs: [resolve, python, node, node-alpine, rust]
+    needs: [resolve, wait-python, wait-node, python, node, node-alpine, rust]
     if: ${{ always() && contains(needs.*.result, 'failure') }}
     runs-on: ubuntu-latest
     steps:
