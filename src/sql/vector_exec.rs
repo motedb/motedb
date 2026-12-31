@@ -584,6 +584,7 @@ impl DistinctSet {
         }
     }
 
+    #[cfg(feature = "rayon")]
     fn union(&mut self, o: DistinctSet) {
         match (std::mem::take(self), o) {
             (DistinctSet::Empty, o) => *self = o,

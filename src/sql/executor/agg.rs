@@ -174,6 +174,7 @@ impl GbAcc {
     }
 
     /// 合并另一个累加器（并行 morsel 的 partial → merge）。
+    #[cfg(feature = "rayon")]
     fn merge(&mut self, o: &GbAcc) {
         self.nn += o.nn;
         if let Some(s) = self.int_sum.checked_add(o.int_sum) {
