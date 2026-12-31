@@ -7348,6 +7348,12 @@ spatial_eval / ts_eval 双 PASS (recall/集合等值/乱序/reopen 全对)。
 
 ## [Unreleased]
 
+### 新增
+
+- `motedb-cli doctor <path> --json`: 输出一个 JSON 对象 `{status, version, db_path, checks:[{name, status, detail}], summary:{pass, warn, fail}}`,
+  与文本模式用同一份报告; 退出码不变。见 `docs/14-api-reference.md#doctor`。
+  `tests/test_cli_doctor_json.rs`。
+
 ### 清理第二十五轮（废弃代码清理 —— 13 项死代码删除）
 
 - 系统性审计 34 个 `#[allow(dead_code)]` 标记 + 编译器死代码警告：

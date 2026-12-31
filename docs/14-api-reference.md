@@ -897,6 +897,23 @@ impl DoctorReport {
 }
 ```
 
+`motedb-cli doctor <path> --json` prints the same report as one JSON object, with
+the exit codes unchanged (0 PASS, 1 WARN, 2 FAIL). `--json` and
+`--verify-segments` may come before or after the path:
+
+```json
+{
+  "status": "PASS",
+  "version": "0.18.8",
+  "db_path": "db.mote",
+  "checks": [{"name": "table.t.layout", "status": "PASS", "detail": "..."}],
+  "summary": {"pass": 1, "warn": 0, "fail": 0}
+}
+```
+
+`status` is the verdict (`PASS`, `WARN` or `FAIL`); each check's `status` uses
+the same labels. The check names are those of the table below.
+
 The checks, by name:
 
 | Name | Verdict | What it reports |
