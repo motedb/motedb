@@ -7951,12 +7951,14 @@ impl QueryExecutor {
                         let schema = self.db.get_table_schema(table_name)?;
                         let overlay = self.txn_vec_overlay(table_name)?;
                         if stmt.group_by.is_some() {
-                            if let Some(outcome) = crate::sql::vector_exec::try_vec_group_by(
-                                &store,
-                                &schema,
-                                stmt,
-                                overlay.as_ref(),
-                            )? {
+                            if let Some(outcome) =
+                                crate::sql::vector_exec::try_vec_group_by_overlaid(
+                                    &store,
+                                    &schema,
+                                    stmt,
+                                    overlay.as_ref(),
+                                )?
+                            {
                                 return Ok(StreamingQueryResult::SelectReady {
                                     columns: outcome.columns,
                                     rows: outcome.rows,
@@ -8697,12 +8699,14 @@ impl QueryExecutor {
                         // one updated row: `GROUP BY g` 1000 → 8 ms).
                         let overlay = self.txn_vec_overlay(table_name)?;
                         if overlay.is_some() {
-                            if let Some(outcome) = crate::sql::vector_exec::try_vec_group_by(
-                                &store,
-                                &schema,
-                                stmt,
-                                overlay.as_ref(),
-                            )? {
+                            if let Some(outcome) =
+                                crate::sql::vector_exec::try_vec_group_by_overlaid(
+                                    &store,
+                                    &schema,
+                                    stmt,
+                                    overlay.as_ref(),
+                                )?
+                            {
                                 return Ok(StreamingQueryResult::SelectReady {
                                     columns: outcome.columns,
                                     rows: outcome.rows,
@@ -8721,9 +8725,11 @@ impl QueryExecutor {
                                 store.release_pages_only();
                                 return Ok(result);
                             }
-                            if let Some(outcome) = crate::sql::vector_exec::try_vec_group_by(
-                                &store, &schema, stmt, None,
-                            )? {
+                            if let Some(outcome) =
+                                crate::sql::vector_exec::try_vec_group_by_overlaid(
+                                    &store, &schema, stmt, None,
+                                )?
+                            {
                                 return Ok(StreamingQueryResult::SelectReady {
                                     columns: outcome.columns,
                                     rows: outcome.rows,
@@ -8796,7 +8802,7 @@ impl QueryExecutor {
                                 // `COUNT(*)` 85 → 0.02 ms, `SUM(v)` 89 → 0.4).
                                 let overlay = self.txn_vec_overlay(table_name)?;
                                 if let Some(outcome) =
-                                    crate::sql::vector_exec::try_vec_no_group_aggregate(
+                                    crate::sql::vector_exec::try_vec_no_group_aggregate_overlaid(
                                         &store,
                                         &schema,
                                         stmt,

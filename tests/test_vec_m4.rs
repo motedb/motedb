@@ -97,7 +97,7 @@ fn vec_filter_topk(db: &Arc<MoteDB>, sql: &str) -> Vec<Vec<Value>> {
     let stmt = parse(sql);
     let store = db.get_col_segment_store("t").expect("store");
     let schema = db.get_table_schema("t").unwrap();
-    motedb::sql::vector_exec::try_vec_filter_topk(&store, &schema, &stmt, None)
+    motedb::sql::vector_exec::try_vec_filter_topk(&store, &schema, &stmt)
         .unwrap()
         .expect("vec filter topk should handle this shape")
 }

@@ -1236,10 +1236,21 @@ pub struct VecScanAggOutcome {
     pub values: Vec<Value>,
 }
 
+/// [`try_vec_no_group_aggregate_overlaid`] without a transaction's writes — the signature the
+/// public API baseline holds (inside a transaction it declines, as it always
+/// did; the executor calls the `_overlaid` one there).
+pub fn try_vec_no_group_aggregate(
+    store: &Arc<ColSegmentStore>,
+    schema: &TableSchema,
+    stmt: &SelectStmt,
+) -> Result<Option<VecScanAggOutcome>> {
+    try_vec_no_group_aggregate_overlaid(store, schema, stmt, None)
+}
+
 /// `SELECT AGG(...)[, AGG(...)] FROM t [WHERE 简单谓词]` — 无 GROUP BY。
 /// 收编条件：ColSegmentStore 表、全部 SELECT 项为六种简单聚合、WHERE 可
 /// 编译（或无）、聚合列非 Tensor/Spatial。返回 None → 回退旧路径。
-pub fn try_vec_no_group_aggregate(
+pub fn try_vec_no_group_aggregate_overlaid(
     store: &Arc<ColSegmentStore>,
     schema: &TableSchema,
     stmt: &SelectStmt,
@@ -1865,7 +1876,18 @@ pub(crate) fn par_chunk_count(n: usize) -> usize {
     rayon::current_num_threads().clamp(1, 16).min(n.max(1))
 }
 
+/// [`try_vec_group_by_overlaid`] without a transaction's writes — the signature the
+/// public API baseline holds (inside a transaction it declines, as it always
+/// did; the executor calls the `_overlaid` one there).
 pub fn try_vec_group_by(
+    store: &Arc<ColSegmentStore>,
+    schema: &TableSchema,
+    stmt: &SelectStmt,
+) -> Result<Option<VecGroupByOutcome>> {
+    try_vec_group_by_overlaid(store, schema, stmt, None)
+}
+
+pub fn try_vec_group_by_overlaid(
     store: &Arc<ColSegmentStore>,
     schema: &TableSchema,
     stmt: &SelectStmt,
@@ -4106,6 +4128,17 @@ fn topk_chunk(
     mapped(ents.into_iter().filter(|e| e.0 <= kth_key).collect())
 }
 
+/// [`try_vec_filter_topk_overlaid`] without a transaction's writes — the signature the
+/// public API baseline holds (inside a transaction it declines, as it always
+/// did; the executor calls the `_overlaid` one there).
+pub fn try_vec_filter_topk(
+    store: &ColSegmentStore,
+    schema: &TableSchema,
+    stmt: &SelectStmt,
+) -> Result<Option<Vec<Vec<Value>>>> {
+    try_vec_filter_topk_overlaid(store, schema, stmt, None)
+}
+
 /// `… [WHERE 简单谓词] ORDER BY <数值列> LIMIT n [OFFSET m]` — the batch
 /// top-k: the matching rows contribute their sort key only, each chunk keeps
 /// its own `k` smallest ([`topk_chunk`]), the final `select_nth` keeps the
@@ -4119,7 +4152,7 @@ fn topk_chunk(
 /// from the rows themselves. 1M rows and one updated row: `… WHERE v > 0
 /// ORDER BY v DESC LIMIT 10` 290 → 1.9 ms, `… ORDER BY id DESC LIMIT 10`
 /// 300 → 1.2 ms.
-pub fn try_vec_filter_topk(
+pub fn try_vec_filter_topk_overlaid(
     store: &ColSegmentStore,
     schema: &TableSchema,
     stmt: &SelectStmt,

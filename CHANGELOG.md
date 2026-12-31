@@ -529,6 +529,11 @@ error`, 与物化路径和批路径不一致（`SUM(b)` 是 0 / 1 的和, SQLite
   `UPDATE t x` / `DELETE FROM t x`）被接受, 别名在 `SET` / `WHERE`（含其中的子查询）里命名列, 表名照旧
   可用; 批 top-k 的 BOOLEAN 排序键上 NULL 排最前 / 最后（与数值键一样, 此前与 false 同键）; 事务叠加在一张表上超过 50,000 行挂起的写入时
   回到逐行路径
+- **公开 API（发版复验里纠正）**: 第五批最初的提交给三条批内核的公开函数各加了一个参数
+  （`try_vec_no_group_aggregate` / `try_vec_group_by` / `try_vec_filter_topk` 的 `overlay`）, 公开 API
+  基线检查因此多出 3 项违规 —— 本地检查的输出被截掉了几行, 没有当场看到。三个函数恢复基线里的签名
+  （不带事务的写入; 事务里照旧 decline）, 叠加事务写入的版本另起名字: `try_vec_no_group_aggregate_overlaid`
+  / `try_vec_group_by_overlaid` / `try_vec_filter_topk_overlaid`（新增项, 基线检查放行）
 - clippy: 清掉 lib 里原有的 9 条警告（UPDATE 按主键取行处的 8 处多余的借用、`crud.rs` 里一个可以
   合并的 `if`）; `materialize_subqueries_checked` 不再要外层表的 schema（相关性只看子查询自己写的
   表名）
@@ -572,8 +577,8 @@ error`, 与物化路径和批路径不一致（`SUM(b)` 是 0 / 1 的和, SQLite
 一遍（两种模式各 17 / 17 通过）。`cargo fmt --check` / clippy（0 错误, lib 0 警告; 剩下 8 条在三个既有
 测试文件里）/ check_sql_cmp 40/40 / check_doc_versions / check_docs_language / 公开 API 基线（只有
 既有的 6 项）/ 两个绑定 crate 的 check / `cargo deny check advisories licenses sources` 通过。
-没有一条既有断言要跟着改（第四批的四个套件之外, 矩阵里 431 个旧二进制原样全过; 第五批只有
-`tests/test_vec_m4.rs` 里直接调内核的那两处随签名改了 —— 多传一个 `None`, 434 个旧二进制原样全过）。
+没有一条既有断言要跟着改（第四批的四个套件之外, 矩阵里 431 个旧二进制原样全过; 第五批 434 个旧
+二进制原样全过）。公开 API 基线在第五批最初的提交上是 9 项（见"其它"）, 最终源码上回到既有的 6 项。
 
 可见性例程另有 storage 单元测试: 四种形状（删了 3 行 / 追加 / 成批 UPDATE / 整表合并后再追加）与 `KeyOrderCursor`
 逐行核对, 300 个随机布局（每段是 key 的随机子集, 活行与墓碑混在一起, 任意交叠）逐个核对, `rows_without`

@@ -1225,9 +1225,7 @@ impl QueryExecutor {
             && stmt.limit.is_some()
             && !select_has_subquery
         {
-            if let Some(rows) =
-                crate::sql::vector_exec::try_vec_filter_topk(store, schema, stmt, None)?
-            {
+            if let Some(rows) = crate::sql::vector_exec::try_vec_filter_topk(store, schema, stmt)? {
                 crate::trace_plan!(
                     "knn",
                     "brute top-k bounded heap (col-seg order-by distance)"
@@ -1323,7 +1321,7 @@ impl QueryExecutor {
                                         let _ = store.flush_buffer();
                                         if let Some(rows) =
                                             crate::sql::vector_exec::try_vec_filter_topk(
-                                                store, schema, stmt, None,
+                                                store, schema, stmt,
                                             )?
                                         {
                                             return Ok(StreamingQueryResult::SelectReady {
@@ -2397,9 +2395,12 @@ impl QueryExecutor {
         {
             let _ = store.prepare_for_query();
             let overlay = self.txn_vec_overlay(table)?;
-            if let Some(rows) =
-                crate::sql::vector_exec::try_vec_filter_topk(store, schema, stmt, overlay.as_ref())?
-            {
+            if let Some(rows) = crate::sql::vector_exec::try_vec_filter_topk_overlaid(
+                store,
+                schema,
+                stmt,
+                overlay.as_ref(),
+            )? {
                 return Ok(StreamingQueryResult::SelectReady { columns, rows });
             }
         }
