@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.18.9] — 开发中
+## [0.18.9] — 2026-12-31
 
 ### 🔴 相关子查询: 外层列写在比较之外就不绑定, 相关的 `IN (SELECT …)` 只算一次, 子查询里的错误不出声
 
@@ -579,6 +579,14 @@ error`, 与物化路径和批路径不一致（`SUM(b)` 是 0 / 1 的和, SQLite
 既有的 6 项）/ 两个绑定 crate 的 check / `cargo deny check advisories licenses sources` 通过。
 没有一条既有断言要跟着改（第四批的四个套件之外, 矩阵里 431 个旧二进制原样全过; 第五批 434 个旧
 二进制原样全过）。公开 API 基线在第五批最初的提交上是 9 项（见"其它"）, 最终源码上回到既有的 6 项。
+
+发版之前，在版本号改成 0.18.9、三条批内核的公开签名恢复之后的源码上又跑了一遍: 440 个测试二进制
+（409 个 `test_*` 套件、21 个基准、10 个压力 / 探针 / 其它二进制, 含 lib 单元测试; 带 `--all-features`、
+release-test 构建）+ 文档测试, 向量化执行器关 / 开各一遍 —— 各 5,078 条通过、0 失败（320 条是既有的
+ignored; 文档测试各 1 条通过、93 条 ignored; 看 `CI` 的 17 个二进制不带 `CI=1` 又各 17 / 17 通过）。
+`cargo fmt --check` / clippy（0 错误, lib 0 警告; 剩下 8 条在三个既有测试文件里）/ check_sql_cmp 40/40 /
+check_doc_versions / check_docs_language / 公开 API 基线（只有既有的 6 项）/ 两个绑定 crate 的 check、
+`cargo deny check advisories licenses sources` 通过; CHANGELOG 提取器能取出 `0.18.9` 一节。
 
 可见性例程另有 storage 单元测试: 四种形状（删了 3 行 / 追加 / 成批 UPDATE / 整表合并后再追加）与 `KeyOrderCursor`
 逐行核对, 300 个随机布局（每段是 key 的随机子集, 活行与墓碑混在一起, 任意交叠）逐个核对, `rows_without`
