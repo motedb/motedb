@@ -2,6 +2,8 @@
 
 ## [Unreleased] — 开发中
 
+- `cargo test --doc` now compiles the Rust examples in the README.
+
 ### 🔴 CI: npm 发布的 macOS 构建作业从没拿到 runner（0.18.7、0.18.8、0.18.9 三次都没发出去）
 
 每次打 `v*` 标签同时触发 5 个工作流, 20 秒内向 GitHub 托管的 macOS arm64 池要 5 个 runner。

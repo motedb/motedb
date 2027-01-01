@@ -227,3 +227,7 @@ pub use sql::{ForEachResult, QueryResult, StreamingControl, StreamingQueryResult
 pub mod tokenizers {
     pub use crate::index::tokenizers::*;
 }
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+mod readme {}

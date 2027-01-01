@@ -70,6 +70,9 @@ cargo test --lib --all-features        # the fast gate — seconds
    `SQL Support` section of `README.md` and the relevant `docs/*.md`. Add a
    line to `CHANGELOG.md` under the upcoming version heading (create
    `## [Unreleased]` if it does not exist yet).
+   Run `cargo test --doc` to compile the Rust examples in `README.md`.
+   Mark examples that create files with `rust,no_run` to compile them
+   without writing to the working directory.
 6. **Logging** goes through the `log` facade macros (`debug_log!`,
    `warn_log!`, …) — never `eprintln!`/`println!` in library code. A library
    must not write to stderr unconditionally.
