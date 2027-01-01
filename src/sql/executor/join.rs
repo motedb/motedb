@@ -146,6 +146,84 @@ enum JoinOrderKey {
     Expr(Expr),
 }
 
+/// The schema of a joined row on the two-table fast paths: the left table's
+/// columns under the left prefix, then the right table's under the right
+/// prefix.
+fn positional_combined_schema(
+    lschema: &TableSchema,
+    lprefix: &str,
+    rschema: &TableSchema,
+    rprefix: &str,
+) -> TableSchema {
+    let lncol = lschema.columns.len();
+    let mut s: TableSchema = (*lschema).clone();
+    for c in &mut s.columns {
+        c.name = format!("{}.{}", lprefix, c.name);
+    }
+    let mut rcols: Vec<_> = rschema.columns.clone();
+    for c in &mut rcols {
+        c.name = format!("{}.{}", rprefix, c.name);
+        c.position += lncol;
+    }
+    s.columns.extend(rcols);
+    s.rebuild_column_map();
+    s
+}
+
+/// The columns of `schema` at `positions` (ascending), numbered from 0 — the
+/// layout of rows a projected scan returns.
+pub(super) fn positional_projected_schema(
+    schema: &TableSchema,
+    positions: &[usize],
+) -> TableSchema {
+    let mut s: TableSchema = (*schema).clone();
+    s.columns = positions
+        .iter()
+        .enumerate()
+        .map(|(i, &p)| {
+            let mut c = schema.columns[p].clone();
+            c.position = i;
+            c
+        })
+        .collect();
+    s.rebuild_column_map();
+    s
+}
+
+/// One side's columns under its prefix — the layout of that table's own rows,
+/// which [`positional_combined_schema`] gives the two sides together.
+fn positional_side_schema(schema: &TableSchema, prefix: &str) -> TableSchema {
+    let mut s: TableSchema = (*schema).clone();
+    for c in &mut s.columns {
+        c.name = format!("{}.{}", prefix, c.name);
+    }
+    s.rebuild_column_map();
+    s
+}
+
+/// A conjunct of a WHERE that names the columns of one side of a join only
+/// (`try_positional_inner_join`), applied to that side's rows before the join.
+enum SidePred<'a> {
+    /// `col op literal`: the column's position among the side's rows.
+    Cmp(usize, crate::sql::ast::BinaryOperator, Value),
+    /// Any other shape, evaluated as the WHERE is after the join.
+    Expr(&'a Expr),
+}
+
+impl SidePred<'_> {
+    /// Whether the conjunct is TRUE on `row` — as the WHERE after the join
+    /// reads it (`schema`: the side's columns under its prefix).
+    fn holds(&self, row: &[Value], schema: Option<&TableSchema>) -> bool {
+        match self {
+            SidePred::Cmp(pos, op, lit) => apply_op_value(op, row.get(*pos), lit),
+            SidePred::Expr(e) => matches!(
+                QueryExecutor::eval_expr_on_row(e, row, schema.expect("the side's schema")),
+                Ok(Value::Bool(true))
+            ),
+        }
+    }
+}
+
 impl QueryExecutor {
     /// Shared JOIN result finalization: the other conjuncts of `ON` + WHERE
     /// filter + ORDER BY + projection + DISTINCT + OFFSET/LIMIT.
@@ -163,21 +241,7 @@ impl QueryExecutor {
         on_residual: Option<&Expr>,
     ) -> Result<QueryResult> {
         use crate::sql::ast::SelectColumn;
-        let combined_schema = || {
-            let lncol = lschema.columns.len();
-            let mut s: TableSchema = (*lschema).clone();
-            for c in &mut s.columns {
-                c.name = format!("{}.{}", lprefix, c.name);
-            }
-            let mut rcols: Vec<_> = rschema.columns.clone();
-            for c in &mut rcols {
-                c.name = format!("{}.{}", rprefix, c.name);
-                c.position += lncol;
-            }
-            s.columns.extend(rcols);
-            s.rebuild_column_map();
-            s
-        };
+        let combined_schema = || positional_combined_schema(lschema, lprefix, rschema, rprefix);
         // Apply WHERE on the combined (pre-projection) rows if present — and
         // first the rest of `ON` (🔴 0.18.8): a condition of the join, as much
         // as `WHERE` is one of the query.
@@ -565,7 +629,29 @@ impl QueryExecutor {
         lcol_full: &str,
         rcol_full: &str,
         on_residual: Option<&Expr>,
+        join_type: JoinType,
     ) -> Result<Option<QueryResult>> {
+        // 🚀 0.18.9: LEFT / RIGHT JOIN take this path too. They used to pay
+        // the general one for every statement — a `SqlRow` (a map keyed by a
+        // freshly built qualified `String` per cell) for every row of both
+        // tables, then `combine_rows` per joined row: 90–100 ms against
+        // 10–15 ms here for 32768 × 32768 rows (one machine, minimum of five
+        // runs). `keep_unmatched` says the rows of the
+        // left side without a match are kept, the right side's columns NULL.
+        // A RIGHT JOIN is the LEFT JOIN of the two sides the other way round:
+        // the roles below are (kept side, nullable side) = (right table, left
+        // table); the output keeps the left table's columns first, as written.
+        let (keep_unmatched, swap_output) = match join_type {
+            JoinType::Inner => (false, false),
+            JoinType::Left => (true, false),
+            JoinType::Right => (true, true),
+            _ => return Ok(None),
+        };
+        let (ltable, lalias, rtable, ralias) = if swap_output {
+            (rtable, ralias, ltable, lalias)
+        } else {
+            (ltable, lalias, rtable, ralias)
+        };
         let lprefix = lalias.unwrap_or(ltable);
         let rprefix = ralias.unwrap_or(rtable);
 
@@ -579,19 +665,7 @@ impl QueryExecutor {
         // "不匹配"（0 行），在 SELECT 列表里就是那个错误。此前这类语句只是碰巧
         // 进不来 —— ON 必须写成"左表的列在前"才走这条路径。MATCH 按行内文本
         // 分词匹配，位置求值器认得它，不受此限。
-        let needs_index = |e: &Expr| {
-            Self::expr_any(e, &|x| match x {
-                Expr::KnnSearch { .. }
-                | Expr::StKnn3D { .. }
-                | Expr::StWithin3D { .. }
-                | Expr::StRadius3D { .. } => true,
-                Expr::FunctionCall { name, .. } => matches!(
-                    name.to_lowercase().as_str(),
-                    "within_radius" | "st_distance" | "st_distance_3d"
-                ),
-                _ => false,
-            })
-        };
+        let needs_index = Self::expr_needs_index_rows;
         if stmt.latest_by.is_some()
             || Self::stmt_has_window(stmt)
             || stmt
@@ -691,18 +765,113 @@ impl QueryExecutor {
             None => return Ok(None),
         };
 
-        // Column names of the concatenated rows (left table's, then right table's).
-        let combined_cols: Vec<String> = lschema
+        // 🚀 0.18.9: only the columns the statement names are decoded. The
+        // two tables were scanned whole — a join of two tables that carry a
+        // VECTOR or a TEXT column decoded both in full for every statement,
+        // `SELECT a.id FROM a JOIN b ON a.id = b.id` included (`join_needed_columns`
+        // lists what a statement can read; a `*` or a node it does not know
+        // keeps every column). A bare name that both tables have is kept on
+        // both, as the statement may name either.
+        let on_extra: Vec<&Expr> = on_residual.iter().copied().collect();
+        let needed_cols = Self::join_needed_columns(stmt, &on_extra, &[lcol_bare, rcol_bare]);
+        // 🔴 0.18.9: a dropped column (`ALTER TABLE … DROP COLUMN`) is not
+        // among them — `SELECT * FROM a JOIN b …` listed it, with the values
+        // it held before the drop, where a single-table `SELECT * FROM a`
+        // does not.
+        let project = |schema: &TableSchema| -> Vec<usize> {
+            schema
+                .columns
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| {
+                    !c.dropped
+                        && needed_cols
+                            .as_ref()
+                            .is_none_or(|names| names.contains(c.name.as_str()))
+                })
+                .map(|(i, _)| i)
+                .collect()
+        };
+        let lproj = project(&lschema);
+        let rproj = project(&rschema);
+        // The tables' columns as the rows of this path hold them: the left
+        // table's projected; the right table's whole on the lookup route (its
+        // rows come from the column store under the key), projected on the
+        // hash route.
+        let whole = |proj: &[usize], schema: &TableSchema| proj.len() == schema.columns.len();
+        let lschema_p = if whole(&lproj, &lschema) {
+            (*lschema).clone()
+        } else {
+            positional_projected_schema(&lschema, &lproj)
+        };
+        let rschema_p = if whole(&rproj, &rschema) {
+            (*rschema).clone()
+        } else {
+            positional_projected_schema(&rschema, &rproj)
+        };
+        let lcol_pos_p = match lschema_p.get_column_position(lcol_bare) {
+            Some(p) => p,
+            None => return Ok(None),
+        };
+        let rcol_pos_p = match rschema_p.get_column_position(rcol_bare) {
+            Some(p) => p,
+            None => return Ok(None),
+        };
+
+        // Column names of the concatenated rows (left table's, then right
+        // table's — for a RIGHT JOIN in the statement's order: its left table
+        // first).
+        let lcols: Vec<String> = lschema_p
             .columns
             .iter()
             .map(|c| format!("{}.{}", lprefix, c.name))
-            .chain(
-                rschema
-                    .columns
-                    .iter()
-                    .map(|c| format!("{}.{}", rprefix, c.name)),
-            )
             .collect();
+        let rcols: Vec<String> = rschema_p
+            .columns
+            .iter()
+            .map(|c| format!("{}.{}", rprefix, c.name))
+            .collect();
+        let combined_cols: Vec<String> = if swap_output {
+            rcols.into_iter().chain(lcols).collect()
+        } else {
+            lcols.into_iter().chain(rcols).collect()
+        };
+        // A joined row, in that layout: the left row as held, the right row's
+        // columns at `rpos` (see the two routes); and the two sides as the
+        // layout has them (what the finalization resolves names against).
+        let combine = |lrow: &[Value], rrow: &[Value], rpos: &[usize]| -> Vec<Value> {
+            let mut combined = Vec::with_capacity(lrow.len() + rpos.len());
+            if swap_output {
+                combined.extend(rpos.iter().map(|&p| rrow[p].clone()));
+                combined.extend_from_slice(lrow);
+            } else {
+                combined.extend_from_slice(lrow);
+                combined.extend(rpos.iter().map(|&p| rrow[p].clone()));
+            }
+            combined
+        };
+        let (out_lschema, out_lprefix, out_rschema, out_rprefix) = if swap_output {
+            (rschema_p.clone(), rprefix, lschema_p.clone(), lprefix)
+        } else {
+            (lschema_p.clone(), lprefix, rschema_p.clone(), rprefix)
+        };
+        // With a kept side the other conjuncts of `ON` decide here whether a
+        // pair is a match: a kept row whose pairs all fail them has no match.
+        let residual_schema = (keep_unmatched && on_residual.is_some()).then(|| {
+            positional_combined_schema(&out_lschema, out_lprefix, &out_rschema, out_rprefix)
+        });
+        let pair_matches = |row: &[Value]| match (&residual_schema, on_residual) {
+            (Some(schema), Some(r)) => matches!(
+                Self::eval_expr_on_row(r, row, schema),
+                Ok(Value::Bool(true))
+            ),
+            _ => true,
+        };
+        let null_right: Vec<Value> = if keep_unmatched {
+            vec![Value::Null; rschema_p.columns.len()]
+        } else {
+            Vec::new()
+        };
         // ORDER BY 的每个键都要能在合并行上取值，否则这条路径给不出正确的顺序
         let order_keys = match Self::join_order_keys(stmt, &combined_cols) {
             Some(k) => k,
@@ -736,25 +905,41 @@ impl QueryExecutor {
         // the hash path below.
         // 🔑 单表谓词下推 (同多路 join): 扫描侧过滤, 避免全表叉积后过滤。
         // The driver of either route below: the left table's rows, less those
-        // its own `column op literal` predicates of the WHERE rule out — the
-        // same rows the WHERE drops later. 🔴 0.18.8: the lookup route scanned
-        // the whole left table and looked every row up by key before the WHERE
-        // was applied: `… JOIN p ON c.cid = p.id WHERE c.cid < 2000` made
-        // 100 000 lookups for the 2 000 rows that pass.
-        let all_proj: Vec<usize> = (0..lschema.columns.len()).collect();
-        let push_preds = stmt
-            .where_clause
-            .as_ref()
-            .map(Self::extract_pushdown_preds)
-            .unwrap_or_default();
-        let lpd = Self::map_pushdown_preds(&push_preds, lprefix, &lschema, &all_proj);
+        // the WHERE rules out by their own columns — the same rows the WHERE
+        // drops later. 🔴 0.18.8: the lookup route scanned the whole left table
+        // and looked every row up by key before the WHERE was applied: `… JOIN
+        // p ON c.cid = p.id WHERE c.cid < 2000` made 100 000 lookups for the
+        // 2 000 rows that pass. 🔴 0.18.9: every conjunct of the WHERE that
+        // names one side's columns only (`split_side_preds`), the right
+        // side's too — on the lookup route they spare the lookups, on the
+        // hash route the probes.
+        //
+        // The right table's conjuncts are read against the layout its rows
+        // have on each route: whole on the lookup route, projected on the
+        // hash route. A padded row is in the output's layout already.
+        let side_preds = |rs: &TableSchema| {
+            Self::split_side_preds(
+                stmt.where_clause.as_ref(),
+                &lschema_p,
+                lprefix,
+                rs,
+                rprefix,
+                keep_unmatched,
+            )
+        };
+        let side_schema = |preds: &[SidePred], schema: &TableSchema, prefix: &str| {
+            preds
+                .iter()
+                .any(|p| matches!(p, SidePred::Expr(_)))
+                .then(|| positional_side_schema(schema, prefix))
+        };
+        let (lpd, rpd) = side_preds(&rschema);
+        let lside_schema = side_schema(&lpd, &lschema_p, lprefix);
+        let rident: Vec<usize> = (0..rproj.len()).collect();
         let lrows: Vec<(u64, Vec<Value>)> = self
-            .scan_table_rows_fast(ltable, &lschema)?
+            .scan_table_rows_fast_projected(ltable, &lschema, Some(&lproj))?
             .into_iter()
-            .filter(|(_, row)| {
-                lpd.iter()
-                    .all(|(p, op, t)| apply_op_value(op, row.get(*p), t))
-            })
+            .filter(|(_, row)| lpd.iter().all(|p| p.holds(row, lside_schema.as_ref())))
             .collect();
 
         let r_key_is_integer_pk =
@@ -770,18 +955,17 @@ impl QueryExecutor {
             let _ = rstore.flush_buffer();
             let rtable_id = self.db.table_registry.get_table_id(rtable).unwrap_or(0) as u64;
             let capacity = stmt.limit.unwrap_or(lrows.len());
-            let lncol = lschema.columns.len();
-            let rncol = rschema.columns.len();
             let mut joined: Vec<Vec<Value>> = Vec::with_capacity(lrows.len().min(capacity));
+            // The rows come whole from the store: their conjuncts are read
+            // on that layout (`rpd`, `side_preds(&rschema)`), and the joined
+            // row takes the projected columns of it (`rproj`).
+            let rside_schema = side_schema(&rpd, &rschema, rprefix);
 
             for (_, lrow) in &lrows {
                 if early_break_ok && joined.len() >= needed {
                     break;
                 }
-                let lval = match lrow.get(lcol_pos) {
-                    Some(v) => v,
-                    None => continue,
-                };
+                let mut matched = false;
                 // Resolve PK value → composite key for right table. A table of
                 // an integer primary key keeps a row under the key itself
                 // (`pk_key::pk_row_id`), AUTO_INCREMENT or not.
@@ -793,27 +977,34 @@ impl QueryExecutor {
                 // in `p`, `c JOIN p ON c.cid = p.id WHERE c.cid < 10` gave no
                 // row, the same join with `ORDER BY c.cid LIMIT 5` gave the
                 // first five ids from 27769 on.
-                let Value::Integer(id) = lval else {
-                    continue;
-                };
-                let rkey =
-                    (rtable_id << 32) | (crate::database::pk_key::pk_row_id(*id) & 0xFFFF_FFFF);
-                // Binary search in right table's row_map.
-                if let Some(rrow) = rstore.get(rkey) {
-                    // 🔴 0.18.8: the row under a key counts only when it is
-                    // the row of that key — the rule of every other lookup by
-                    // key (`WHERE pk = v`, UPDATE, DELETE). A row written by
-                    // an earlier release beyond the range is kept under the
-                    // low bits of its key, and a negative key shares its place
-                    // with one from 2^31 up; neither is the row that was asked
-                    // for.
-                    if !crate::database::pk_key::row_has_pk(&rrow, rcol_pos, *id) {
-                        continue;
+                if let Some(Value::Integer(id)) = lrow.get(lcol_pos_p) {
+                    let rkey =
+                        (rtable_id << 32) | (crate::database::pk_key::pk_row_id(*id) & 0xFFFF_FFFF);
+                    // Binary search in right table's row_map.
+                    if let Some(rrow) = rstore.get(rkey) {
+                        // 🔴 0.18.8: the row under a key counts only when it is
+                        // the row of that key — the rule of every other lookup by
+                        // key (`WHERE pk = v`, UPDATE, DELETE). A row written by
+                        // an earlier release beyond the range is kept under the
+                        // low bits of its key, and a negative key shares its place
+                        // with one from 2^31 up; neither is the row that was asked
+                        // for.
+                        if crate::database::pk_key::row_has_pk(&rrow, rcol_pos, *id)
+                            // 🔴 0.18.9: the WHERE's conjuncts on the right
+                            // table's columns, before the pair is made.
+                            && rpd.iter().all(|p| p.holds(&rrow, rside_schema.as_ref()))
+                        {
+                            let combined = combine(lrow, &rrow, &rproj);
+                            if pair_matches(&combined) {
+                                joined.push(combined);
+                                matched = true;
+                            }
+                        }
                     }
-                    let mut combined = Vec::with_capacity(lncol + rncol);
-                    combined.extend_from_slice(lrow);
-                    combined.extend_from_slice(&rrow);
-                    joined.push(combined);
+                }
+                // the kept side: a row without a match, the other side NULL
+                if keep_unmatched && !matched {
+                    joined.push(combine(lrow, &null_right, &rident));
                 }
             }
 
@@ -822,11 +1013,14 @@ impl QueryExecutor {
                 joined,
                 &combined_cols,
                 &order_keys,
-                &lschema,
-                &rschema,
-                lprefix,
-                rprefix,
-                on_residual,
+                &out_lschema,
+                &out_rschema,
+                out_lprefix,
+                out_rprefix,
+                // With a kept side the other conjuncts of `ON` were applied
+                // above, to the pairs alone: they are a condition of the join
+                // and do not touch a kept row without a match.
+                on_residual.filter(|_| !keep_unmatched),
             )?));
         }
 
@@ -837,15 +1031,15 @@ impl QueryExecutor {
         // decodes the join column + output columns (not all columns).
         // The previous code used scan_table_rows_streaming which materialized
         // ALL columns of ALL rows of BOTH tables — 2×N full-row decodes.
-        let r_all_proj: Vec<usize> = (0..rschema.columns.len()).collect();
-        let rpd = Self::map_pushdown_preds(&push_preds, rprefix, &rschema, &r_all_proj);
+        // 🔴 0.18.9: the right table is scanned projected too (`rproj`), and
+        // the WHERE's conjuncts on its columns are applied to its rows here
+        // (`split_side_preds`), read on that layout.
+        let (_, rpd) = side_preds(&rschema_p);
+        let rside_schema = side_schema(&rpd, &rschema_p, rprefix);
         let rrows: Vec<(u64, Vec<Value>)> = self
-            .scan_table_rows_fast(rtable, &rschema)?
+            .scan_table_rows_fast_projected(rtable, &rschema, Some(&rproj))?
             .into_iter()
-            .filter(|(_, row)| {
-                rpd.iter()
-                    .all(|(p, op, t)| apply_op_value(op, row.get(*p), t))
-            })
+            .filter(|(_, row)| rpd.iter().all(|p| p.holds(row, rside_schema.as_ref())))
             .collect();
 
         // Build hash table on the smaller side (right) keyed by join column value.
@@ -864,7 +1058,7 @@ impl QueryExecutor {
         let to_key = |v: &Value| join_hash_key(v, key_rule);
         let mut hash: HashMap<JoinHashKey, Vec<usize>> = HashMap::with_capacity(rrows.len());
         for (ri, (_, row)) in rrows.iter().enumerate() {
-            if let Some(k) = row.get(rcol_pos).and_then(to_key) {
+            if let Some(k) = row.get(rcol_pos_p).and_then(to_key) {
                 hash.entry(k).or_default().push(ri);
             }
         }
@@ -877,25 +1071,31 @@ impl QueryExecutor {
         // 截断 27 行再排序会让 LIMIT 边界取到错误的行 (differential fuzz:
         // ORDER BY i.id, t.id LIMIT 27 的最后一行与无 LIMIT 版本不一致)。
         let capacity = stmt.limit.unwrap_or(lrows.len());
-        let lncol = lschema.columns.len();
         let mut joined: Vec<Vec<Value>> = Vec::with_capacity(lrows.len().min(capacity));
         for (_, lrow) in &lrows {
             if early_break_ok && joined.len() >= needed {
                 break;
             }
-            if let Some(k) = lrow.get(lcol_pos).and_then(to_key) {
+            let mut matched = false;
+            if let Some(k) = lrow.get(lcol_pos_p).and_then(to_key) {
                 if let Some(matches) = hash.get(&k) {
                     for &ri in matches {
                         if early_break_ok && joined.len() >= needed {
                             break;
                         }
                         let rrow = &rrows[ri].1;
-                        let mut combined = Vec::with_capacity(lncol + rrow.len());
-                        combined.extend_from_slice(lrow);
-                        combined.extend_from_slice(rrow);
+                        let combined = combine(lrow, rrow, &rident);
+                        if !pair_matches(&combined) {
+                            continue;
+                        }
                         joined.push(combined);
+                        matched = true;
                     }
                 }
+            }
+            // the kept side: a row without a match, the other side NULL
+            if keep_unmatched && !matched {
+                joined.push(combine(lrow, &null_right, &rident));
             }
         }
 
@@ -905,12 +1105,32 @@ impl QueryExecutor {
             joined,
             &combined_cols,
             &order_keys,
-            &lschema,
-            &rschema,
-            lprefix,
-            rprefix,
-            on_residual,
+            &out_lschema,
+            &out_rschema,
+            out_lprefix,
+            out_rprefix,
+            // See the route above: with a kept side `ON`'s other conjuncts
+            // were applied to the pairs alone.
+            on_residual.filter(|_| !keep_unmatched),
         )?))
+    }
+
+    /// A predicate that is judged by the row's id (KNN_SEARCH, ST_KNN_3D,
+    /// ST_WITHIN_3D, ST_RADIUS_3D, the `st_distance` family): the positional
+    /// evaluator of the join fast paths cannot read one — it takes the row
+    /// for a non-match.
+    fn expr_needs_index_rows(e: &Expr) -> bool {
+        match e {
+            Expr::KnnSearch { .. }
+            | Expr::StKnn3D { .. }
+            | Expr::StWithin3D { .. }
+            | Expr::StRadius3D { .. } => true,
+            Expr::FunctionCall { name, .. } => matches!(
+                name.to_lowercase().as_str(),
+                "within_radius" | "st_distance" | "st_distance_3d"
+            ),
+            _ => false,
+        }
     }
 
     /// Flatten a left-deep INNER-equi-join FROM chain into the base table
@@ -1000,6 +1220,13 @@ impl QueryExecutor {
         if steps.is_empty() {
             return Ok(None); // 单表 COUNT 走既有快路径
         }
+        // 🔴 0.18.9: the alias of the item is the column's name. `SELECT
+        // COUNT(*) AS c FROM a, b` (and `… CROSS JOIN b`) came back as
+        // `COUNT(*)`: a derived table or CTE could not reference `c`.
+        let out_name = match stmt.columns.first() {
+            Some(SelectColumn::Expr(_, Some(alias))) => alias.clone(),
+            _ => Self::expr_to_column_name(agg_expr),
+        };
 
         // 表清单: (表名, 前缀, 限定谓词[(schema 位, op, 字面量)])
         type Pred = (usize, BinaryOperator, Value);
@@ -1095,7 +1322,7 @@ impl QueryExecutor {
                         .and_then(|v| self.to_bool(&v).ok())
                         .unwrap_or(false);
                     if !v {
-                        return Ok(zero(Self::expr_to_column_name(agg_expr)));
+                        return Ok(zero(out_name.clone()));
                     }
                     continue;
                 }
@@ -1155,7 +1382,7 @@ impl QueryExecutor {
                     .count() as u64
             };
             if n == 0 {
-                return Ok(zero(Self::expr_to_column_name(agg_expr)));
+                return Ok(zero(out_name.clone()));
             }
             product *= n as u128;
             if product > i64::MAX as u128 {
@@ -1164,7 +1391,7 @@ impl QueryExecutor {
             }
         }
         Ok(Some((
-            vec![Self::expr_to_column_name(agg_expr)],
+            vec![out_name],
             vec![vec![Value::Integer(product as i64)]],
         )))
     }
@@ -1253,6 +1480,215 @@ impl QueryExecutor {
                 Some((pidx, op.clone(), lit))
             })
             .collect()
+    }
+
+    /// 🔴 0.18.9: the conjuncts of a WHERE (an AND chain) that name the
+    /// columns of one side of the join only, per side — the left table's under
+    /// `lprefix`, the right table's under `rprefix`. This path used to take
+    /// `alias.col op literal` alone ([`Self::extract_pushdown_preds`]); an
+    /// `IN`, a `BETWEEN`, an `OR`, a negation, a function or a bare column
+    /// name stayed after the join, and on the lookup route every row of the
+    /// left table was looked up by key before it was seen: `… JOIN p ON
+    /// c.cid = p.id WHERE c.cid BETWEEN 1 AND 2000` made 100 000 lookups for
+    /// 2 000 rows.
+    ///
+    /// A conjunct of a side is TRUE on the same values before the join as
+    /// after it, on the joined row. The rows of the nullable side of an outer
+    /// join are the exception (`nullable_right`): one that fails the conjunct
+    /// is "no match" now, and a kept row whose matches all fail it gets a
+    /// padded row — one the WHERE keeps when the conjunct is TRUE on NULLs.
+    /// So that side takes only a conjunct that is not TRUE on NULLs: a
+    /// comparison, IN, BETWEEN, LIKE, NOT, AND / OR of those. `IS NULL`, a
+    /// function and a CASE stay after the join.
+    fn split_side_preds<'a>(
+        where_clause: Option<&'a Expr>,
+        lschema: &TableSchema,
+        lprefix: &str,
+        rschema: &TableSchema,
+        rprefix: &str,
+        nullable_right: bool,
+    ) -> (Vec<SidePred<'a>>, Vec<SidePred<'a>>) {
+        use crate::sql::ast::BinaryOperator;
+        fn conjuncts<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
+            if let Expr::BinaryOp {
+                left,
+                op: BinaryOperator::And,
+                right,
+            } = e
+            {
+                conjuncts(left, out);
+                conjuncts(right, out);
+            } else {
+                out.push(e);
+            }
+        }
+        /// Not TRUE on a row of NULLs — and not TRUE on a NULL operand either
+        /// way round (an empty `NOT IN ()` is).
+        fn null_rejecting(e: &Expr) -> bool {
+            match e {
+                Expr::Column(_) | Expr::Literal(_) => true,
+                Expr::BinaryOp { left, op, right } => {
+                    matches!(
+                        op,
+                        BinaryOperator::Eq
+                            | BinaryOperator::Ne
+                            | BinaryOperator::Lt
+                            | BinaryOperator::Gt
+                            | BinaryOperator::Le
+                            | BinaryOperator::Ge
+                            | BinaryOperator::And
+                            | BinaryOperator::Or
+                    ) && null_rejecting(left)
+                        && null_rejecting(right)
+                }
+                Expr::UnaryOp { expr, .. } => null_rejecting(expr),
+                Expr::In { expr, list, .. } => {
+                    !list.is_empty() && null_rejecting(expr) && list.iter().all(null_rejecting)
+                }
+                Expr::Between {
+                    expr, low, high, ..
+                } => null_rejecting(expr) && null_rejecting(low) && null_rejecting(high),
+                Expr::Like { expr, pattern, .. } => null_rejecting(expr) && null_rejecting(pattern),
+                _ => false,
+            }
+        }
+        let names_side = |q: &str, prefix: &str| q.eq_ignore_ascii_case(prefix);
+        // `col op literal` reads its column by position; anything else is the
+        // expression itself.
+        let side_pred =
+            |e: &'a Expr, schema: &TableSchema, nullable: bool| -> Option<SidePred<'a>> {
+                if let Expr::BinaryOp { left, op, right } = e {
+                    if let (Expr::Column(name), Expr::Literal(v), true) = (
+                        left.as_ref(),
+                        right.as_ref(),
+                        matches!(
+                            op,
+                            BinaryOperator::Eq
+                                | BinaryOperator::Ne
+                                | BinaryOperator::Lt
+                                | BinaryOperator::Gt
+                                | BinaryOperator::Le
+                                | BinaryOperator::Ge
+                        ),
+                    ) {
+                        let bare = name.rsplit('.').next().unwrap_or(name);
+                        if let Some(pos) = schema.get_column_position(bare) {
+                            return Some(SidePred::Cmp(
+                                pos,
+                                op.clone(),
+                                Self::coerce_vector_literal_for_column(schema, pos, v.clone()),
+                            ));
+                        }
+                    }
+                }
+                if nullable && !null_rejecting(e) {
+                    return None;
+                }
+                Some(SidePred::Expr(e))
+            };
+
+        let mut lout = Vec::new();
+        let mut rout = Vec::new();
+        let Some(wc) = where_clause else {
+            return (lout, rout);
+        };
+        let mut parts = Vec::new();
+        conjuncts(wc, &mut parts);
+        for part in parts {
+            // A node this does not know (a parameter, a window function, …)
+            // is left alone.
+            let mut names = Vec::new();
+            if !Self::collect_column_names_strict(part, &mut names) || names.is_empty() {
+                continue;
+            }
+            let mut on_left = true;
+            let mut on_right = true;
+            for name in &names {
+                let (qual, bare) = match name.split_once('.') {
+                    Some((q, c)) => (Some(q), c),
+                    None => (None, name.as_str()),
+                };
+                // A qualifier names a side; a bare name is on every side that
+                // has the column.
+                let in_left = lschema.get_column_position(bare).is_some()
+                    && qual.is_none_or(|q| names_side(q, lprefix));
+                let in_right = rschema.get_column_position(bare).is_some()
+                    && qual.is_none_or(|q| names_side(q, rprefix));
+                if !in_left && !in_right {
+                    // Names neither table as written: not this path's to read.
+                    on_left = false;
+                    on_right = false;
+                    break;
+                }
+                on_left &= in_left;
+                on_right &= in_right;
+            }
+            match (on_left, on_right) {
+                (true, false) => lout.extend(side_pred(part, lschema, false)),
+                (false, true) => rout.extend(side_pred(part, rschema, nullable_right)),
+                _ => {}
+            }
+        }
+        (lout, rout)
+    }
+
+    /// 🚀 0.18.9: the columns a two-table join statement can read — of the
+    /// SELECT list, the WHERE, the ORDER BY keys, `extra` (the other conjuncts
+    /// of `ON`) and `join_cols` — by bare name; the two tables are scanned
+    /// projected to them ([`Self::try_positional_inner_join`]). A name is
+    /// kept on every table that has it: a bare one may be either's, and which
+    /// one a statement means is decided as it was, by the same columns being
+    /// present. `None`: the statement reads them all (a `*`, or an expression
+    /// with a node [`Self::collect_column_names_strict`] does not know).
+    fn join_needed_columns(
+        stmt: &SelectStmt,
+        extra: &[&Expr],
+        join_cols: &[&str],
+    ) -> Option<std::collections::HashSet<String>> {
+        use crate::sql::ast::SelectColumn;
+        let mut needed: std::collections::HashSet<String> = std::collections::HashSet::new();
+        fn bare(n: &str) -> String {
+            n.rsplit('.').next().unwrap_or(n).to_string()
+        }
+        fn add(e: &Expr, needed: &mut std::collections::HashSet<String>) -> bool {
+            let mut names: Vec<String> = Vec::new();
+            if !QueryExecutor::collect_column_names_strict(e, &mut names) {
+                return false;
+            }
+            needed.extend(names.iter().map(|n| bare(n)));
+            true
+        }
+        if stmt
+            .where_clause
+            .as_ref()
+            .is_some_and(|wc| !add(wc, &mut needed))
+        {
+            return None;
+        }
+        if stmt
+            .order_by
+            .iter()
+            .flatten()
+            .any(|ob| !add(&ob.expr, &mut needed))
+            || extra.iter().any(|e| !add(e, &mut needed))
+        {
+            return None;
+        }
+        for sc in &stmt.columns {
+            match sc {
+                SelectColumn::Column(c) | SelectColumn::ColumnWithAlias(c, _) => {
+                    needed.insert(bare(c));
+                }
+                SelectColumn::Expr(e, _) => {
+                    if !add(e, &mut needed) {
+                        return None;
+                    }
+                }
+                SelectColumn::Star | SelectColumn::QualifiedStar(_) => return None,
+            }
+        }
+        needed.extend(join_cols.iter().map(|c| c.to_string()));
+        Some(needed)
     }
 
     /// VEC M3 接线: 2 表 INNER equi-join + GROUP BY 形状 → 批 hash join。
@@ -1354,6 +1790,18 @@ impl QueryExecutor {
         if stmt.distinct || stmt.having.is_some() || stmt.latest_by.is_some() {
             return Ok(None);
         }
+        // 🔴 0.18.9: a subquery in the WHERE is not this path's to run. The
+        // WHERE is read here by the positional evaluator, which runs none:
+        // `… JOIN … JOIN … WHERE b.k = 1 AND EXISTS (SELECT 1 FROM c)` came
+        // back with no row and no error. The two-table path declines the
+        // same statements (`try_positional_inner_join`); the general one
+        // runs the subquery per row.
+        let beyond_positional = |e: &Expr| {
+            Self::expr_contains_subquery(e) || Self::expr_any(e, &Self::expr_needs_index_rows)
+        };
+        if stmt.where_clause.as_ref().is_some_and(&beyond_positional) {
+            return Ok(None);
+        }
         let from = match stmt.from.as_ref() {
             Some(f) => f,
             None => return Ok(None),
@@ -1437,16 +1885,19 @@ impl QueryExecutor {
         };
         let bprefix = balias.unwrap_or_else(|| btable.clone());
         // Positions of base-table columns kept in the product (all if no prune).
+        // 🔴 0.18.9: never a dropped column (`ALTER TABLE … DROP COLUMN`).
         let bproj: Vec<usize> = if prune {
             bschema
                 .columns
                 .iter()
                 .enumerate()
-                .filter(|(_, c)| needed.contains(c.name.as_str()))
+                .filter(|(_, c)| !c.dropped && needed.contains(c.name.as_str()))
                 .map(|(i, _)| i)
                 .collect()
         } else {
-            (0..bschema.columns.len()).collect()
+            (0..bschema.columns.len())
+                .filter(|&i| !bschema.columns[i].dropped)
+                .collect()
         };
         // 🔑 单表谓词下推: WHERE `alias.col op literal` 在扫描侧过滤,
         // 避免 join 先物化全表叉积再过滤 (资源测评: 5K×500 自 join
@@ -1604,11 +2055,13 @@ impl QueryExecutor {
                     .columns
                     .iter()
                     .enumerate()
-                    .filter(|(_, c)| needed.contains(c.name.as_str()))
+                    .filter(|(_, c)| !c.dropped && needed.contains(c.name.as_str()))
                     .map(|(i, _)| i)
                     .collect()
             } else {
-                (0..jschema.columns.len()).collect()
+                (0..jschema.columns.len())
+                    .filter(|&i| !jschema.columns[i].dropped)
+                    .collect()
             };
             // The ON column's position within the PROJECTED row.
             let Some(j_idx) = jproj.iter().position(|&p| p == j_pos) else {
@@ -2070,19 +2523,30 @@ impl QueryExecutor {
         }
 
         // ---- projection variant (no aggregates)
-        let (column_names, projected): (Vec<String>, Vec<Vec<Value>>) = if stmt.columns.len() == 1
-            && matches!(stmt.columns[0], SelectColumn::Star)
-        {
+        let ((column_names, written_names), projected): (
+            (Vec<String>, Vec<String>),
+            Vec<Vec<Value>>,
+        ) = if stmt.columns.len() == 1 && matches!(stmt.columns[0], SelectColumn::Star) {
             (
-                acc_cols
-                    .iter()
-                    .map(|c| c.rsplit('.').next().unwrap_or(c).to_string())
-                    .collect(),
+                (
+                    acc_cols
+                        .iter()
+                        .map(|c| c.rsplit('.').next().unwrap_or(c).to_string())
+                        .collect(),
+                    acc_cols.clone(),
+                ),
                 filtered,
             )
         } else {
             let mut idxs: Vec<usize> = Vec::new();
             let mut names: Vec<String> = Vec::new();
+            // 🔴 0.18.9: the names as written (`a.id`), aligned with `names`:
+            // the output names are the bare column names — the convention of
+            // every join path (`SELECT a.id, d.k FROM a JOIN b … JOIN c …`
+            // named its columns `a.id, d.k` here, `id, k` on the two-table
+            // and the general path) — and `ORDER BY a.id` finds its key by the
+            // written name.
+            let mut written: Vec<String> = Vec::new();
             let mut claimed: std::collections::HashSet<usize> = std::collections::HashSet::new();
             for sc in &stmt.columns {
                 match sc {
@@ -2095,7 +2559,8 @@ impl QueryExecutor {
                     SelectColumn::Star => {
                         for (i, n) in acc_cols.iter().enumerate() {
                             idxs.push(i);
-                            names.push(n.clone());
+                            names.push(n.rsplit('.').next().unwrap_or(n).to_string());
+                            written.push(n.clone());
                         }
                     }
                     SelectColumn::Column(c) => {
@@ -2104,7 +2569,8 @@ impl QueryExecutor {
                         };
                         claimed.insert(p);
                         idxs.push(p);
-                        names.push(c.clone());
+                        names.push(c.rsplit('.').next().unwrap_or(c).to_string());
+                        written.push(c.clone());
                     }
                     SelectColumn::ColumnWithAlias(c, a) => {
                         let Some(p) = join_named_column(&acc_cols, &claimed, c) else {
@@ -2113,12 +2579,13 @@ impl QueryExecutor {
                         claimed.insert(p);
                         idxs.push(p);
                         names.push(a.clone());
+                        written.push(a.clone());
                     }
                     SelectColumn::Expr(_, _) => return Ok(None), // expressions → general path
                 }
             }
             (
-                names,
+                (names, written),
                 filtered
                     .into_iter()
                     .map(|r| idxs.iter().map(|&i| r[i].clone()).collect())
@@ -2139,9 +2606,9 @@ impl QueryExecutor {
                 // `a.id` (同为裸名 "id")，第二排序键实际排的是 a.id —
                 // 方向丢失、次序不稳定 (differential fuzz 抓出)。
                 let p = if cn.contains('.') {
-                    column_names.iter().position(|n| n == cn)
+                    written_names.iter().position(|n| n == cn)
                 } else {
-                    let hits: Vec<usize> = column_names
+                    let hits: Vec<usize> = written_names
                         .iter()
                         .enumerate()
                         .filter(|(_, n)| n.rsplit('.').next().unwrap_or(n) == cn)

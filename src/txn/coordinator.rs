@@ -464,6 +464,28 @@ impl TransactionCoordinator {
         Ok(pending.remove(&(table_name.to_string(), row_id)))
     }
 
+    /// 🔴 0.18.9: a DELETE / REPLACE that removes a row carrying a buffered
+    /// UPDATE drops the pending entry *and* records what it was, so ROLLBACK
+    /// TO a savepoint taken before the delete brings the UPDATE back. The
+    /// plain removal forgot it: `UPDATE …; SAVEPOINT s; DELETE …; ROLLBACK TO
+    /// s` read and committed the pre-UPDATE value.
+    pub(crate) fn subsume_pending_update(
+        &self,
+        txn_id: TransactionId,
+        table_name: &str,
+        row_id: RowId,
+    ) -> Result<Option<(Row, Row)>> {
+        let ctx = self.get_context(txn_id)?;
+        let prior = ctx
+            .pending_updates
+            .write()
+            .remove(&(table_name.to_string(), row_id));
+        if let Some(p) = prior.clone() {
+            self.record_pending_snapshot(txn_id, row_id, table_name, Some(p))?;
+        }
+        Ok(prior)
+    }
+
     /// Look up a pending (buffered, uncommitted) update's current new value.
     pub fn get_pending_row(
         &self,

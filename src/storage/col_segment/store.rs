@@ -3175,6 +3175,110 @@ impl ColSegmentStore {
         })
     }
 
+    /// 🔴 0.18.9: the rows of every segment a batch reader may fold — for each
+    /// key its newest version only (the newer segment wins; a tombstone is a
+    /// version too), in `segs` order (oldest → newest). This is the row set
+    /// [`KeyOrderCursor`] walks, cut per segment, so the vectorized paths no
+    /// longer have to decline a table that has a deleted or updated row.
+    ///
+    /// `None` for a segment: every row of it is visible (no tombstone, and no
+    /// newer segment holds a key in its range — the shape of an append-only
+    /// table), and the caller reads the whole segment as before. `Some(rows)`:
+    /// the visible row indexes, ascending; empty when none is. The whole
+    /// answer is `None` when a segment's keys cannot be read — the caller
+    /// falls back to the row path.
+    ///
+    /// A newer segment shadows an older row only when their keys are equal.
+    /// Few shadowing keys (the shape after `DELETE … WHERE id = 5`, or a small
+    /// `UPDATE`) are located one by one with the point-lookup index — the
+    /// older segment's keys are never loaded; many (a bulk `UPDATE`) are
+    /// walked in key order against the older segment's sorted keys.
+    pub(crate) fn visible_rows_per_segment(
+        &self,
+        segs: &[Arc<Segment>],
+    ) -> Option<Vec<Option<Vec<u32>>>> {
+        let _ = self;
+        let mut live: Vec<Option<Vec<u32>>> = vec![None; segs.len()];
+        // Key range [lo, hi] covered by the segments newer than the one at hand.
+        let mut newer_range: Option<(u64, u64)> = None;
+        // Every key (tombstones included) of the segments `covered..`, ascending.
+        let mut shadow: Vec<u64> = Vec::new();
+        let mut covered = segs.len();
+        for idx in (0..segs.len()).rev() {
+            let seg = &segs[idx];
+            let sst = &seg.sst;
+            let n = seg.row_count;
+            if n == 0 {
+                continue;
+            }
+            // Row 0's key is the first fence key — exact without the key array.
+            let lo = sst.row_map.key(0);
+            let hi = sst.last_key_hint()?;
+            let shadowed = newer_range.is_some_and(|(a, b)| a <= hi && lo <= b);
+            if shadowed || seg.has_any_deleted() {
+                // The rows of this segment that are NOT visible: shadowed by a
+                // newer version, or tombstoned. Collected, then cut out in one
+                // pass — the visible rows themselves are not visited one by one.
+                let mut gone: Vec<usize> = Vec::new();
+                if shadowed {
+                    if covered > idx + 1 {
+                        for j in (idx + 1..covered).rev() {
+                            let newer = &segs[j];
+                            if newer.row_count == 0 {
+                                continue;
+                            }
+                            let _ = newer.sst.load_full_keys();
+                            if !newer.sst.row_map.has_full_keys_loaded() {
+                                return None;
+                            }
+                            let keys: Vec<u64> = (0..newer.row_count)
+                                .map(|i| newer.sst.row_map.key(i))
+                                .collect();
+                            shadow = merge_sorted_u64(shadow, keys);
+                        }
+                        covered = idx + 1;
+                    }
+                    let from = shadow.partition_point(|&k| k < lo);
+                    let to = shadow.partition_point(|&k| k <= hi);
+                    let candidates = &shadow[from..to];
+                    if candidates.len() * 64 <= n {
+                        // Few shadowing keys: locate each one.
+                        for &k in candidates {
+                            if let Some(r) = sst.find_row_by_key(k) {
+                                gone.push(r);
+                            }
+                        }
+                    } else {
+                        // Many shadowing keys: one keyed walk over the sorted keys.
+                        let _ = sst.load_full_keys();
+                        if !sst.row_map.has_full_keys_loaded() {
+                            return None;
+                        }
+                        let mut s = from;
+                        for i in 0..n {
+                            let key = sst.row_map.key(i);
+                            while s < to && shadow[s] < key {
+                                s += 1;
+                            }
+                            if s < to && shadow[s] == key {
+                                gone.push(i);
+                            }
+                        }
+                    }
+                }
+                gone.extend(sst.row_map.deleted_indexes());
+                gone.sort_unstable();
+                gone.dedup();
+                live[idx] = Some(rows_without(n, &gone));
+            }
+            newer_range = Some(match newer_range {
+                Some((a, b)) => (a.min(lo), b.max(hi)),
+                None => (lo, hi),
+            });
+        }
+        Some(live)
+    }
+
     /// Streaming form of [`Self::select_doc_order_positions`]: calls
     /// `visit(seg_idx, row_idx)` for every live row in ascending key order
     /// (newest version of each key only) until it has accepted `limit` rows
@@ -7833,6 +7937,66 @@ mod buffer_filter_tests {
     }
 }
 
+/// Two ascending vectors into one ascending vector (equal keys kept twice —
+/// only membership matters to the caller). Concatenates when they do not
+/// interleave, which is the common shape.
+fn merge_sorted_u64(a: Vec<u64>, b: Vec<u64>) -> Vec<u64> {
+    if a.is_empty() {
+        return b;
+    }
+    if b.is_empty() {
+        return a;
+    }
+    if *a.last().unwrap() <= b[0] {
+        let mut a = a;
+        a.extend(b);
+        return a;
+    }
+    if *b.last().unwrap() <= a[0] {
+        let mut b = b;
+        b.extend(a);
+        return b;
+    }
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        if a[i] <= b[j] {
+            out.push(a[i]);
+            i += 1;
+        } else {
+            out.push(b[j]);
+            j += 1;
+        }
+    }
+    out.extend_from_slice(&a[i..]);
+    out.extend_from_slice(&b[j..]);
+    out
+}
+
+/// `0..n` without the ascending, distinct indexes in `gone`: the stretches
+/// between them are moved in one piece each, so the cost is that of the
+/// filling plus one pass of moves.
+fn rows_without(n: usize, gone: &[usize]) -> Vec<u32> {
+    let mut rows: Vec<u32> = (0..n as u32).collect();
+    if gone.is_empty() {
+        return rows;
+    }
+    let mut write = 0usize;
+    let mut start = 0usize;
+    for &g in gone {
+        if g > start {
+            rows.copy_within(start..g, write);
+            write += g - start;
+        }
+        start = g + 1;
+    }
+    if start < n {
+        rows.copy_within(start..n, write);
+    }
+    rows.truncate(n - gone.len());
+    rows
+}
+
 /// 按 key 升序走过一份段快照里的活行 —— 每个 key 只取最新版本, 跳过墓碑。
 /// [`ColSegmentStore::for_each_key_order_row`] 就是在它上面走的; 需要一行一行往下走、
 /// 中途可能停下的调用方（`MoteDB::scan_table_rows_streaming`）直接用它。
@@ -8183,5 +8347,239 @@ mod key_order_cursor_tests {
             .collect();
         let want: Vec<u64> = (1..=750).collect();
         assert_eq!(keys, want);
+    }
+
+    /// `visible_rows_per_segment` 按 key 排序后的 (key, 第一列) = `KeyOrderCursor`
+    /// 走出来的; 每段的形状 (`None` = 整段可见, `Some(行数)`) 一并给出。
+    fn via_visible_rows(
+        st: &ColSegmentStore,
+        segs: &[Arc<Segment>],
+    ) -> (Vec<(u64, crate::types::Value)>, Vec<Option<usize>>) {
+        let types = st.col_types();
+        let live = st.visible_rows_per_segment(segs).expect("keys readable");
+        let mut out = Vec::new();
+        let mut shape = Vec::new();
+        for (s, seg) in segs.iter().enumerate() {
+            let _ = seg.sst.load_full_keys();
+            match &live[s] {
+                None => {
+                    for i in 0..seg.row_count {
+                        out.push((
+                            seg.sst.row_map.key(i),
+                            seg.get_row_at_idx(i, &types)[0].clone(),
+                        ));
+                    }
+                }
+                Some(rows) => {
+                    for &i in rows {
+                        out.push((
+                            seg.sst.row_map.key(i as usize),
+                            seg.get_row_at_idx(i as usize, &types)[0].clone(),
+                        ));
+                    }
+                }
+            }
+            shape.push(live[s].as_ref().map(Vec::len));
+        }
+        out.sort_by_key(|(k, _)| *k);
+        (out, shape)
+    }
+
+    fn via_cursor(st: &ColSegmentStore, segs: &[Arc<Segment>]) -> Vec<(u64, crate::types::Value)> {
+        let types = st.col_types();
+        let mut cursor = KeyOrderCursor::new(segs);
+        let mut out = Vec::new();
+        while let Some((s, i)) = cursor.next_position(segs) {
+            out.push((
+                segs[s].sst.row_map.key(i),
+                segs[s].get_row_at_idx(i, &types)[0].clone(),
+            ));
+        }
+        out
+    }
+
+    /// 三种形状各走一条分支: 删了几行（遮住的 key 少 → 逐个定位）、成批 UPDATE
+    /// （遮住的 key 多 → 按键序走）、小区间的老段对大区间的新段（按键序走老段）。
+    #[test]
+    fn visible_rows_match_the_key_order_cursor_on_each_shape() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = ColSegmentStore::create(
+            dir.path(),
+            "t",
+            vec![
+                crate::types::ColumnType::Integer,
+                crate::types::ColumnType::Text,
+            ],
+            None,
+        )
+        .unwrap();
+
+        // 删了 3 行: 底段 [1, 3000] 里这 3 行不见, 墓碑段自己没有可见行
+        st.append_rows(&rows_in(1, 3000, 1, 1)).unwrap();
+        st.flush_buffer().unwrap();
+        for k in [5, 1500, 2999] {
+            st.append_tombstone(k, 9).unwrap();
+        }
+        st.flush_buffer().unwrap();
+        let segs = st.segments_snapshot();
+        let (rows, shape) = via_visible_rows(&st, &segs);
+        assert_eq!(shape, [Some(2997), Some(0)]);
+        assert_eq!(rows, via_cursor(&st, &segs));
+        assert_eq!(rows.len(), 2997);
+        assert!(rows
+            .iter()
+            .all(|(k, _)| *k != 5 && *k != 1500 && *k != 2999));
+
+        // 之后追加 2001..=6000: 追加段是最新的一段, 整段可见; 底段与墓碑段的区间
+        // 都落在它的区间里, 遮住的 key 过千 → 两段都走按键序的那条分支
+        st.append_rows(&rows_in(2001, 6000, 10, 2)).unwrap();
+        st.flush_buffer().unwrap();
+        let segs = st.segments_snapshot();
+        let (rows, shape) = via_visible_rows(&st, &segs);
+        // 底段: 3000 − 2 个墓碑 − 1000 个被追加段盖住的 key（2999 两处都有）
+        assert_eq!(shape, [Some(1998), Some(0), None]);
+        assert_eq!(rows, via_cursor(&st, &segs));
+
+        // 成批 UPDATE 1001 个 key（第四段, 与前三段都交叠）
+        st.append_rows(&rows_in(2500, 3500, 20, 3)).unwrap();
+        st.flush_buffer().unwrap();
+        let segs = st.segments_snapshot();
+        let (rows, shape) = via_visible_rows(&st, &segs);
+        assert_eq!(shape, [Some(1998), Some(0), Some(2999), None]);
+        assert_eq!(rows, via_cursor(&st, &segs));
+        let tag_of = |k: u64| {
+            rows.iter()
+                .find(|(key, _)| *key == k)
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(tag_of(2500), Some(crate::types::Value::Integer(3)));
+        assert_eq!(tag_of(3500), Some(crate::types::Value::Integer(3)));
+        assert_eq!(tag_of(3501), Some(crate::types::Value::Integer(2)));
+        // 只在底段里的 key 还是底段的行; 2001 起的 key 已被第二段的新版本盖住
+        assert_eq!(tag_of(1), Some(crate::types::Value::Integer(1)));
+        assert_eq!(tag_of(2499), Some(crate::types::Value::Integer(2)));
+
+        // 整表合并: 一段, 全部可见, 行集不变; 再追加 key 区间不重叠的一段 ——
+        // 两段都整段可见
+        st.force_compact_all().unwrap();
+        let segs = st.segments_snapshot();
+        assert_eq!(segs.len(), 1);
+        let (merged, shape) = via_visible_rows(&st, &segs);
+        assert_eq!(shape, [None]);
+        assert_eq!(merged, rows);
+        assert_eq!(merged, via_cursor(&st, &segs));
+        st.append_rows(&rows_in(6001, 7000, 30, 4)).unwrap();
+        st.flush_buffer().unwrap();
+        let segs = st.segments_snapshot();
+        let (rows, shape) = via_visible_rows(&st, &segs);
+        assert_eq!(shape, [None, None]);
+        assert_eq!(rows.len(), merged.len() + 1000);
+        assert_eq!(rows, via_cursor(&st, &segs));
+    }
+
+    /// 随机布局: 每段是 key 的一个随机子集（活行与墓碑混在一起）, 段之间任意交叠。
+    /// 两种取法的 (key, 第一列) 相同; `None` 的段里没有一行被更新的段盖住。
+    #[test]
+    fn visible_rows_match_the_key_order_cursor_on_random_layouts() {
+        let dir = tempfile::tempdir().unwrap();
+        // xorshift, 不引依赖
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for seed in 0..300u64 {
+            let st = ColSegmentStore::create(
+                &dir.path().join(format!("s{seed}")),
+                "t",
+                vec![
+                    crate::types::ColumnType::Integer,
+                    crate::types::ColumnType::Text,
+                ],
+                None,
+            )
+            .unwrap();
+            let nseg = 1 + (next() % 6) as usize;
+            let universe = 1 + next() % 400;
+            for s in 0..nseg as u64 {
+                let keys: Vec<u64> = (1..=universe).filter(|_| next() % 3 == 0).collect();
+                let tombstoned: std::collections::HashSet<u64> =
+                    keys.iter().filter(|_| next() % 4 == 0).copied().collect();
+                let rows: Vec<(u64, u64, Vec<crate::types::Value>)> = keys
+                    .iter()
+                    .filter(|k| !tombstoned.contains(k))
+                    .map(|k| {
+                        (
+                            *k,
+                            s,
+                            vec![
+                                crate::types::Value::Integer(s as i64),
+                                crate::types::Value::Text(format!("v{k}").into()),
+                            ],
+                        )
+                    })
+                    .collect();
+                if !rows.is_empty() {
+                    st.append_rows(&rows).unwrap();
+                }
+                for k in &tombstoned {
+                    st.append_tombstone(*k, 100 + s).unwrap();
+                }
+                st.flush_buffer().unwrap();
+            }
+            let segs = st.segments_snapshot();
+            let (rows, shape) = via_visible_rows(&st, &segs);
+            assert_eq!(rows, via_cursor(&st, &segs), "seed {seed}");
+            assert!(
+                rows.windows(2).all(|w| w[0].0 < w[1].0),
+                "seed {seed}: a key appears twice"
+            );
+            let newer_keys = |from: usize| -> std::collections::HashSet<u64> {
+                segs[from..]
+                    .iter()
+                    .flat_map(|seg| (0..seg.row_count).map(move |i| seg.sst.row_map.key(i)))
+                    .collect()
+            };
+            for s in 0..segs.len() {
+                if shape[s].is_none() {
+                    let newer = newer_keys(s + 1);
+                    assert!(
+                        (0..segs[s].row_count)
+                            .all(|i| !newer.contains(&segs[s].sst.row_map.key(i))),
+                        "seed {seed}: segment {s} marked fully visible under newer segments"
+                    );
+                }
+            }
+        }
+    }
+
+    /// `rows_without`: `0..n` 去掉给定的行号（升序、不重复）, 与逐行筛选相同。
+    #[test]
+    fn rows_without_cuts_the_given_indexes() {
+        assert_eq!(rows_without(0, &[]), Vec::<u32>::new());
+        assert_eq!(rows_without(5, &[]), vec![0, 1, 2, 3, 4]);
+        assert_eq!(rows_without(5, &[2]), vec![0, 1, 3, 4]);
+        assert_eq!(rows_without(5, &[0, 4]), vec![1, 2, 3]);
+        assert_eq!(rows_without(5, &[0, 1, 2, 3]), vec![4]);
+        assert_eq!(rows_without(5, &[1, 2, 3]), vec![0, 4]);
+        assert_eq!(rows_without(5, &[0, 1, 2, 3, 4]), Vec::<u32>::new());
+        let mut x = 7u64;
+        for _ in 0..500 {
+            let n = (x % 40) as usize;
+            let gone: Vec<usize> = (0..n)
+                .filter(|_| {
+                    x = x
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    (x >> 33).is_multiple_of(3)
+                })
+                .collect();
+            let want: Vec<u32> = (0..n as u32)
+                .filter(|i| !gone.contains(&(*i as usize)))
+                .collect();
+            assert_eq!(rows_without(n, &gone), want);
+        }
     }
 }

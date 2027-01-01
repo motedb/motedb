@@ -202,7 +202,19 @@ ALTER TABLE t FORGET MISSING SEGMENTS;
   without DEFAULT, and indexed columns are rejected. Physical reclamation
   is deferred to a future vacuum variant. `DESCRIBE t` and the CLI's
   `.schema t` list the columns that remain (v0.18.8: they listed the dropped
-  ones too, while `SELECT` on one of them said `Column not found`).
+  ones too, while `SELECT` on one of them said `Column not found`). Since
+  0.18.9 naming the column is `Column not found` wherever a statement can
+  name one — the SELECT list, `WHERE`, `ORDER BY`, an aggregate,
+  `GROUP BY` / `HAVING`, `DELETE`, `UPDATE … SET`, an `ON` condition, a
+  subquery — and `SELECT *` leaves it out, over a single table and over a
+  JOIN. Until then only the SELECT list of a single-table statement refused
+  it: `WHERE f > 1`, `COUNT(f)` and `ORDER BY f` read the values the column
+  held before the drop — `DELETE FROM t WHERE f > 1` deleted rows by them —
+  and every join path listed the column in `SELECT *` and let `t.f` be read.
+  The name stays taken: `ALTER TABLE t ADD COLUMN f …` after the drop is
+  refused (`Column 'f' already exists in table 't'`). A column of that name
+  on another table of the join is a column of its own — `SELECT d.f FROM t
+  JOIN d ON …` reads `d.f`.
 - `AUTO_INCREMENT = N` (v0.18.8): where the counter of an `AUTO_INCREMENT`
   table stands — the next row gets `N`. It works on a table that has seen no
   insert, and it is kept across a reopen. A value at or below the highest key
@@ -326,6 +338,24 @@ Semantics:
 - Works inside explicit transactions, including against rows inserted
   earlier in the same transaction (v0.18.8: such an upsert used to write
   through to storage and survive a `ROLLBACK`).
+- Inside a transaction the conflict check goes by what the transaction
+  sees. A row it has deleted does not exist: `DELETE FROM sensors WHERE id
+  = 8; INSERT OR IGNORE INTO sensors VALUES (8, …)` inserts the key again
+  (`OR REPLACE`, `DO UPDATE` and a plain `INSERT` likewise). A row it has
+  updated is taken at its buffered value: `DO UPDATE` builds on the value
+  the transaction wrote, `OR REPLACE` replaces it, and a `ROLLBACK TO` a
+  savepoint taken before that brings the buffered value back. Before
+  0.18.9 the check read raw storage — a deleted row still counted as
+  existing, so `INSERT OR IGNORE` skipped the insert; `OR REPLACE` of an
+  updated row was lost and the pre-UPDATE row was what `COMMIT` persisted;
+  `DO UPDATE` built on the storage version and dropped the transaction's
+  own earlier changes; and `UPDATE …; SAVEPOINT s; DELETE …; ROLLBACK TO s`
+  brought the row back at its pre-UPDATE value, which `COMMIT` then kept.
+  Reads after a write that went straight to storage (the `DO UPDATE` of a
+  storage row, the direct `DELETE` of `OR REPLACE`) saw the new version
+  from the second statement on only — the first `WHERE v > …` after it
+  answered with the old value. Regression:
+  `tests/test_txn_upsert_delete_visibility.rs`.
 - `affected_rows` counts inserted + updated rows; skipped rows count 0.
 - Not yet supported on `TIMESERIES` tables.
 
@@ -402,6 +432,32 @@ key another row holds is refused as a duplicate and nothing changes. Inside a
 transaction the row moves when the statement runs, and a `ROLLBACK` moves it
 back.
 
+A subquery in `SET` runs on every path of an `UPDATE` (0.18.9) — by primary
+key, by another column, on a row the transaction inserted or updated
+earlier — and a correlated one runs once per row, with the row's own columns
+bound:
+
+```sql
+UPDATE emp SET avg_dept = (SELECT AVG(salary) FROM emp e2 WHERE e2.dept_id = emp.dept_id)
+WHERE id = 7;
+```
+
+Before 0.18.9 the primary-key path failed a correlated `SET` subquery with
+`Column not found: emp.dept_id` (a row the transaction had updated before
+likewise), and the column-index path — an index on the `WHERE` column —
+refused every `SET` subquery with `unsupported expression: Subquery`.
+Regression: `tests/test_update_set_subquery_paths.rs`.
+
+`UPDATE` and `DELETE` take an alias for their table, as SQLite, PostgreSQL
+and MySQL do: `UPDATE emp AS e SET salary = salary * 2 WHERE e.id = 7`,
+`DELETE FROM emp AS e WHERE e.id = 7`, and without `AS` as PostgreSQL and
+MySQL write it (`UPDATE emp e SET …`; SQLite takes the `AS` form only). In
+`SET` and `WHERE` the alias names the columns, inside a subquery as well
+(`… SET v = (SELECT COUNT(*) FROM a WHERE a.g = e.dept_id)`); the table's
+own name keeps working beside it, which SQLite refuses (`no such column:
+emp.dept_id`). Before 0.18.9 both statements failed with `Parse error:
+Unexpected character 'A'`.
+
 ### DELETE
 
 ```rust
@@ -435,11 +491,20 @@ UPDATE emp SET avg_dept =
     (SELECT AVG(salary) FROM emp e2 WHERE e2.dept_id = emp.dept_id);
 ```
 
-Known gap: a **correlated** `IN (SELECT …)` — the inner query referring to
-the outer row — is still evaluated as an uncorrelated subquery, once, with
-the outer reference unbound; `SELECT`, `UPDATE` and `DELETE` agree on that
-result. Write it as `EXISTS (SELECT 1 FROM … WHERE inner.k = outer.k AND …)`
-instead. A correlated subquery runs once per row; there is no caching.
+A **correlated** `IN (SELECT …)` — the inner query referring to the outer
+row — is evaluated per outer row too, in a `SELECT`, an `UPDATE` and a
+`DELETE` alike:
+
+```sql
+-- Employees paid above everyone in their own grade
+UPDATE emp SET flag = 1 WHERE emp.id NOT IN
+    (SELECT n.id FROM n WHERE n.g = emp.grade AND n.v > emp.sal);
+```
+
+Before 0.18.9 it was evaluated once, as an uncorrelated subquery, with the
+outer reference unbound (`SELECT`, `UPDATE` and `DELETE` agreed on that
+result). Regression: `tests/test_correlated_subquery_binding.rs`. A
+correlated subquery runs once per row; there is no caching.
 
 Before 0.18.7 an `UPDATE` / `DELETE` whose `WHERE` contained `EXISTS (…)` or
 a correlated scalar subquery touched **no row at all** (18 rows selected, 0
@@ -479,6 +544,12 @@ Aliases can be referenced in `ORDER BY` / `GROUP BY` / `HAVING` (as with
 `WHERE` raises `ColumnNotFound` — standard SQL semantics (WHERE is
 evaluated before the projection).
 
+A name that two output columns share is the first of them, in `ORDER BY` and
+in `HAVING`: `SELECT COUNT(*) AS c, SUM(h) AS c FROM t GROUP BY g ORDER BY c`
+sorts by the count. Before 0.18.9 `HAVING` read both columns from the second
+one and `ORDER BY` took the last. Regression:
+`tests/test_having_group_by_edges.rs`.
+
 ### Selecting with `*`
 
 `*` on its own selects every column of the FROM clause, in FROM order. It
@@ -514,8 +585,16 @@ replaces the column name. An unaliased expression is named by convention:
 | `v * 2`, `UPPER(name)`, `1 + 1` | `expr_<SELECT position>` (`expr_0` is the first item) |
 | `id % 3` that is also a `GROUP BY` key (`… GROUP BY id % 3`) | the SQL text, `id % 3` — the name `HAVING` / `ORDER BY` refer to it by |
 
-The name does not depend on which execution path ran, and `COUNT(g)` and
-`COUNT(DISTINCT g)` never share a name. Reference a value by an alias when
+The name does not depend on which execution path ran — before 0.18.9 the
+path of three tables, and that of two with a `GROUP BY`, named a selected
+column as written (`a.id`, `d.k`; regression:
+`tests/test_join_where_pushdown_shapes.rs`) — and `COUNT(g)` and
+`COUNT(DISTINCT g)` never share a name. An alias is kept on the paths that
+count a join's rows or group a join: `SELECT COUNT(*) AS c FROM a, b` (and
+`CROSS JOIN`) names the column `c`, and a grouped JOIN's aliased key column
+keeps its alias (`SELECT a.f AS c0, SUM(a.h) … FROM a JOIN b … GROUP BY a.f`
+→ `c0`); before 0.18.9 the first was named `COUNT(*)` and the second by the
+column (`f`). Reference a value by an alias when
 you need a stable name — one SELECT item cannot refer to another item's
 alias (`SELECT g AS w, w * 2 AS d` raises `ColumnNotFound`). The last row
 holds next to an aggregate and in a grouped query as well
@@ -573,11 +652,15 @@ A column that no table of the join has is an error, wherever the statement
 names it — the SELECT list, `WHERE`, an `ON` condition, `GROUP BY`,
 `HAVING`, `ORDER BY`: `… FROM emp JOIN dept ON emp.id = dept.id WHERE
 nosuch = 1` raises `Column not found: nosuch` (before 0.18.8 the statement
-was accepted and answered with no row). The table part of a qualified name
-is not what is checked: `SELECT emp.id FROM emp e` is still accepted, as
-before. A bare name in `GROUP BY` / `HAVING` / `ORDER BY` may be an output
-column of the SELECT list (`HAVING c > 1` for `COUNT(*) AS c`); what it then
-refers to is decided where the clause runs.
+was accepted and answered with no row). A qualifier that names a side of the
+FROM — its alias, or its name when it has no alias — has to have the column:
+`SELECT emp.budget FROM emp JOIN dept ON …` raises `Column not found:
+emp.budget` when only `dept` has `budget` (before 0.18.9 the bare name alone
+was checked, and the column read was `dept.budget`). A qualifier that names
+no side of the FROM is still judged by the column alone: `SELECT emp.id FROM
+emp e` is accepted, as before. A bare name in `GROUP BY` / `HAVING` /
+`ORDER BY` may be an output column of the SELECT list (`HAVING c > 1` for
+`COUNT(*) AS c`); what it then refers to is decided where the clause runs.
 
 A table joined with itself keeps its own name on the un-aliased side:
 `SELECT t.id, c.id FROM t JOIN t c ON c.id = t.id` compares the two sides,
@@ -652,6 +735,55 @@ one table with every row of the other and evaluated the condition on each pair
 — 12 seconds for two 4096-row tables — unless every other conjunct was a
 `column op literal` of one side. Regression:
 `tests/test_join_equi_with_extra_conditions.rs`.
+
+A subquery in the WHERE of a join — `EXISTS (…)`, a correlated `IN (SELECT
+…)`, a scalar subquery — or a subquery in the SELECT list does not change
+what the other columns of the statement read: each is the column of the
+table it names.
+
+```sql
+SELECT c.cid, p.id FROM c JOIN p ON c.cid = p.id
+ WHERE p.g = 1 AND EXISTS (SELECT 1 FROM p);                 -- p.g, as without the subquery
+SELECT c.cid, (SELECT COUNT(*) FROM c AS x WHERE x.g = p.g) AS n
+  FROM c JOIN p ON c.cid = p.id;                             -- counts by p.g
+```
+
+Before 0.18.9 a subquery in the WHERE took the statement to the general
+path, which binds the columns of each row by position from a schema of the
+joined row — and the right table's columns carried the positions of their
+own table there, the same numbers as the left table's columns: `p.g` was
+read as `c.g` (the first statement gave one row where two were right),
+`p.id IS NOT NULL` as `c.cid` (the padded rows of a `LEFT JOIN` came
+through), and a correlated subquery of the SELECT list was given `c.g` for
+`p.g`. A join of three tables, or two with a `GROUP BY`, with a subquery in
+its WHERE returned no row at all — that path reads the WHERE without running
+subqueries and took the failure for "no row". Regression:
+`tests/test_join_subquery_reads_the_right_table.rs`.
+
+A two-table equi-join (with a `WHERE`, `ORDER BY`, `LIMIT`, expressions)
+reads, from each table, only the columns the statement names, and applies
+every condition of the WHERE that names one table's columns alone to that
+table's rows before joining — an `IN`, a `BETWEEN`, an `OR`, a negation, a
+function or a bare column name as much as `column op literal`. On the side
+a `LEFT` / `RIGHT JOIN` pads with NULLs a condition is taken before the join
+only when it is not TRUE on NULLs (`IS NULL`, `COALESCE(col, 0) = 0` and
+the like stay after it, so the padded rows come out as they should). Before
+0.18.9 only `alias.column op literal` was applied before the join and both
+tables were read whole — a join of two tables with a `VECTOR` or a long
+`TEXT` column decoded them for `SELECT a.id FROM a JOIN b …` as well.
+Regression: `tests/test_join_where_pushdown_shapes.rs`.
+
+Every `ON` names tables joined so far only — the two sides of its own join
+and everything to the left of it. `SELECT … FROM a JOIN b ON b.k = c.k
+JOIN c ON a.g = c.k` raises `ON clause references table 'c' before it is
+joined` (SQLite refuses the `LEFT JOIN` form the same way, PostgreSQL and
+MySQL both), with an alias, a derived table or a table function in that
+place too; `… a JOIN b ON a.g = b.k JOIN c ON b.k = c.k` reads `b` in the
+second `ON` as before. Before 0.18.9 the statement was accepted and the
+condition dropped without a word: the first join ran as a cross product
+(six rows where the proper nesting gives two). A qualifier that is no table
+of the statement is left to the bare-name lookup, as before. Regression:
+`tests/test_join_on_scope.rs`.
 
 ### WHERE Conditions
 
@@ -825,8 +957,10 @@ SELECT SUBSTRING('abcdef', 2, 3);         -- 'bcd'   (comma form)
 SELECT SUBSTR('abcdef', 2, 3);            -- 'bcd'   (alias)
 ```
 
-Semantics: positions are 1-based (0 is treated as 1); negative positions
-count from the end (SQLite-compatible).
+Semantics: positions are 1-based; a position of 0 is treated as 1 (SQLite's
+three-argument form drops one character there — `SUBSTR('apple', 0, 3)` is
+`'ap'` in SQLite, `'app'` here); negative positions count from the end, as in
+SQLite.
 Regressions: `tests/test_bug_hunt_v102.rs::probe_string_functions`.
 
 NULL handling: `CONCAT(...)` skips NULL arguments (PostgreSQL `concat`
@@ -860,14 +994,42 @@ Before 0.18.7 every subquery in a `SELECT` list was evaluated once, as an
 uncorrelated one, so this returned the table-wide maximum for every row.
 Regression: `tests/test_subquery_correlation_semantics.rs`.
 
-Still evaluated as uncorrelated, or NULL — the same as in 0.18.6: a
-correlated `IN (SELECT …)` (see UPDATE above); a correlated subquery in the
-`SELECT` list of a `JOIN` (also inside `COALESCE`); a correlated subquery
-that is a whole `SELECT` item while the statement's `WHERE` holds a
-correlated subquery too; and `ORDER BY` written as the correlated expression
-itself rather than as its alias — the matching `SELECT` item then comes out
-NULL. Write these with `EXISTS`, put the correlated subquery into the
-`WHERE`, or give the expression an alias for the `ORDER BY`.
+A correlated subquery in the `SELECT` list of a `JOIN` or of a derived
+table, and one under a function (`COALESCE((SELECT … WHERE inner.k =
+outer.k), -1)`), is evaluated per row as well. Before 0.18.9 the first gave
+one value for every row — the subquery run once, unbound — and so did the
+second on a `JOIN`. A subquery whose own `FROM` is a `JOIN` or a derived
+table binds its outer references by the tables that `FROM` names. An error
+inside a correlated subquery — a column that does not exist, a scalar
+subquery with several rows — fails the statement; before 0.18.9 it came out
+as NULL, or as no row. A correlated `IN (SELECT …)` runs per row too (see
+UPDATE above). Regression: `tests/test_correlated_subquery_binding.rs`.
+
+A correlated subquery is evaluated per group next to a `GROUP BY` — in the
+`SELECT` list and in `HAVING` — and per row next to window functions:
+
+```sql
+SELECT g, COUNT(*), (SELECT MAX(v) FROM b WHERE b.k = a.g) AS m
+FROM a GROUP BY g;
+SELECT g, COUNT(*) FROM a GROUP BY g
+HAVING COUNT(*) > (SELECT COUNT(*) FROM b WHERE b.k = a.g);
+SELECT id, (SELECT COUNT(*) FROM b WHERE b.k = a.g) AS c, RANK() OVER (ORDER BY h)
+FROM a;
+```
+
+The outer reference is the group's key (a column of the `GROUP BY`) or a
+column of the row, an uncorrelated subquery among them is resolved once.
+Before 0.18.9 the statement failed with `Column not found: a.g`, or
+answered from the wrong row; `INSERT … ON CONFLICT (id) DO UPDATE SET v =
+(SELECT … WHERE b.k = emp.dept_id)` failed the same way. Not supported: a
+`GROUP BY` key that holds a subquery. Regression:
+`tests/test_grouped_correlated_subquery.rs`.
+
+Not supported: `ORDER BY` written as the correlated expression itself while
+no SELECT item carries it (`ORDER BY (SELECT … WHERE inner.k = outer.k)`) —
+`Subquery evaluation must be done by executor`; and on a `JOIN` the sort
+runs on the output columns, so an expression of the base tables needs a
+SELECT alias there in any case.
 
 #### Window functions
 
@@ -893,7 +1055,8 @@ operation, in `INSERT … SELECT`, under `EXPLAIN`; inside an expression
 (`RANK() OVER (…) + 1`, a `CASE`, `IN`, `BETWEEN`, `LIKE`); and in the outer
 `ORDER BY`. An `ORDER BY` key of the window may be any expression of the
 source's columns (`OVER (ORDER BY x + 1)`, `OVER (ORDER BY -x)`).
-`PARTITION BY` takes column names only.
+`PARTITION BY` takes column names only — bare, or with their table or alias
+(`PARTITION BY e.dept_id`). `NTILE(n)` is one of them.
 
 The statement's `ORDER BY` / `LIMIT` / `OFFSET` apply after the window:
 `… ROW_NUMBER() OVER (ORDER BY SUM(x) DESC) AS r FROM t GROUP BY g ORDER BY r
@@ -901,6 +1064,33 @@ LIMIT 1` keeps the first group of the window's order, not of the group-key
 order. A key that names no column of the source — `OVER (ORDER BY k)` where
 `k` is a SELECT alias — raises `ColumnNotFound`, as in SQLite and
 PostgreSQL; before 0.18.8 it was skipped and the rows came back unnumbered.
+
+The source of the window may be a `JOIN` — `SELECT e.name, ROW_NUMBER()
+OVER (PARTITION BY d.name ORDER BY e.sal DESC) AS rn FROM emp e JOIN dept d
+ON e.dept_id = d.id` — with every kind of join and the statement's `WHERE`;
+a derived table or a CTE may be one of its sides. A column is named as in
+every join: `d.name` is exact, a bare name that exists on one side only needs
+no qualifier, a bare name that exists on both sides is an error (`Ambiguous
+column 'name' matches: d.name, e.name`). `SELECT DISTINCT` applies after the
+window, as on every other path.
+
+Over `GROUP BY`, an argument or key of a window that is a column the SELECT
+list does not carry is read like the SELECT list of a grouped query reads a
+column: `COUNT(e.id) OVER (PARTITION BY d.name)` next to `GROUP BY d.id,
+e.id` counts, per department, the rows with an employee.
+
+Before 0.18.9: a window over a `JOIN` was refused as a whole (`Window query
+needs FROM table`); `DISTINCT` was dropped (`SELECT DISTINCT g, RANK() OVER
+(PARTITION BY g ORDER BY x)` returned every row); `PARTITION BY t.g` did not
+parse; `NTILE` was refused as unsupported; a column's alias was lost as the
+output name (`SELECT id AS a, ROW_NUMBER() OVER (…) …` named the column
+`id`) and `ORDER BY a` sorted by nothing — with `LIMIT` the wrong rows; a
+qualified `ORDER BY` key picked an output column carrying its bare name
+(`ORDER BY d.name` next to `e.name` sorted by the employee's name); and over
+`GROUP BY` such a column as above gave `COUNT` 0 on every row and `SUM` /
+`AVG` / `MIN` / `MAX` / `LAG` NULL. Regression:
+`tests/test_window_over_join.rs`, `tests/test_window_distinct_partition_ntile.rs`,
+`tests/test_window_over_group_by_arguments.rs`.
 
 Before 0.18.8 only a window function directly in the SELECT list of the
 top-level statement was evaluated: in a derived table, a CTE, a subquery, a
@@ -937,11 +1127,118 @@ aggregate inside the `HAVING` itself. Before 0.18.8 the clause was ignored
 and every row came back; `SELECT DISTINCT x FROM t HAVING COUNT(*) > 0` came
 back with the integers turned into tiny floats.
 
+`HAVING` may name a `GROUP BY` key — the column or the same expression —
+whether or not the SELECT list carries it: `SELECT MIN(h) FROM t GROUP BY g
+HAVING g <= 10`, `SELECT COUNT(*) FROM t GROUP BY g % 2 HAVING g % 2 = 0`,
+with a JOIN as the source too. Before 0.18.9 the name was looked up among
+the output columns alone and every group was dropped: the answer was no row.
+
+The one implicit group of an empty input is filtered like any other group:
+`SELECT COUNT(*) FROM a JOIN b ON … WHERE <nothing matches> HAVING
+COUNT(*) > 0` returns no row, and `… HAVING COUNT(*) = 0` returns `0`, with
+an `ORDER BY` as well. Before 0.18.9 the condition was skipped — the row came
+back whatever it said — and with an `ORDER BY` the row was lost. A grouped
+statement that leaves no group keeps its columns (`COUNT(*)`, …).
+
+`ORDER BY` may name an aggregate the SELECT list does not carry, over a JOIN
+too: `SELECT SUM(b.v) FROM a JOIN b ON … ORDER BY COUNT(*)`. Before 0.18.9
+that failed with `Aggregate function COUNT not yet implemented`.
+
+An error inside `HAVING` is the statement's error (`… GROUP BY g HAVING
+nosuch > 1` raises `Column not found: nosuch`); before 0.18.9 the statement
+answered with no row. Regression: `tests/test_having_group_by_edges.rs`.
+
 `STDDEV` / `VARIANCE` are the sample statistics (NULL for fewer than two
 values), on every path. Before 0.18.8 a shape that left the positional
 paths — `STDDEV(x)` next to a constant or a column that is not a group key,
 `STDDEV(x) * 2` — aborted the process with a stack overflow. Regression:
 `tests/test_aggregate_general_path_stddev.rs`.
+
+A `GROUP BY` key may be a predicate — `g IS NULL`, `g IS NOT NULL`,
+`g BETWEEN 1 AND 2` (or `NOT BETWEEN`), `g IN (1, 3)` (or `NOT IN`),
+`s LIKE 'a%'` (or `NOT LIKE`) — alone or next to other keys, under an
+alias or an ordinal, with `WHERE`, `HAVING` naming the key, and `ORDER BY`
+the key or an aggregate:
+
+```sql
+SELECT g IS NULL, COUNT(*) FROM t GROUP BY g IS NULL ORDER BY 1;
+SELECT s, g BETWEEN 1 AND 2, SUM(v) FROM t GROUP BY s, g BETWEEN 1 AND 2
+ ORDER BY 1, 2;
+```
+
+The result column of such a key is named by its SQL text (`g IS NULL`,
+`g NOT IN (1, 3)`), as in SQLite, and holds a boolean (`false` / `true`;
+SQLite, which has no boolean type, gives `0` / `1`). Such a key goes
+through the row path's grouping — the batch `GROUP BY` takes columns and
+arithmetic keys. Before 0.18.9 the parser ended the key after the column
+name and the statement failed with `Multiple statements are not
+supported`; through an ordinal it grouped, but the SELECT item was refused
+(`Non-aggregate expressions in SELECT with GROUP BY must be in GROUP BY
+clause`). A key
+that holds a subquery (`GROUP BY v IN (SELECT …)`) is not supported
+(`Subquery evaluation must be done by executor`). Regression:
+`tests/test_group_by_predicate_keys.rs`.
+
+#### Deleted and updated rows on a table of several segments
+
+A table lives in segments: a checkpoint leaves a large base, what is written
+later goes to a tail. An `UPDATE` puts the new version into the tail and
+leaves the old one in the base; a `DELETE` leaves the row in the base and a
+tombstone in the tail. Every read sees the newest version of each row and no
+deleted row, and the batch path of the default executor is no exception:
+`SELECT SUM(v) FROM t`, `… GROUP BY g`, `… WHERE … ORDER BY v LIMIT n` take
+the same time after a `DELETE` or an `UPDATE` as before it (1M rows: `SUM`
+0.4 ms, `GROUP BY` 4–6 ms). Before 0.18.9 those statements left the batch
+path as soon as the table had one tombstone and went row by row until the
+next full merge — 25 ms and 130–160 ms on the same table — and
+`SELECT COUNT(*) FROM t` with nothing else reads the row counter (6 µs on
+any table).
+
+The same holds for a two-table join with a `GROUP BY` (`SELECT d.zone,
+COUNT(*), SUM(f.v) FROM facts f JOIN dim d ON f.d = d.id GROUP BY d.zone`:
+9 ms before and after a `DELETE` or an `UPDATE`; before 0.18.9 it went row
+by row as soon as either table had a tombstone, 208 ms), and three more
+shapes are batch shapes now: `COUNT(DISTINCT col)` (1M rows: 0.7 ms with
+one column, 4 ms as `SELECT g, COUNT(DISTINCT v) … GROUP BY g`; before,
+76 ms and 141 ms), `SELECT DISTINCT col FROM t [WHERE …]` over plain
+columns with no `ORDER BY` / `LIMIT` (3 ms, 6 ms with a `WHERE`; before,
+70 ms and 94 ms — NULL is one value of the set, and the rows come in the
+order of the scan, by the row id each one first appears at), and a `GROUP
+BY` with no aggregate (`SELECT g FROM t GROUP BY g`, 2 ms; before, 101
+ms). `SUM(DISTINCT …)` / `AVG(DISTINCT …)` are row shapes. Inside a
+transaction these run on the same batch paths, with the transaction's own
+writes applied (see [Transactions](./05-transactions.md)). Regression:
+`tests/test_vec_distinct_shapes.rs`.
+
+`… [WHERE …] ORDER BY <column> LIMIT n [OFFSET m]` keeps the k best rows
+chunk by chunk (0.18.9): each chunk of the column runs its own selection
+over `(sort key, row)` pairs and hands on its k smallest and the rows that
+tie with them, so the final selection runs over a fraction of the table
+instead of a 16 MB list of every row — and a sorted key (`ORDER BY id`), on
+which a bounded heap pays a pop and a push per row, costs the same as a
+shuffled one. 1M rows: `… WHERE v > 0 ORDER BY v DESC LIMIT 10` 4.4 → 1.9
+ms; `… ORDER BY id DESC LIMIT 10` without a `WHERE` now takes this path
+too when the SELECT list is plain numeric or `TIMESTAMP` / `DATE` columns
+(4.6 → 1.2 ms; `SELECT id, v …` 6.3 → 1.2 ms). A text or blob column in the
+SELECT list keeps to the path that projects the k rows off the segments. A
+`BOOLEAN` sort key orders NULL first (ascending) and last (descending) like
+the numeric ones, and rows that tie come in segment-and-row order; before
+0.18.9 the batch top-k gave NULL the key of `false`, so `… ORDER BY b LIMIT
+4` over four NULLs and three `false`s answered `[NULL, NULL, false, false]`.
+Regression: `tests/test_vec_m4.rs`.
+
+Before 0.18.9 `… WHERE … ORDER BY v LIMIT n` on such a table kept the OLD
+version of an updated row: after `UPDATE t SET v = 99 WHERE id = 1`,
+`SELECT id, v FROM t WHERE g > 0 ORDER BY v DESC LIMIT 3` answered with the
+value from before the update, and after a bulk update the top rows were
+wholly the wrong ones. Regression:
+`tests/test_multisegment_version_visibility.rs`.
+
+`SELECT DISTINCT … ORDER BY <expression> NULLS FIRST` (or `LAST`) sorts by
+the expression and then drops the duplicates — an expression that is one of
+the SELECT list's own, or one over a column the list does not carry. Before
+0.18.9 the rows kept the order of the scan, and `LIMIT` / `OFFSET` cut the
+wrong ones. Regression: `tests/test_distinct_order_by_nulls.rs`.
 
 #### A column that does not exist is an error
 
@@ -1045,6 +1342,17 @@ limit: a `WHERE id = 1 OR id = 2 OR …` of thousands of terms is collected and
 balanced while it is parsed, and answers like any other (before, a chain of a
 few hundred terms exhausted the stack and the process was aborted — not an
 error, a crash). A long list of values is still best written as `IN (…)`.
+
+`%` takes float operands too: the remainder with the sign of the dividend,
+as in PostgreSQL and MySQL (`7.5 % 2` is `1.5`, `-7 % 3` is `-1`, `7 % -3`
+is `1`; SQLite truncates both operands to integers instead). A divisor of
+zero is `Division by zero`, for a float divisor as for `/`, and a NULL
+operand gives NULL. Before 0.18.9 a float operand was a type error that
+some paths swallowed: `SELECT f % 2` answered NULL and `GROUP BY f % 2` put
+every row into one group. `REPLACE(x, '', y)` returns `x` (before, `y` was
+inserted between every two characters), and `ROUND` never returns a negative
+zero (`ROUND(-0.4)` is `0`, not `-0`). Regression:
+`tests/test_modulo_replace_round_edges.rs`.
 
 ## Python Hybrid Retrieval / Arrow
 

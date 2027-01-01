@@ -1290,6 +1290,13 @@ impl ExprEvaluator {
                         ))
                     }
                 };
+                // 🔴 0.18.9: an empty `from` leaves the text as it is — as
+                // PostgreSQL, MySQL and SQLite answer it. The string was
+                // rebuilt with `to` between every two characters (and at both
+                // ends): `REPLACE('ppl', '', 'x')` gave 'xpxpxlx'.
+                if from.is_empty() {
+                    return Ok(Value::Text(text));
+                }
                 Ok(Value::text(text.replace(from.as_str(), to.as_str())))
             }
 
@@ -1447,7 +1454,10 @@ impl ExprEvaluator {
                         // 被乘法自身的浮点误差污染: 48.05*10 恰好落到 480.5 →
                         // 48.1, 而 48.05 的 f64 真值是 48.04999… → 应为 48.0
                         // (differential fuzz 对 SQLite 抓出)。
-                        Ok(Value::Float(round_f64_half_away(f, decimals)))
+                        let rounded = round_f64_half_away(f, decimals);
+                        // 🔴 0.18.9: no negative zero — `ROUND(-0.4)` printed
+                        // as -0 (SQLite answers 0).
+                        Ok(Value::Float(if rounded == 0.0 { 0.0 } else { rounded }))
                     }
                     Value::Integer(i) => {
                         // 🔑 Bug fix: decimals was ignored for Integer input.
@@ -2654,7 +2664,23 @@ impl ExprEvaluator {
         }
     }
 
+    /// `%`. Integers: the truncated remainder (`-7 % 5` is `-2`). A float on
+    /// either side: the remainder with the sign of the dividend, as
+    /// PostgreSQL's `mod` and MySQL's `%` give it (`5.5 % 2` is `1.5`,
+    /// `-5.5 % 2` is `-1.5`). A zero divisor — float or integer — is
+    /// `DivisionByZero`, as for `/`.
+    ///
+    /// 🔴 0.18.9: a float operand used to be a type error ("Modulo only works
+    /// on integers") — which the positional projection paths swallowed, so
+    /// `SELECT f % 2` answered NULL while `SELECT ROUND(f % 2, 1)` failed,
+    /// and `GROUP BY f % 2` put every row into one group.
     fn mod_values(&self, left: Value, right: Value) -> Result<Value> {
+        Self::modulo(left, right)
+    }
+
+    /// `%` — the one definition of it, for the row evaluator and the
+    /// positional paths of the executor alike.
+    pub(crate) fn modulo(left: Value, right: Value) -> Result<Value> {
         match (left, right) {
             (Value::Integer(l), Value::Integer(r)) => {
                 if r == 0 {
@@ -2666,8 +2692,26 @@ impl ExprEvaluator {
                     None => Value::Integer(0), // x % -1 == 0 for any x
                 })
             }
+            (Value::Integer(l), Value::Float(r)) => {
+                if r == 0.0 {
+                    return Err(MoteDBError::DivisionByZero);
+                }
+                Ok(Value::Float((l as f64) % r))
+            }
+            (Value::Float(l), Value::Integer(r)) => {
+                if r == 0 {
+                    return Err(MoteDBError::DivisionByZero);
+                }
+                Ok(Value::Float(l % r as f64))
+            }
+            (Value::Float(l), Value::Float(r)) => {
+                if r == 0.0 {
+                    return Err(MoteDBError::DivisionByZero);
+                }
+                Ok(Value::Float(l % r))
+            }
             _ => Err(MoteDBError::TypeError(
-                "Modulo only works on integers".to_string(),
+                "Modulo requires numeric operands".to_string(),
             )),
         }
     }

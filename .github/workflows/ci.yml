@@ -276,7 +276,22 @@ jobs:
       # 只写一侧的连接条件; 再一个: 连接的键（TEXT 主键、TIMESTAMP / DATE / BLOB 列）、
       # 连接条件的书写顺序与无 ORDER BY 的连接; 再两个: 按整数主键取行的连接（表比主键
       # 缓存大、32 位之外的键）、等值再加条件的 `ON`; 再一个: 连接的键跟着 `=` 走
-      # （BOOLEAN↔INT、-0.0、恰好是浮点数的大整数、带聚合的 DATE↔TIMESTAMP、ASOF）。
+      # （BOOLEAN↔INT、-0.0、恰好是浮点数的大整数、带聚合的 DATE↔TIMESTAMP、ASOF）;
+      # 再五个（0.18.9 的第一批）: 相关子查询的绑定、窗口函数的三组（DISTINCT 被丢掉 /
+      # PARTITION BY 带表名 / NTILE、来源是 JOIN、GROUP BY 之上的参数）、LEFT / RIGHT
+      # JOIN 的快路径; 再三个（第二批）: `DROP COLUMN` 之后被删的列、两表连接的谓词
+      # 下推（IN / BETWEEN / OR / 函数 / 不带表名）与每条路径的输出列名、带子查询的
+      # JOIN 读右表的列; 再五个（第三批）: HAVING 引用分组键 / 空输入上的 HAVING /
+      # ORDER BY 里的列表外聚合 / 重复的输出名, 向量化连接 + GROUP BY 丢掉的 IN
+      # 谓词, DISTINCT 之后的 NULLS FIRST / LAST 排序, 浮点 `%` / 空 REPLACE /
+      # ROUND 的负零, 多段表上删除 / 更新之后各条批路径的可见行（含 top-k 的旧版本）;
+      # 再四个（第四批）: GROUP BY 的谓词键（IS [NOT] NULL / BETWEEN / IN / LIKE）, ON 子句
+      # 引用后面才连接的表, 事务里对同一行的第二种写（upsert / DELETE / ROLLBACK TO）,
+      # COUNT(DISTINCT) / SELECT DISTINCT / 没有聚合的 GROUP BY / 删改过的表上的 JOIN + GROUP BY;
+      # 再五个（第五批）: UPDATE 的 SET 子查询 / 目标别名 / DO UPDATE 的子查询, GROUP BY / HAVING /
+      # 窗口里的相关子查询, ROLLBACK TO 与事务自己插入又删掉的行, 带着未提交的事务关闭,
+      # 事务里的批聚合 / GROUP BY / DISTINCT / top-k（叠本事务的写入）; 批 top-k 的 BOOLEAN 键（NULL 与
+      # false 同键）—— 直接调内核的那个套件。
       - name: regression matrix with the vectorized executor off (MOTE_VEC=off)
         if: matrix.os == 'ubuntu-latest'
         env:
@@ -396,6 +411,29 @@ jobs:
             --test test_join_integer_pk_beyond_key_cache \
             --test test_join_equi_with_extra_conditions \
             --test test_join_keys_follow_equality \
+            --test test_correlated_subquery_binding \
+            --test test_window_distinct_partition_ntile \
+            --test test_window_over_join \
+            --test test_window_over_group_by_arguments \
+            --test test_outer_join_fast_path \
+            --test test_dropped_column_unreadable \
+            --test test_join_where_pushdown_shapes \
+            --test test_join_subquery_reads_the_right_table \
+            --test test_having_group_by_edges \
+            --test test_join_group_by_in_filter \
+            --test test_distinct_order_by_nulls \
+            --test test_modulo_replace_round_edges \
+            --test test_multisegment_version_visibility \
+            --test test_group_by_predicate_keys \
+            --test test_join_on_scope \
+            --test test_txn_upsert_delete_visibility \
+            --test test_vec_distinct_shapes \
+            --test test_update_set_subquery_paths \
+            --test test_grouped_correlated_subquery \
+            --test test_savepoint_delete_write_set \
+            --test test_close_with_open_transaction \
+            --test test_txn_batch_aggregates \
+            --test test_vec_m4 \
             -- --test-threads=1
       - name: diagnostics (per-binary pass → step summary + annotations)
         if: failure()

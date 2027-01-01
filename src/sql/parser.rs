@@ -647,6 +647,30 @@ impl Parser {
             "ROW_NUMBER" => crate::sql::ast::WindowFunc::RowNumber,
             "RANK" => crate::sql::ast::WindowFunc::Rank,
             "DENSE_RANK" => crate::sql::ast::WindowFunc::DenseRank,
+            // 🔴 0.18.9: listed in README since the window functions arrived,
+            // refused as unsupported until now.
+            "NTILE" => {
+                if args.len() != 1 {
+                    return Err(self.error("NTILE requires exactly 1 argument"));
+                }
+                // the number of buckets: an integer literal, at least 1 (a
+                // whole number written as a float is the number, as in SQLite)
+                let buckets = match &args[0] {
+                    Expr::Literal(Value::Integer(n)) if *n >= 1 => Some(*n as usize),
+                    Expr::Literal(Value::Float(f)) if *f >= 1.0 && f.is_finite() => {
+                        Some(*f as usize)
+                    }
+                    Expr::Literal(_) => {
+                        return Err(self.error("NTILE requires a positive integer argument"));
+                    }
+                    _ => {
+                        return Err(self.error("NTILE argument must be an integer literal"));
+                    }
+                };
+                crate::sql::ast::WindowFunc::Ntile {
+                    buckets: buckets.unwrap_or(1),
+                }
+            }
             // 🔑 LAG(expr [, offset [, default]]) — offset defaults to 1,
             // default defaults to NULL. LEAD is the mirror (next row).
             "LAG" | "LEAD" => {
@@ -700,7 +724,7 @@ impl Parser {
                 }
             }
             other => return Err(self.error(&format!(
-                "Unsupported window function '{}' (supported: ROW_NUMBER, RANK, DENSE_RANK, LAG, LEAD, FIRST_VALUE, LAST_VALUE, SUM, COUNT, AVG, MIN, MAX)", other
+                "Unsupported window function '{}' (supported: ROW_NUMBER, RANK, DENSE_RANK, NTILE, LAG, LEAD, FIRST_VALUE, LAST_VALUE, SUM, COUNT, AVG, MIN, MAX)", other
             ))),
         };
         self.expect(TokenType::Over)?;
@@ -714,8 +738,23 @@ impl Parser {
             let mut cols = Vec::new();
             loop {
                 if let TokenType::Identifier(col) = self.current().token_type.clone() {
-                    cols.push(col);
                     self.advance();
+                    // 🔴 0.18.9: `t.col` / `alias.col` — a column name with its
+                    // table. `PARTITION BY t.g` did not parse ("Expected
+                    // RParen"); only a bare name did.
+                    let col = if matches!(self.current().token_type, TokenType::Dot) {
+                        self.advance();
+                        match self.current().token_type.clone() {
+                            TokenType::Identifier(c) => {
+                                self.advance();
+                                format!("{col}.{c}")
+                            }
+                            _ => return Err(self.error("Expected column name after '.'")),
+                        }
+                    } else {
+                        col
+                    };
+                    cols.push(col);
                     if matches!(self.current().token_type, TokenType::Comma) {
                         self.advance();
                     } else {
@@ -1019,23 +1058,10 @@ impl Parser {
                 let expr = self.parse_expr(0)?;
                 crate::sql::executor::QueryExecutor::expr_to_column_name(&expr)
             } else {
-                // 尝试 plain 列名; 若后面还有表达式 token (运算符/字面量),
-                // 回退重解析为完整表达式。
+                // 尝试 plain 列名; 若后面还有表达式 token, 回退重解析为完整表达式。
                 let save = self.position;
                 if let Ok(name) = self.parse_qualified_column_name() {
-                    let expr_next = matches!(
-                        self.current().token_type,
-                        TokenType::Percent
-                            | TokenType::Plus
-                            | TokenType::Minus
-                            | TokenType::Star
-                            | TokenType::Slash
-                            | TokenType::Integer
-                            | TokenType::Float
-                            | TokenType::String(_)
-                            | TokenType::LParen
-                    );
-                    if !expr_next {
+                    if self.group_by_item_ends() {
                         items.push(name);
                         if !self.match_token(TokenType::Comma) {
                             break;
@@ -1053,6 +1079,32 @@ impl Parser {
             }
         }
         Ok(items)
+    }
+
+    /// 🔴 0.18.9: whether the GROUP BY item just read as a column name is
+    /// complete — the next token separates the items, ends the clause or
+    /// closes the enclosing query. Anything else continues the expression
+    /// (`g IS NULL`, `g IN (…)`, `g BETWEEN … AND …`, `g = 1`, `NOT g` …).
+    /// The old test listed the arithmetic operators and literals only, so
+    /// `GROUP BY g IS NULL` stopped after `g` and the statement died with
+    /// "Multiple statements are not supported" (`IS` / `IN` / `BETWEEN` work
+    /// in the SELECT list, in HAVING and in ORDER BY).
+    fn group_by_item_ends(&self) -> bool {
+        matches!(
+            self.current().token_type,
+            TokenType::Comma
+                | TokenType::Having
+                | TokenType::Order
+                | TokenType::Limit
+                | TokenType::Offset
+                | TokenType::Latest
+                | TokenType::Union
+                | TokenType::Intersect
+                | TokenType::Except
+                | TokenType::RParen
+                | TokenType::Semicolon
+                | TokenType::Eof
+        )
     }
 
     /// Parse a column reference that may be table-qualified: `name` or `tbl.name`.
@@ -1492,14 +1544,19 @@ impl Parser {
     fn parse_update(&mut self) -> Result<UpdateStmt> {
         self.expect(TokenType::Update)?;
         let table = self.parse_identifier()?;
+        let alias = self.parse_target_alias()?;
         self.expect(TokenType::Set)?;
 
         // Parse assignments
         let mut assignments = Vec::new();
         loop {
-            let column = self.parse_identifier()?;
+            let mut column = self.parse_identifier()?;
             self.expect(TokenType::Eq)?;
-            let expr = self.parse_expr(0)?;
+            let mut expr = self.parse_expr(0)?;
+            if let Some(a) = &alias {
+                Self::rename_qualified(&mut column, a, &table);
+                Self::rename_target_alias(&mut expr, a, &table);
+            }
             assignments.push((column, expr));
 
             if !self.match_token(TokenType::Comma) {
@@ -1508,11 +1565,14 @@ impl Parser {
         }
 
         // WHERE clause (optional)
-        let where_clause = if self.match_token(TokenType::Where) {
+        let mut where_clause = if self.match_token(TokenType::Where) {
             Some(self.parse_expr(0)?)
         } else {
             None
         };
+        if let (Some(a), Some(w)) = (&alias, &mut where_clause) {
+            Self::rename_target_alias(w, a, &table);
+        }
 
         Ok(UpdateStmt {
             table,
@@ -1526,18 +1586,98 @@ impl Parser {
         self.expect(TokenType::Delete)?;
         self.expect(TokenType::From)?;
         let table = self.parse_identifier()?;
+        let alias = self.parse_target_alias()?;
 
         // WHERE clause (optional)
-        let where_clause = if self.match_token(TokenType::Where) {
+        let mut where_clause = if self.match_token(TokenType::Where) {
             Some(self.parse_expr(0)?)
         } else {
             None
         };
+        if let (Some(a), Some(w)) = (&alias, &mut where_clause) {
+            Self::rename_target_alias(w, a, &table);
+        }
 
         Ok(DeleteStmt {
             table,
             where_clause,
         })
+    }
+
+    /// 🔴 0.18.9: `AS <alias>` after the target table of an `UPDATE` / a
+    /// `DELETE` (`UPDATE t AS x SET … WHERE x.id = 1`, as in SQLite and
+    /// PostgreSQL) — a parse error before ("Expected Set"). The statements
+    /// carry the table name only, so a column written with the alias is
+    /// renamed to the table here (`rename_target_alias`).
+    fn parse_target_alias(&mut self) -> Result<Option<String>> {
+        if self.match_token(TokenType::As) {
+            return Ok(Some(self.parse_identifier()?));
+        }
+        // `DELETE FROM emp e …` / `UPDATE emp e SET …`: the clause that
+        // follows the table (`WHERE` / `SET`) is a keyword token, so a bare
+        // Identifier here can only be the alias.
+        if matches!(self.current().token_type, TokenType::Identifier(_)) {
+            return Ok(Some(self.parse_identifier()?));
+        }
+        Ok(None)
+    }
+
+    /// `alias.col` → `table.col` in a SET column, a SET expression or a WHERE
+    /// — at this level only, not inside a subquery: there the reference is an
+    /// outer one, which the executor binds by its column name.
+    fn rename_qualified(name: &mut String, alias: &str, table: &str) {
+        if let Some((qual, col)) = name.split_once('.') {
+            if qual.eq_ignore_ascii_case(alias) {
+                *name = format!("{table}.{col}");
+            }
+        }
+    }
+
+    fn rename_target_alias(expr: &mut Expr, alias: &str, table: &str) {
+        if let Expr::Column(name) = expr {
+            Self::rename_qualified(name, alias, table);
+        }
+        match expr {
+            Expr::BinaryOp { left, right, .. } => {
+                Self::rename_target_alias(left, alias, table);
+                Self::rename_target_alias(right, alias, table);
+            }
+            Expr::UnaryOp { expr, .. } | Expr::IsNull { expr, .. } => {
+                Self::rename_target_alias(expr, alias, table)
+            }
+            Expr::FunctionCall { args, .. } => {
+                for a in args {
+                    Self::rename_target_alias(a, alias, table);
+                }
+            }
+            Expr::In { expr, list, .. } => {
+                Self::rename_target_alias(expr, alias, table);
+                for e in list {
+                    Self::rename_target_alias(e, alias, table);
+                }
+            }
+            Expr::Between {
+                expr, low, high, ..
+            } => {
+                Self::rename_target_alias(expr, alias, table);
+                Self::rename_target_alias(low, alias, table);
+                Self::rename_target_alias(high, alias, table);
+            }
+            Expr::Like { expr, pattern, .. } => {
+                Self::rename_target_alias(expr, alias, table);
+                Self::rename_target_alias(pattern, alias, table);
+            }
+            Expr::Case { whens, else_expr } => {
+                for (c, v) in whens {
+                    Self::rename_target_alias(c, alias, table);
+                    Self::rename_target_alias(v, alias, table);
+                }
+                if let Some(e) = else_expr {
+                    Self::rename_target_alias(e, alias, table);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// 当前 token 为标识符且等于关键字（大小写不敏感）。

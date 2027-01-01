@@ -174,6 +174,7 @@ impl GbAcc {
     }
 
     /// 合并另一个累加器（并行 morsel 的 partial → merge）。
+    #[cfg(feature = "rayon")]
     fn merge(&mut self, o: &GbAcc) {
         self.nn += o.nn;
         if let Some(s) = self.int_sum.checked_add(o.int_sum) {
@@ -635,6 +636,22 @@ impl QueryExecutor {
             && stmt.limit.is_none()
             && stmt.offset.is_none()
         {
+            // 🔴 0.18.9: one plain column — the batch kernel first: a typed
+            // set over the column batches, no row materialized, no allocation
+            // per row (1M rows: `SELECT DISTINCT g` 70 → 3 ms). Same order as
+            // the scan below (by the row id a value first appears at). It
+            // declines → the scan, as before.
+            if let Some(out) =
+                crate::sql::vector_exec::try_vec_distinct(store, &schema, stmt, None)?
+            {
+                let columns = self
+                    .build_select_columns(&stmt.columns, &schema)
+                    .unwrap_or_default();
+                return Ok(Some(StreamingQueryResult::SelectReady {
+                    columns,
+                    rows: out.rows,
+                }));
+            }
             let out_pos: Vec<usize> =
                 Self::resolve_select_positions(&stmt.columns, &schema).unwrap_or_default();
             if !out_pos.is_empty() {

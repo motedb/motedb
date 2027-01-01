@@ -22,6 +22,14 @@ name: Node SDK publish (npm)
 #   `publish` needs every matrix job green, so an unproven target must not be
 #   able to block a release. Enable them together with the matching
 #   package.json targets/optionalDependencies.
+# 🔴 0.18.9 之后: the two macOS targets build in ONE job on one arm64 runner. As two
+#   jobs they competed with each other — and with the macOS jobs of the other
+#   workflows a v* tag starts in the same second — for the capacity-constrained
+#   hosted macOS arm64 pool, and whichever lost was never acquired ("The job
+#   was not acquired by Runner of type hosted even after multiple attempts";
+#   cancelled after 15–25 min in the queue with 0 steps run): npm got neither
+#   0.18.7, 0.18.8 nor 0.18.9. A job that still loses that race is re-run by
+#   node-publish-retry.yml.
 
 on:
   push:
@@ -48,13 +56,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest # arm64
-            target: aarch64-apple-darwin
-          # x64-macOS via CROSS-COMPILE on the arm64 runner — macos-13
+          # 🔴 0.18.9 之后: both macOS targets on ONE arm64 runner (see the header
+          # note). x64 is cross-compiled from the arm64 runner — macos-13
           # (Intel) runners are retiring and queue for an hour+; rust
           # cross-compiles x86_64-apple-darwin natively from arm64.
-          - os: macos-latest # arm64 → cross x64
-            target: x86_64-apple-darwin
+          - os: macos-latest # arm64: native arm64, then cross x64
+            target: aarch64-apple-darwin
+            extra_target: x86_64-apple-darwin
           - os: ubuntu-latest # x64 gnu
             target: x86_64-unknown-linux-gnu
           - os: ubuntu-24.04-arm
@@ -80,13 +88,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         if: ${{ !matrix.docker }}
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.target }}${{ matrix.extra_target && format(' {0}', matrix.extra_target) || '' }}
 
       - uses: Swatinem/rust-cache@v2
         if: ${{ !matrix.docker }}
         with:
           workspaces: bindings/node
-          key: ${{ matrix.target }}
+          key: ${{ matrix.target }}${{ matrix.extra_target && format('+{0}', matrix.extra_target) || '' }}
 
       - name: Install napi CLI
         if: ${{ !matrix.docker }}
@@ -100,6 +108,20 @@ jobs:
         run: |
           set -e
           ARGS=(--release --platform --target ${{ matrix.target }} --js false --dts false)
+          npx napi build "${ARGS[@]}"
+
+      # 🔴 0.18.9 之后: the job's second target (macOS x64, cross-compiled on the
+      # same runner right after the native one). `--platform` names the file
+      # after the target (motedb.darwin-x64.node beside motedb.darwin-arm64.node),
+      # and cargo keeps the two target dirs apart, so neither build touches
+      # the other's output.
+      - name: Build (napi layout, the job's second target)
+        if: ${{ !matrix.docker && matrix.extra_target }}
+        working-directory: bindings/node
+        shell: bash
+        run: |
+          set -e
+          ARGS=(--release --platform --target ${{ matrix.extra_target }} --js false --dts false)
           npx napi build "${ARGS[@]}"
 
       - name: Build (napi layout, musl in Alpine container)
@@ -139,10 +161,30 @@ jobs:
         run: node smoke_ci.js
 
       - name: Upload binding artifact
+        if: ${{ !matrix.extra_target }}
         uses: actions/upload-artifact@v4
         with:
           name: bindings-${{ matrix.target }}
           path: bindings/node/*.node
+          if-no-files-found: error
+
+      # 🔴 0.18.9 之后: a job with two targets uploads two artifacts, one .node each —
+      # `package` / `publish` take the first .node of every bindings-* artifact
+      # and match it to its platform package by file name.
+      - name: Upload binding artifact (first target)
+        if: ${{ matrix.extra_target }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: bindings-${{ matrix.target }}
+          path: bindings/node/*.darwin-arm64.node
+          if-no-files-found: error
+
+      - name: Upload binding artifact (second target)
+        if: ${{ matrix.extra_target }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: bindings-${{ matrix.extra_target }}
+          path: bindings/node/*.darwin-x64.node
           if-no-files-found: error
 
   package:

@@ -306,6 +306,18 @@ impl QueryExecutor {
             .enumerate()
             .map(|(i, c)| QueryExecutor::grouped_select_column_name(c, i, group_by))
             .collect();
+        // 🔴 0.18.9: two inner columns under one name — `SELECT COUNT(*) AS c,
+        // SUM(h) AS c … HAVING …` — made every reference by that name find the
+        // last of the two: both output columns came back with the second
+        // one's value (`[455, '', 455']` for `[12, '', 455]`). The outer
+        // expressions address the inner columns by name; the split needs each
+        // name to say one column. Otherwise the row path answers.
+        {
+            let mut seen = std::collections::HashSet::new();
+            if inner_names.iter().any(|n| !seen.insert(n.as_str())) {
+                return None;
+            }
+        }
         fn bare(s: &str) -> &str {
             s.rsplit('.').next().unwrap_or(s)
         }

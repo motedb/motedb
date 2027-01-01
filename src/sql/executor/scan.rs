@@ -817,7 +817,7 @@ impl QueryExecutor {
         let where_clause = match &stmt.where_clause {
             Some(wc) => {
                 let resolved = self
-                    .materialize_subqueries_checked(wc, Some(schema))
+                    .materialize_subqueries_checked(wc)
                     .unwrap_or_else(|_| wc.clone());
                 resolved.into()
             }
@@ -1311,6 +1311,25 @@ impl QueryExecutor {
                                         | Some(crate::types::ColumnType::Date)
                                 );
                                 if is_numeric {
+                                    // 🔴 0.18.9: 无 WHERE 的形状先试批 top-k（与带 WHERE 的
+                                    // M4b 同一个内核: 只提排序键, 每块自己 select_nth, 只拼
+                                    // 最终页的行）。下面的存储级 top-k 再取那 k 行时要整列
+                                    // 解码投影列: 100 万行 `ORDER BY id DESC LIMIT 10` 4.6 →
+                                    // 1.2 ms, `SELECT id, v …` 6.3 → 1.2 ms。内核不收的形状
+                                    // （表达式列、文字键、向量列 …）照旧走下面的路径。
+                                    if text_eq_filter.is_none() {
+                                        let _ = store.flush_buffer();
+                                        if let Some(rows) =
+                                            crate::sql::vector_exec::try_vec_filter_topk(
+                                                store, schema, stmt,
+                                            )?
+                                        {
+                                            return Ok(StreamingQueryResult::SelectReady {
+                                                columns,
+                                                rows,
+                                            });
+                                        }
+                                    }
                                     let is_float = matches!(
                                         schema.col_types().get(order_col),
                                         Some(crate::types::ColumnType::Float)
@@ -2253,8 +2272,16 @@ impl QueryExecutor {
                                 // references with current row values, then execute.
                                 if Self::expr_contains_subquery(e) {
                                     let bound = Self::bind_outer_columns(e, &full, schema);
-                                    self.eval_correlated_expr(&bound, &full, schema)
-                                        .unwrap_or(Value::Null)
+                                    // 🔴 0.18.9: an error inside the subquery is the
+                                    // statement's — a scalar subquery with several rows
+                                    // came out as NULL here.
+                                    match self.eval_correlated_expr(&bound, &full, schema) {
+                                        Ok(v) => v,
+                                        Err(err) => {
+                                            eval_err = Some(err);
+                                            break;
+                                        }
+                                    }
                                 } else {
                                     // 🔴 求值出错（除零、类型错误、列不存在）必须上浮;
                                     // 此前只有除零上浮，其余一律掩成 NULL ——
@@ -2341,7 +2368,7 @@ impl QueryExecutor {
     pub(super) fn execute_full_scan_txn_merge(
         &self,
         stmt: &SelectStmt,
-        _table: &str,
+        table: &str,
         schema: &TableSchema,
         store: &crate::storage::col_segment::ColSegmentStore,
         ws_rows: Vec<(RowId, Row)>,
@@ -2353,6 +2380,39 @@ impl QueryExecutor {
         let is_star = stmt.columns.iter().any(|c| matches!(c, SelectColumn::Star));
         let where_clause = stmt.where_clause.clone();
 
+        // 🔴 0.18.9: `… WHERE 简单谓词 ORDER BY <数值列> LIMIT n` 在事务里也走批
+        // top-k —— 存储的行上取前 k 行, 本事务删掉 / 改过的行从段里摘出来, 它插入
+        // 的行和新版本作为最后一批参与排序（`VecTxnOverlay`）。此前这样的语句
+        // 连同所有读都先把整张表物化: 100 万行改过一行之后带 WHERE 的 290 ms、不带 WHERE 的
+        // 330 ms, 批路径 2 / 1.4 ms。
+        // 批路径不收的形状（多个排序键、表达式键、文字键 …）照旧走下面的合并扫描。
+        if stmt.order_by.is_some()
+            && stmt.limit.is_some()
+            && !stmt.distinct
+            && !where_clause
+                .as_ref()
+                .is_some_and(Self::expr_contains_subquery)
+        {
+            let _ = store.prepare_for_query();
+            let overlay = self.txn_vec_overlay(table)?;
+            if let Some(rows) = crate::sql::vector_exec::try_vec_filter_topk_overlaid(
+                store,
+                schema,
+                stmt,
+                overlay.as_ref(),
+            )? {
+                return Ok(StreamingQueryResult::SelectReady { columns, rows });
+            }
+        }
+
+        // 🔴 0.18.9: the segment scan must include what this transaction wrote
+        // straight to storage — the upsert's DO UPDATE, the direct DELETE of
+        // INSERT OR REPLACE, undo replays. Those versions sit in the write
+        // buffer until a flush; the caller that takes the pending-rows
+        // shortcut skipped it, and the scan handed back the pre-write row
+        // (`UPDATE … ON CONFLICT DO UPDATE`, then `WHERE v > …` saw the old
+        // value) while every path that flushed first saw the new one.
+        let _ = store.prepare_for_query();
         let all_rows = Self::txn_overlaid_rows(store, &ws_rows, &deleted, &pending);
 
         // WHERE filter + projection.
@@ -2428,10 +2488,9 @@ impl QueryExecutor {
             if let Some(ref wc) = where_clause {
                 let v = if where_has_subquery {
                     let bound = Self::bind_outer_columns(wc, &row, schema);
-                    match self.eval_correlated_expr(&bound, &row, schema) {
-                        Ok(v) => v,
-                        Err(_) => continue,
-                    }
+                    // 🔴 0.18.9: an error inside the subquery fails the statement
+                    // — it selected no row.
+                    self.eval_correlated_expr(&bound, &row, schema)?
                 } else {
                     // 求值出错（除零、类型错误、列不存在）照常返回错误，与
                     // 非事务的全扫描路径一致

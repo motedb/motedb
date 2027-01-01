@@ -1,0 +1,139 @@
+name: Node SDK publish retry (runner never acquired)
+
+# 🔴 After 0.18.9: npm got neither 0.18.7, 0.18.8 nor 0.18.9. Each time one build
+# job of "Node SDK publish (npm)" was never acquired by a hosted runner —
+# "The job was not acquired by Runner of type hosted even after multiple
+# attempts"; "Due to capacity constraints, jobs targeting macOS arm64 runners
+# may experience longer queue times" — and was cancelled after 15–25 minutes
+# in the queue with no step run, so `package` / `publish` were skipped. GitHub
+# does not re-run such a job on its own.
+#
+# This workflow watches every completed run of that one. When the run failed
+# and every failed job is a build job that never ran (cancelled, no step),
+# it waits RETRY_WAIT_MINUTES — long enough for the other macOS jobs of the
+# tag to finish — and re-runs the failed jobs of the same run (the artifacts
+# of the jobs that succeeded are kept), then waits for that attempt and
+# looks again: up to RETRY_MAX re-runs in this one job. When a build job still
+# never got a runner after the last one, it opens (or bumps) the tracking
+# issue the publish workflow's `report` job uses. Any other failure — a job
+# that ran and failed — is left alone at once: that is a real error, and
+# `report` already files it.
+#
+# The waiting happens here, on an ubuntu runner, not in a queued macOS job.
+
+on:
+  workflow_run:
+    workflows: ["Node SDK publish (npm)"]
+    types: [completed]
+
+permissions:
+  actions: write # re-run the failed jobs of the watched run
+  issues: write # the tracking issue after the last attempt
+
+concurrency:
+  group: node-publish-retry-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+env:
+  RETRY_MAX: "3"
+  RETRY_WAIT_MINUTES: "10"
+  # the re-run is cancelled by GitHub after ~15–25 min in the queue; building,
+  # packaging and publishing the four targets takes ~15 min more
+  ATTEMPT_TIMEOUT_MINUTES: "90"
+
+jobs:
+  retry:
+    # a failure only — a success, a cancelled run (concurrency, by hand) and a
+    # skipped run have nothing to re-run
+    if: github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Re-run the failed jobs while a build job never gets a runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID"
+          echo "watched run: $RUN_URL (attempt $ATTEMPT)"
+          reruns=0
+          while :; do
+            jobs_json=$(gh api "$api/attempts/$ATTEMPT/jobs?per_page=100")
+            failed=$(jq -c '[.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled")]' <<<"$jobs_json")
+            n_failed=$(jq 'length' <<<"$failed")
+            # a job that never ran: cancelled, and not one step executed
+            n_never_ran=$(jq '[.[] | select(.conclusion == "cancelled" and (.steps | length) == 0)] | length' <<<"$failed")
+            echo "attempt $ATTEMPT: failed jobs $n_failed, of which never ran $n_never_ran"
+            jq -r '.[] | "  \(.name): \(.conclusion), \(.steps | length) steps"' <<<"$failed"
+            if [ "$n_failed" = "0" ]; then
+              echo "::notice::attempt $ATTEMPT has no failed job — done"
+              exit 0
+            fi
+            if [ "$n_never_ran" != "$n_failed" ]; then
+              echo "::notice::a job that ran failed — a real error, left to the publish workflow's report job"
+              exit 0
+            fi
+            reruns=$(( reruns + 1 ))
+            if [ "$reruns" -gt "$RETRY_MAX" ]; then
+              echo "::error::a build job was never acquired by a runner in $ATTEMPT attempts of $RUN_URL — re-run the failed jobs by hand once the macOS pool has capacity"
+              exit 1
+            fi
+            echo "every failed job was cancelled before it ran: waiting $RETRY_WAIT_MINUTES min for the runner pool, then re-run #$reruns"
+            sleep $(( RETRY_WAIT_MINUTES * 60 ))
+            next=$(( ATTEMPT + 1 ))
+            gh api --method POST "$api/rerun-failed-jobs"
+            # the re-run shows as the next attempt within moments
+            deadline=$(( $(date +%s) + 180 ))
+            until [ "$(gh api "$api" --jq 'select(.status != "completed") | .run_attempt')" = "$next" ]; do
+              if [ "$(date +%s)" -ge "$deadline" ]; then
+                echo "::error::run $RUN_ID did not start attempt $next after re-run #$reruns"
+                exit 1
+              fi
+              sleep 15
+            done
+            echo "attempt $next is running; waiting up to $ATTEMPT_TIMEOUT_MINUTES min for it"
+            deadline=$(( $(date +%s) + ATTEMPT_TIMEOUT_MINUTES * 60 ))
+            until [ -n "$(gh api "$api" --jq 'select(.status == "completed") | .run_attempt')" ]; do
+              if [ "$(date +%s)" -ge "$deadline" ]; then
+                echo "::error::attempt $next of run $RUN_ID did not finish within $ATTEMPT_TIMEOUT_MINUTES min"
+                exit 1
+              fi
+              sleep 60
+            done
+            ATTEMPT=$next
+          done
+
+      - name: Tracking issue after the last attempt
+        if: ${{ failure() }}
+        uses: actions/github-script@v7
+        env:
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const runUrl = process.env.RUN_URL;
+            const version = (context.payload.workflow_run.head_branch || '').replace(/^v/, '') || 'unknown';
+            const title = `Node npm publish failed for v${version}`;
+            const body = [
+              `The npm publish run for **v${version}** did not fully succeed.`,
+              '',
+              'A build job was never acquired by a hosted runner in any of its attempts —',
+              '"Node SDK publish retry" re-ran the failed jobs and GitHub cancelled the job again each time:',
+              'the macOS arm64 runner pool was over-subscribed throughout.',
+              '',
+              `Run: ${runUrl}`,
+              '',
+              'Re-run the failed jobs of that run by hand once the pool has capacity (npm publish skips versions already on the registry).',
+            ].join('\n');
+            const open = await github.paginate(github.rest.issues.listForRepo, {
+              owner, repo, state: 'open', per_page: 100,
+            });
+            const existing = open.find((i) => i.title === title && !i.pull_request);
+            if (existing) {
+              await github.rest.issues.createComment({ owner, repo, issue_number: existing.number, body });
+            } else {
+              await github.rest.issues.create({ owner, repo, title, body });
+            }
